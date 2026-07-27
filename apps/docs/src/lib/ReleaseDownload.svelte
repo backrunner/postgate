@@ -23,6 +23,9 @@
   type MacChannel = 'mac-arm' | 'mac-intel';
   type Platform = 'macos' | 'windows';
 
+  const releasesApiUrl = '/api/releases';
+  const releasesUrl = 'https://github.com/backrunner/postgate/releases';
+
   export let locale: 'en' | 'zh' = 'en';
 
   const messages = {
@@ -36,6 +39,7 @@
       empty: 'No compatible macOS release package is available yet.',
       error: 'We could not check release packages right now.',
       loading: 'Checking GitHub for the newest macOS release package.',
+      checking: 'Checking packages',
       notes: 'View changelog',
       platform: 'Platform',
       architecture: 'Architecture',
@@ -44,6 +48,7 @@
       macBuildsAria: 'Choose a macOS architecture',
       download: 'Download',
       unavailable: 'Package unavailable',
+      viewReleases: 'View GitHub Releases',
       appleSilicon: 'Apple silicon',
       comingSoon: 'Coming soon',
       windowsPreview: 'Windows builds are in preparation.'
@@ -58,6 +63,7 @@
       empty: '暂时没有可用的 macOS Release 安装包。',
       error: '暂时无法检查 Release 安装包。',
       loading: '正在检查最新的 macOS Release 安装包。',
+      checking: '正在检查安装包',
       notes: '查看更新记录',
       platform: '平台',
       architecture: '架构',
@@ -66,6 +72,7 @@
       macBuildsAria: '选择 macOS 架构',
       download: '下载',
       unavailable: '暂无安装包',
+      viewReleases: '查看 GitHub Releases',
       appleSilicon: 'Apple 芯片',
       comingSoon: '敬请期待',
       windowsPreview: 'Windows 版本正在准备中。'
@@ -92,11 +99,11 @@
   async function loadAvailableRelease() {
     state = 'loading';
     try {
-      const response = await fetch('https://api.github.com/repos/backrunner/postgate/releases?per_page=20', {
-        headers: { Accept: 'application/vnd.github+json' }
-      });
-      if (!response.ok) throw new Error(`GitHub returned ${response.status}`);
-      const releases = await response.json() as GithubRelease[];
+      const response = await fetch(releasesApiUrl, { headers: { Accept: 'application/json' } });
+      if (!response.ok) throw new Error(`Release API returned ${response.status}`);
+      const payload: unknown = await response.json();
+      if (!Array.isArray(payload)) throw new Error('Release API returned an invalid payload');
+      const releases = payload as GithubRelease[];
       release = releases.find((candidate) =>
         selectAsset(candidate.assets, 'mac-arm') || selectAsset(candidate.assets, 'mac-intel')
       ) ?? null;
@@ -214,6 +221,16 @@
         <Clock3 size={18} />
         <strong>{copy.comingSoon}</strong>
       </div>
+    {:else if state === 'loading'}
+      <div class="download-button unavailable" role="status">
+        <span class="spin"><LoaderCircle size={18} /></span>
+        <strong>{copy.checking}</strong>
+      </div>
+    {:else if state === 'error'}
+      <a class="download-button releases-link" href={releasesUrl} target="_blank" rel="noreferrer">
+        <ExternalLink size={18} />
+        <strong>{copy.viewReleases}</strong>
+      </a>
     {:else if asset && downloadHref}
       <a class="download-button asset-download" href={downloadHref} download={asset.name}>
         <Download size={18} />
@@ -425,7 +442,8 @@
     transition: opacity 160ms ease, transform 100ms ease-out;
   }
 
-  .asset-download:hover {
+  .asset-download:hover,
+  .releases-link:hover {
     opacity: .88;
   }
 
@@ -442,6 +460,7 @@
   }
 
   .spin {
+    display: inline-flex;
     animation: spin 900ms linear infinite;
   }
 

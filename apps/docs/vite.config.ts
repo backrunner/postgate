@@ -5,5 +5,14 @@ import { svedocs } from 'svedocs/vite';
 import svedocsConfig from './svedocs.config';
 
 export default defineConfig({
-  plugins: [svedocs({ config: svedocsConfig }), tailwindcss(), sveltekit()]
+  plugins: [svedocs({ config: svedocsConfig }), tailwindcss(), sveltekit()],
+  server: {
+    proxy: {
+      '/api/releases': {
+        target: 'https://api.github.com',
+        changeOrigin: true,
+        rewrite: () => '/repos/backrunner/postgate/releases?per_page=20'
+      }
+    }
+  }
 });

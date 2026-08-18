@@ -57,16 +57,6 @@ function parseSetCookieHeader(setCookieHeader: string): ParsedCookie[] {
   }).filter((c) => c.name);
 }
 
-const ATTRIBUTE_COLORS: Record<string, string> = {
-  "httponly": "text-rose-600 dark:text-rose-400",
-  "secure": "text-emerald-600 dark:text-emerald-400",
-  "samesite": "text-sky-600 dark:text-sky-400",
-  "path": "text-purple-600 dark:text-purple-400",
-  "domain": "text-indigo-600 dark:text-indigo-400",
-  "expires": "text-amber-600 dark:text-amber-400",
-  "max-age": "text-amber-600 dark:text-amber-400",
-};
-
 export function CookieDisplay({ cookies, type, className }: CookieDisplayProps) {
   const [viewMode, setViewMode] = useState<"parsed" | "raw">("parsed");
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
@@ -123,7 +113,7 @@ export function CookieDisplay({ cookies, type, className }: CookieDisplayProps) 
       {/* Content */}
       {viewMode === "raw" ? (
         <div className="p-2">
-          <pre className="text-xs font-mono break-all whitespace-pre-wrap text-rose-600 dark:text-rose-400">
+          <pre className="text-xs font-mono break-all whitespace-pre-wrap">
             {cookies}
           </pre>
         </div>
@@ -134,7 +124,7 @@ export function CookieDisplay({ cookies, type, className }: CookieDisplayProps) 
               key={`${cookie.name}-${idx}`}
               className="group flex items-start gap-2 px-2 py-1.5 text-xs font-mono hover:bg-muted/50 transition-colors"
             >
-              <span className="font-semibold text-indigo-600 dark:text-indigo-400 shrink-0">
+              <span className="font-semibold shrink-0">
                 {cookie.name}
               </span>
               <span className="text-muted-foreground shrink-0">=</span>
@@ -162,10 +152,7 @@ export function CookieDisplay({ cookies, type, className }: CookieDisplayProps) 
                     <Badge
                       key={key}
                       variant="outline"
-                      className={cn(
-                        "text-[9px] py-0 h-3.5 px-1 font-mono",
-                        ATTRIBUTE_COLORS[key] || "text-muted-foreground"
-                      )}
+                      className="text-[9px] py-0 h-3.5 px-1 font-mono text-muted-foreground"
                     >
                       {val === true ? key : `${key}=${val}`}
                     </Badge>

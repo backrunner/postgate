@@ -71,7 +71,7 @@ export function DebugPage() {
         subtitle={
           <>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <span className={cn("h-2 w-2 rounded-full", status.is_running ? "bg-green-500" : "bg-muted-foreground/30")} />
+              <span className={cn("h-2 w-2 rounded-full", status.is_running ? "bg-emerald-500" : "bg-muted-foreground/30")} />
               <span>{status.is_running ? `Running on port ${status.port}` : "Not running"}</span>
             </div>
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -172,7 +172,7 @@ function SessionItem({
       <div className="flex items-center gap-2 mb-0.5">
         <span className={cn(
           "h-1.5 w-1.5 rounded-full flex-shrink-0 transition-colors",
-          session.is_connected ? "bg-green-500 shadow-[0_0_4px_rgba(34,197,94,0.4)]" : "bg-zinc-300 dark:bg-zinc-700"
+          session.is_connected ? "bg-emerald-500" : "bg-zinc-300 dark:bg-zinc-700"
         )} />
         <span className="truncate font-medium flex-1">{session.title || hostname}</span>
       </div>
@@ -224,8 +224,8 @@ function DevToolsPanel({
           </>
         )}
       >
-        <div className="w-full max-w-sm bg-muted/50 border rounded-lg p-3 text-left mt-6">
-          <p className="text-[10px] font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">Example Rule</p>
+        <div className="mt-6 text-xs text-muted-foreground">
+          <p className="text-[10px] font-medium mb-1.5 uppercase tracking-wider">Example Rule</p>
           <code className="text-xs font-mono">example.com debug://mypage</code>
         </div>
       </PanelEmptyState>
@@ -245,13 +245,10 @@ function DevToolsPanel({
           </>
         )}
       >
-        <div className="w-full max-w-sm bg-muted/50 border rounded-lg p-3 text-left mt-6">
-          <p className="text-[10px] font-medium text-muted-foreground mb-1.5 uppercase tracking-wider">Server Status</p>
-          <div className="flex items-center gap-2">
-            <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
-            </span>
+        <div className="mt-6 text-xs text-muted-foreground">
+          <p className="text-[10px] font-medium mb-1.5 uppercase tracking-wider">Server Status</p>
+          <div className="flex items-center justify-center gap-2">
+            <span className="h-2 w-2 rounded-full bg-emerald-500" />
             <code className="text-xs font-mono">localhost:{status.port}</code>
           </div>
         </div>
@@ -269,7 +266,7 @@ function DevToolsPanel({
           </p>
         </div>
 
-        <div className="grid gap-4">
+        <div className="divide-y">
           {cdpSessions.map((session) => {
             const devToolsUrl = getDevToolsUrl(session);
             const hostname = getHostname(session.url);
@@ -277,19 +274,16 @@ function DevToolsPanel({
             return (
               <div 
                 key={session.id}
-                className={cn(
-                  "group border bg-card rounded-lg p-4 transition-all hover:shadow-sm",
-                  selectedSessionId === session.id && "border-primary/50 ring-1 ring-primary/20"
-                )}
+                className="group py-4 first:pt-0"
               >
                 <div className="flex items-start justify-between gap-4 mb-4">
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 mb-1">
-                      <span className="relative flex h-2.5 w-2.5">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
-                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-green-500"></span>
-                      </span>
-                      <span className="font-semibold text-sm truncate">
+                      <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" />
+                      <span className={cn(
+                        "font-semibold text-sm truncate",
+                        selectedSessionId === session.id && "text-primary"
+                      )}>
                         {session.title || hostname}
                       </span>
                     </div>
@@ -299,7 +293,7 @@ function DevToolsPanel({
                   </div>
                 </div>
 
-                <div className="grid gap-3 p-3 bg-muted/30 rounded-md">
+                <div className="grid gap-3">
                   {/* DevTools URL */}
                   <div>
                     <label className="text-[10px] font-medium text-muted-foreground uppercase tracking-wider mb-1.5 block">
@@ -316,7 +310,7 @@ function DevToolsPanel({
                         onClick={() => copyToClipboard(devToolsUrl)}
                       >
                         {copiedUrl === devToolsUrl ? (
-                          <Check className="h-3.5 w-3.5 text-green-500" />
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
                         ) : (
                           <Copy className="h-3.5 w-3.5" />
                         )}
@@ -340,7 +334,7 @@ function DevToolsPanel({
                         onClick={() => copyToClipboard(session.webSocketDebuggerUrl)}
                       >
                         {copiedUrl === session.webSocketDebuggerUrl ? (
-                          <Check className="h-3.5 w-3.5 text-green-500" />
+                          <Check className="h-3.5 w-3.5 text-emerald-500" />
                         ) : (
                           <Copy className="h-3.5 w-3.5" />
                         )}
@@ -353,9 +347,9 @@ function DevToolsPanel({
           })}
         </div>
 
-        <div className="mt-8 p-4 bg-muted/30 border rounded-lg">
-          <div className="flex gap-3">
-            <Info className="h-5 w-5 text-blue-500 flex-shrink-0 mt-0.5" />
+        <div className="mt-8">
+          <div className="flex gap-2">
+            <Info className="h-4 w-4 text-muted-foreground flex-shrink-0 mt-0.5" />
             <div className="space-y-2">
               <h4 className="font-medium text-sm">Connection Instructions</h4>
               <ol className="text-xs text-muted-foreground space-y-1.5 list-decimal list-inside">

@@ -151,7 +151,7 @@ export function BodyPreview({ body, contentType, loading, className }: BodyPrevi
   if (loading) {
     return (
       <div className={cn('flex items-center justify-center p-8 text-muted-foreground', className)}>
-        <div className="animate-pulse">Loading...</div>
+        <span className="text-xs">Loading...</span>
       </div>
     );
   }
@@ -803,8 +803,8 @@ function TooLargeNotice({
 }) {
   return (
     <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-      <div className="inline-flex h-12 w-12 items-center justify-center rounded-xl bg-amber-500/10 mb-4">
-        <AlertTriangle className="h-6 w-6 text-amber-500" />
+      <div className="inline-flex h-10 w-10 items-center justify-center rounded-lg bg-muted mb-3">
+        <AlertTriangle className="h-5 w-5 text-muted-foreground" />
       </div>
       <h3 className="font-medium text-sm mb-1">Response Too Large to Preview</h3>
       <p className="text-xs text-muted-foreground max-w-sm mb-4">

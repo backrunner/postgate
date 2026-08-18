@@ -179,7 +179,7 @@ export function ReplayPage() {
           {showNewCollection && (
             <div className="relative z-10 shrink-0 animate-in border-b bg-background/70 p-2 slide-in-from-top-2 duration-200">
               <div className="flex items-center gap-1.5">
-                <Folder className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                 <Input
                   value={newCollectionName}
                   onChange={(e) => setNewCollectionName(e.target.value)}
@@ -480,13 +480,12 @@ export function ReplayPage() {
                         </TabsContent>
                       </Tabs>
                     ) : (
-                      <div className="flex flex-col items-center justify-center min-h-[300px] h-[calc(100vh-200px)] text-muted-foreground p-8">
-                        <div className="h-16 w-16 rounded-full bg-muted/30 flex items-center justify-center mb-4">
-                          <Send className="h-8 w-8 opacity-20" />
-                        </div>
-                        <p className="text-sm font-medium">Ready to send request</p>
-                        <p className="text-xs text-muted-foreground mt-1">Enter URL and method to start</p>
-                      </div>
+                      <PanelEmptyState
+                        icon={Send}
+                        title="Ready to send request"
+                        description="Enter URL and method to start"
+                        className="min-h-[300px] h-[calc(100vh-200px)]"
+                      />
                     )}
                   </ScrollArea>
                 ) : (
@@ -502,7 +501,7 @@ export function ReplayPage() {
           <PanelEmptyState
             icon={Send}
             title="Request Replay"
-            description="Test APIs directly from PostGate. Create collections, save requests, and inspect responses with a powerful HTTP client."
+            description="Send and save HTTP requests."
             action={(
               <div className="flex items-center justify-center gap-3">
                 <Button onClick={() => handleNewRequest()} className="gap-2">
@@ -564,7 +563,7 @@ function CollectionItem({
         >
           {isExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
         </button>
-        <Folder className={cn("h-3.5 w-3.5 fill-blue-500/20 text-blue-500")} />
+        <Folder className="h-3.5 w-3.5 text-muted-foreground" />
         <span className="text-xs font-medium flex-1 truncate text-foreground/80">{node.collection.name}</span>
         
         <DropdownMenu>
@@ -1244,13 +1243,12 @@ function HistoryPanel({ history, onSelect }: HistoryPanelProps) {
 
   if (history.length === 0) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-[300px] h-[calc(100vh-200px)] text-muted-foreground p-8">
-        <div className="h-16 w-16 rounded-full bg-muted/30 flex items-center justify-center mb-4">
-          <Clock className="h-8 w-8 opacity-20" />
-        </div>
-        <p className="text-sm font-medium">No history yet</p>
-        <p className="text-xs text-muted-foreground mt-1">Send a request to see its history here</p>
-      </div>
+      <PanelEmptyState
+        icon={Clock}
+        title="No history yet"
+        description="Send a request to see its history here"
+        className="min-h-[300px] h-[calc(100vh-200px)]"
+      />
     );
   }
 

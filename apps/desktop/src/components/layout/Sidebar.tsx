@@ -86,9 +86,6 @@ export function Sidebar() {
 
   return (
     <aside className="relative z-50 flex h-full w-14 flex-col items-center border-r border-border/50 bg-background">
-      {/* Subtle gradient overlay */}
-      <div className="pointer-events-none absolute inset-0 bg-gradient-to-b from-foreground/[0.01] via-transparent to-foreground/[0.02]" />
-
       {/* Top spacing */}
       <div className="h-3" />
 

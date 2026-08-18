@@ -136,10 +136,10 @@ export function TimingWaterfall({ timing, className }: TimingWaterfallProps) {
 // Simple timing display when detailed data isn't available
 export function SimpleTimingDisplay({ durationMs }: { durationMs: number }) {
   const category = useMemo(() => {
-    if (durationMs < 100) return { label: 'Fast', color: 'text-emerald-500', bg: 'bg-emerald-500' };
-    if (durationMs < 500) return { label: 'Normal', color: 'text-sky-500', bg: 'bg-sky-500' };
-    if (durationMs < 1000) return { label: 'Slow', color: 'text-amber-500', bg: 'bg-amber-500' };
-    return { label: 'Very Slow', color: 'text-red-500', bg: 'bg-red-500' };
+    if (durationMs < 100) return { label: 'Fast', color: 'text-emerald-600 dark:text-emerald-400' };
+    if (durationMs < 500) return { label: 'Normal', color: 'text-sky-600 dark:text-sky-400' };
+    if (durationMs < 1000) return { label: 'Slow', color: 'text-amber-600 dark:text-amber-400' };
+    return { label: 'Very Slow', color: 'text-red-600 dark:text-red-400' };
   }, [durationMs]);
 
   return (
@@ -148,9 +148,9 @@ export function SimpleTimingDisplay({ durationMs }: { durationMs: number }) {
       <div className="flex items-center gap-4 p-4 bg-muted/30 rounded-lg">
         <div className="flex-1">
           <div className="text-xs text-muted-foreground mb-1">Total Duration</div>
-          <div className="text-2xl font-mono font-bold">{formatDuration(durationMs)}</div>
+          <div className="text-lg font-mono font-medium">{formatDuration(durationMs)}</div>
         </div>
-        <div className={cn('px-3 py-1 rounded-full text-xs font-medium', category.bg, 'text-white')}>
+        <div className={cn('text-xs font-medium', category.color)}>
           {category.label}
         </div>
       </div>
@@ -220,8 +220,7 @@ export function SimpleTimingDisplay({ durationMs }: { durationMs: number }) {
       </div>
 
       <p className="text-xs text-muted-foreground">
-        Detailed timing breakdown requires enhanced capture mode. 
-        The breakdown above shows typical distribution patterns.
+        Estimated timing breakdown based on typical distribution.
       </p>
     </div>
   );

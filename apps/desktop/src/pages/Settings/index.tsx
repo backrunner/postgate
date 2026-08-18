@@ -8,9 +8,7 @@ import {
   Check, 
   Loader2,
   Server,
-  Lock,
   Globe,
-  Cloud,
   Bug,
   FileDown,
   FileUp,
@@ -18,7 +16,6 @@ import {
   Sun,
   Moon,
   Monitor,
-  Clock3,
   LockKeyhole,
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
@@ -553,24 +550,19 @@ export function SettingsPage() {
           <Section title="Software Updates">
             <div className="space-y-4">
               <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="h-10 w-10 rounded-lg bg-muted/50 flex items-center justify-center">
-                    <RefreshCw className={cn("h-5 w-5 text-muted-foreground", isChecking && "animate-spin")} />
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium">PostGate Desktop</span>
+                    <Badge variant="secondary" className="font-mono text-xs">v{currentVersion}</Badge>
+                    <Badge variant="outline" className="text-[10px] uppercase">
+                      {channel}
+                    </Badge>
                   </div>
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-medium">PostGate Desktop</span>
-                      <Badge variant="secondary" className="font-mono text-xs">v{currentVersion}</Badge>
-                      <Badge variant="outline" className="text-[10px] uppercase">
-                        {channel}
-                      </Badge>
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      Last checked: {formatLastChecked()}
-                    </p>
-                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Last checked: {formatLastChecked()}
+                  </p>
                 </div>
-                
+
                 <Button
                   variant="outline"
                   size="sm"
@@ -590,7 +582,7 @@ export function SettingsPage() {
 
               {/* Update Available */}
               {updateAvailable && updateInfo && (
-                <div className="rounded-md border bg-muted/30 p-4">
+                <div className="border-t pt-4">
                   <div className="flex items-center justify-between">
                     <div>
                       <div className="flex items-center gap-2">
@@ -761,67 +753,68 @@ export function SettingsPage() {
 
           {/* HTTPS & Security */}
           <Section title="HTTPS & Security">
-            <div className="space-y-4">
-              <div className="flex items-start gap-3">
-                <div className="h-9 w-9 rounded-lg bg-muted/50 flex items-center justify-center shrink-0 mt-0.5">
-                  <Lock className="h-4 w-4 text-muted-foreground" />
-                </div>
-                <div className="flex-1 min-w-0">
+            <div className="flex items-start justify-between gap-4">
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2">
                   <p className="text-sm font-medium">Root Certificate</p>
-                  <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
-                    To decrypt and inspect HTTPS traffic, PostGate's root certificate must be trusted by your system.
-                  </p>
-                  
-                  {certInstalled && (
-                    <div className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground">
-                      <Check className="h-3.5 w-3.5" />
-                      Certificate installed successfully
-                    </div>
-                  )}
-                  
-                  {certExported && (
-                    <div className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground">
-                      <Check className="h-3.5 w-3.5" />
-                      <span className="truncate">Exported to: {certExported}</span>
-                    </div>
-                  )}
-                  
-                  {certError && (
-                    <div className="mt-3 text-xs text-destructive">{certError}</div>
-                  )}
-                  
-                  <div className="flex gap-2 mt-3">
-                    <Button 
-                      variant="outline" 
-                      size="sm"
-                      className="h-8 text-xs"
-                      onClick={handleExportCertificate}
-                      disabled={isExportingCert}
-                    >
-                      {isExportingCert ? (
-                        <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                      ) : (
-                        <FileDown className="h-3.5 w-3.5 mr-1.5" />
-                      )}
-                      Export
-                    </Button>
-                    <Button 
-                      size="sm"
-                      className="h-8 text-xs"
-                      onClick={handleInstallCertificate}
-                      disabled={isInstallingCert || certInstalled}
-                    >
-                      {isInstallingCert ? (
-                        <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
-                      ) : certInstalled ? (
-                        <Check className="h-3.5 w-3.5 mr-1.5" />
-                      ) : (
-                        <Shield className="h-3.5 w-3.5 mr-1.5" />
-                      )}
-                      {certInstalled ? "Installed" : "Install to System"}
-                    </Button>
-                  </div>
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      "h-5 text-[10px]",
+                      certInstalled
+                        ? "border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
+                        : "text-muted-foreground",
+                    )}
+                  >
+                    {certInstalled ? "Installed" : "Not installed"}
+                  </Badge>
                 </div>
+                <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
+                  Required to decrypt and inspect HTTPS traffic.
+                </p>
+
+                {certExported && (
+                  <div className="mt-3 flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Check className="h-3.5 w-3.5" />
+                    <span className="truncate">Exported to: {certExported}</span>
+                  </div>
+                )}
+
+                {certError && (
+                  <div className="mt-3 text-xs text-destructive">{certError}</div>
+                )}
+              </div>
+
+              <div className="flex shrink-0 gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={handleExportCertificate}
+                  disabled={isExportingCert}
+                >
+                  {isExportingCert ? (
+                    <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                  ) : (
+                    <FileDown className="h-3.5 w-3.5 mr-1.5" />
+                  )}
+                  Export
+                </Button>
+                <Button
+                  size="sm"
+                  className="h-8 text-xs"
+                  onClick={handleInstallCertificate}
+                  disabled={isInstallingCert || certInstalled}
+                >
+                  {isInstallingCert ? (
+                    <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                  ) : certInstalled ? (
+                    <Check className="h-3.5 w-3.5 mr-1.5" />
+                  ) : (
+                    <Shield className="h-3.5 w-3.5 mr-1.5" />
+                  )}
+                  {certInstalled ? "Installed" : "Install to System"}
+                </Button>
               </div>
             </div>
           </Section>
@@ -911,28 +904,22 @@ export function SettingsPage() {
           <Section title="iCloud Sync">
             <div className="space-y-3">
               <div className="flex items-center justify-between gap-4">
-                <div className="flex min-w-0 items-center gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-muted">
-                    <Cloud className="h-4 w-4 text-muted-foreground" />
-                  </div>
-                  <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-                    <Clock3 className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">
-                      {syncSettings.lastSyncedAt
-                        ? `Last sync ${formatTimestamp(syncSettings.lastSyncedAt)}`
-                        : "Not synced yet"}
-                    </span>
-                    <Badge
-                      variant="outline"
-                      className={cn(
-                        "h-5 shrink-0 text-[10px]",
-                        iCloudSyncStatus === "Synced" && "border-emerald-500/30 text-emerald-600 dark:text-emerald-400",
-                        iCloudSyncStatus === "Failed" && "border-red-500/30 text-red-600 dark:text-red-400",
-                      )}
-                    >
-                      {iCloudSyncStatus}
-                    </Badge>
-                  </div>
+                <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                  <span className="truncate">
+                    {syncSettings.lastSyncedAt
+                      ? `Last sync ${formatTimestamp(syncSettings.lastSyncedAt)}`
+                      : "Not synced yet"}
+                  </span>
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      "h-5 shrink-0 text-[10px]",
+                      iCloudSyncStatus === "Synced" && "border-emerald-500/30 text-emerald-600 dark:text-emerald-400",
+                      iCloudSyncStatus === "Failed" && "border-red-500/30 text-red-600 dark:text-red-400",
+                    )}
+                  >
+                    {iCloudSyncStatus}
+                  </Badge>
                 </div>
                 <Button
                   size="sm"
@@ -992,12 +979,9 @@ export function SettingsPage() {
 
           {/* About */}
           <Section title="About">
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-              <InfoItem label="Version" value={currentVersion} mono />
-              <InfoItem label="Framework" value="Tauri 2.0" mono />
-              <InfoItem label="UI" value="React 19" mono />
-              <InfoItem label="License" value="MIT" mono />
-            </div>
+            <p className="text-xs text-muted-foreground">
+              PostGate v{currentVersion} · MIT License
+            </p>
           </Section>
 
           <div className="h-8" />

@@ -260,11 +260,11 @@ export function McpAccessSection() {
           />
         </SettingRow>
 
-        <div className="flex items-center justify-between gap-3 rounded-md border bg-muted/20 p-3">
-          <div className="min-w-0">
-            <p className="text-xs text-muted-foreground">Endpoint</p>
-            <p className="truncate font-mono text-xs">{endpoint}</p>
-          </div>
+        <SettingRow
+          icon={<Terminal className="h-4 w-4" />}
+          label="Endpoint"
+          description={endpoint}
+        >
           <Button
             variant="outline"
             size="sm"
@@ -274,9 +274,9 @@ export function McpAccessSection() {
             <Copy className="h-3.5 w-3.5" />
             Copy
           </Button>
-        </div>
+        </SettingRow>
 
-        <div className="space-y-3 rounded-md border bg-muted/20 p-3">
+        <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
             <Input
               value={mcpClientName}
@@ -301,7 +301,7 @@ export function McpAccessSection() {
           </div>
 
           {mcpCreatedClient && (
-            <div className="space-y-2 rounded-md border bg-background/60 p-3">
+            <div className="space-y-2 rounded-md border p-3">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="h-3.5 w-3.5 text-muted-foreground" />
                 <span className="text-xs font-medium">{mcpCreatedClient.client.name}</span>
@@ -341,14 +341,14 @@ export function McpAccessSection() {
           )}
         </div>
 
-        <div className="space-y-2">
+        <div className="divide-y rounded-md border">
           {mcpClients.length === 0 ? (
-            <p className="rounded-md border bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+            <p className="px-3 py-2 text-xs text-muted-foreground">
               No MCP clients yet.
             </p>
           ) : (
             mcpClients.map((client) => (
-              <div key={client.id} className="flex flex-wrap items-center justify-between gap-3 rounded-md border bg-muted/20 p-3">
+              <div key={client.id} className="flex flex-wrap items-center justify-between gap-3 p-3">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <p className="truncate text-sm font-medium">{client.name}</p>
@@ -399,7 +399,7 @@ export function McpAccessSection() {
         </div>
 
         {mcpAuditEvents.length > 0 && (
-          <div className="space-y-2 rounded-md border bg-muted/20 p-3">
+          <div className="space-y-2">
             <div className="flex items-center justify-between">
               <p className="text-xs font-medium">Recent Audit</p>
               <Badge variant="secondary" className="h-5 text-[10px]">{mcpAuditEvents.length}</Badge>

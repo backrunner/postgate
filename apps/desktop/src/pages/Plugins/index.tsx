@@ -251,20 +251,17 @@ export function PluginsPage() {
       {plugins.length === 0 ? (
         <div className="flex flex-1 items-center justify-center">
           <div className="text-center text-muted-foreground">
-            <Puzzle className="mx-auto h-12 w-12 mb-4 opacity-50" />
-            <h3 className="font-semibold mb-1">No plugins installed</h3>
-            <p className="text-sm mb-4 max-w-md">
-              Install PostGate plugins to extend functionality. Plugins should
-              be installed to:
-            </p>
-            {pluginsDir && (
-              <code className="block bg-muted px-3 py-2 rounded text-xs mb-4 max-w-lg break-all">
-                {pluginsDir}
-              </code>
-            )}
-            <p className="text-sm mb-4 max-w-md">
-              Plugins must be npm packages named{" "}
+            <Puzzle className="mx-auto h-8 w-8 mb-3 opacity-40" />
+            <h3 className="text-sm font-semibold text-foreground mb-1">No plugins installed</h3>
+            <p className="text-xs mb-4 max-w-lg">
+              Install npm packages named{" "}
               <code className="bg-muted px-1 rounded">postgate-plugin-*</code>
+              {pluginsDir && (
+                <>
+                  {" "}to{" "}
+                  <code className="bg-muted px-1 rounded break-all">{pluginsDir}</code>
+                </>
+              )}
             </p>
             <div className="flex justify-center gap-2">
               <Button
@@ -412,19 +409,7 @@ function PluginCard({ plugin, isLoading, onToggle, onUninstall }: PluginCardProp
     >
       <div className="flex items-start justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
-          <div
-            className={cn(
-              "p-2 rounded-lg shrink-0",
-              plugin.loaded ? "bg-emerald-500/10" : "bg-muted"
-            )}
-          >
-            <Puzzle
-              className={cn(
-                "h-5 w-5",
-                plugin.loaded ? "text-emerald-500" : "text-muted-foreground"
-              )}
-            />
-          </div>
+          <Puzzle className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h3 className="font-medium truncate">{plugin.name}</h3>
@@ -433,8 +418,8 @@ function PluginCard({ plugin, isLoading, onToggle, onUninstall }: PluginCardProp
               </Badge>
               {plugin.loaded && (
                 <Badge
-                  variant="default"
-                  className="text-xs shrink-0 bg-emerald-500"
+                  variant="outline"
+                  className="text-xs shrink-0 border-emerald-500/30 text-emerald-600 dark:text-emerald-400"
                 >
                   <CheckCircle2 className="h-3 w-3 mr-1" />
                   Running

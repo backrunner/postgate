@@ -74,6 +74,7 @@ Use status colors for text, dots, compact badges, and data visualization. Use th
 - Mono: `ui-monospace, "SFMono-Regular", "Cascadia Code", monospace`
 - Letter spacing: `0`
 - Use translucent glass with a subtle border, backdrop blur, and low-contrast shadow only for floating controls.
+- Use a solid `--background` surface for the main workspace; do not tint it with decorative gradients.
 - Provide an opaque fallback for reduced-transparency preferences.
 - Avoid nesting cards and do not place ordinary page sections inside floating containers.
 

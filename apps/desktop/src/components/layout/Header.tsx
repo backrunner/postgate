@@ -36,11 +36,8 @@ export function Header() {
     switch (status) {
       case "running":
         return (
-          <Badge variant="outline" className="border-green-500/50 text-green-500 bg-green-500/10 gap-1.5 px-2">
-            <span className="relative flex h-2 w-2">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500"></span>
-            </span>
+          <Badge variant="outline" className="border-emerald-500/50 text-emerald-500 bg-emerald-500/10 gap-1.5 px-2">
+            <span className="inline-flex h-2 w-2 rounded-full bg-emerald-500"></span>
             Running
           </Badge>
         );

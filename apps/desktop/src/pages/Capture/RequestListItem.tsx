@@ -64,11 +64,10 @@ const BASE_ROW_STYLE: CSSProperties = {
 // Pre-computed class strings to avoid runtime concatenation
 const ROW_BASE = "flex cursor-pointer items-center h-full select-none text-xs font-mono relative";
 const ROW_SELECTED = `${ROW_BASE} bg-accent`;
-const ROW_MATCHED = `${ROW_BASE} bg-indigo-50/50 dark:bg-indigo-950/30 hover:bg-indigo-100/50 dark:hover:bg-indigo-900/30 font-semibold`;
+const ROW_MATCHED = `${ROW_BASE} bg-muted/50 hover:bg-muted font-semibold`;
 const ROW_NORMAL = `${ROW_BASE} hover:bg-accent/50`;
 
 const CELL_BASE = "truncate";
-const MATCHED_COLOR = "text-indigo-700 dark:text-indigo-300";
 const MUTED_COLOR = "text-muted-foreground";
 
 interface RequestListItemProps {
@@ -133,7 +132,7 @@ export const RequestListItem = memo(function RequestListItem({
       className={rowClass}
     >
       {hasMatchedRules && (
-        <div className="absolute left-0 top-0 bottom-0 w-0.5 bg-indigo-500 dark:bg-indigo-400" />
+        <div className="absolute left-0 top-0 bottom-0 w-0.5 bg-foreground/30" />
       )}
       {columns.map((col) => 
         col.visible ? (
@@ -168,17 +167,17 @@ function Cell({ columnId, width, minWidth, request, hasMatchedRules, streamConne
     ? { flex: 1, minWidth }
     : { width, flexShrink: 0 };
 
-  const colorClass = hasMatchedRules ? MATCHED_COLOR : MUTED_COLOR;
-  
+  const colorClass = MUTED_COLOR;
+
   switch (columnId) {
     case "method":
       return (
         <span
-          className={`${CELL_BASE} pl-2.5 font-semibold ${hasMatchedRules ? MATCHED_COLOR : getMethodClass(request.method)}`}
+          className={`${CELL_BASE} pl-2.5 font-semibold ${getMethodClass(request.method)}`}
           style={style}
         >
           {hasMatchedRules && (
-            <svg className="inline-block h-3 w-3 mr-1 text-indigo-500" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <svg className="inline-block h-3 w-3 mr-1 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
             </svg>
           )}
@@ -189,7 +188,7 @@ function Cell({ columnId, width, minWidth, request, hasMatchedRules, streamConne
     case "status":
       return (
         <span
-          className={`${CELL_BASE} text-center ${hasMatchedRules ? MATCHED_COLOR : getStatusClass(request.responseStatus)}`}
+          className={`${CELL_BASE} text-center ${getStatusClass(request.responseStatus)}`}
           style={style}
         >
           {request.responseStatus ?? "-"}
@@ -216,9 +215,7 @@ function Cell({ columnId, width, minWidth, request, hasMatchedRules, streamConne
 
     case "host": {
       const isSecure = !!request.tlsInfo;
-      const hostClass = hasMatchedRules 
-        ? MATCHED_COLOR 
-        : (isSecure ? "text-emerald-500" : MUTED_COLOR);
+      const hostClass = isSecure ? "text-emerald-500" : MUTED_COLOR;
       return (
         <span className={`${CELL_BASE} ${hostClass}`} style={style}>
           {request.host}
@@ -229,7 +226,7 @@ function Cell({ columnId, width, minWidth, request, hasMatchedRules, streamConne
     case "path":
       return (
         <span
-          className={`${CELL_BASE} pr-2 ${hasMatchedRules ? MATCHED_COLOR : ""}`}
+          className={`${CELL_BASE} pr-2`}
           style={style}
         >
           {request.path}

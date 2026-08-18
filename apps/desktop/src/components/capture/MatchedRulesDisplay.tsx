@@ -79,13 +79,13 @@ export function MatchedRulesDisplay({ rules, className }: MatchedRulesDisplayPro
       {parsedRules.map((rule, index) => (
         <div 
           key={index} 
-          className="bg-indigo-50/50 dark:bg-indigo-950/30 border border-indigo-200/50 dark:border-indigo-800/50 rounded p-2 text-xs"
+          className="bg-muted/40 border border-border/50 rounded p-2 text-xs"
         >
           {/* Source row */}
           <div className="flex items-center gap-2 min-w-0">
             <span className="text-[10px] text-muted-foreground shrink-0 w-12 uppercase">source</span>
             <span 
-              className="font-mono text-indigo-700 dark:text-indigo-300 truncate flex-1 w-0"
+              className="font-mono text-muted-foreground truncate flex-1 w-0"
               title={rule.source}
             >
               {rule.source}
@@ -97,7 +97,7 @@ export function MatchedRulesDisplay({ rules, className }: MatchedRulesDisplayPro
             <div className="flex items-center gap-2 min-w-0 mt-0.5">
               <span className="text-[10px] text-muted-foreground shrink-0 w-12 uppercase">target</span>
               <span 
-                className="font-mono text-amber-600 dark:text-amber-400 truncate flex-1 w-0"
+                className="font-mono text-muted-foreground truncate flex-1 w-0"
                 title={rule.target}
               >
                 {rule.target}
@@ -109,7 +109,7 @@ export function MatchedRulesDisplay({ rules, className }: MatchedRulesDisplayPro
           {rule.action && (
             <div className="flex items-center gap-2 min-w-0 mt-0.5">
               <span className="text-[10px] text-muted-foreground shrink-0 w-12 uppercase">action</span>
-              <span className="font-mono text-blue-600 dark:text-blue-400">
+              <span className="font-mono text-muted-foreground">
                 {rule.action}
               </span>
             </div>

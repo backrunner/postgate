@@ -136,31 +136,12 @@ export function RequestDetail({ request }: RequestDetailProps) {
         }
         return true;
       })
-      .map(([key, value]) => {
-        // Determine header type for coloring
-        const keyLower = key.toLowerCase();
-        let valueClass = "break-all";
-
-        // Color-code values based on header type
-        if (keyLower === "content-type" || keyLower === "accept") {
-          valueClass += " text-amber-600 dark:text-amber-400";
-        } else if (keyLower === "authorization") {
-          valueClass += " text-rose-600 dark:text-rose-400";
-        } else if (keyLower.startsWith("x-") || keyLower.startsWith("sec-")) {
-          valueClass += " text-purple-600 dark:text-purple-400";
-        } else if (keyLower === "cache-control" || keyLower === "expires" || keyLower === "etag") {
-          valueClass += " text-sky-600 dark:text-sky-400";
-        } else if (keyLower === "location" || keyLower === "referer" || keyLower === "origin") {
-          valueClass += " text-emerald-600 dark:text-emerald-400";
-        }
-
-        return (
-          <div key={key} className="flex gap-2 py-0.5 text-xs border-b border-border/30 last:border-0 font-mono">
-            <span className="font-semibold text-indigo-600 dark:text-indigo-400 min-w-[140px] shrink-0">{formatHeaderName(key)}:</span>
-            <span className={valueClass}>{value}</span>
-          </div>
-        );
-      });
+      .map(([key, value]) => (
+        <div key={key} className="flex gap-2 py-0.5 text-xs border-b border-border/30 last:border-0 font-mono">
+          <span className="font-semibold min-w-[140px] shrink-0">{formatHeaderName(key)}:</span>
+          <span className="break-all">{value}</span>
+        </div>
+      ));
   };
 
   // Extract cookie values from headers
@@ -356,7 +337,7 @@ export function RequestDetail({ request }: RequestDetailProps) {
               {request.matchedRules.length > 0 && (
                 <section>
                   <h3 className="font-semibold mb-1.5 text-xs uppercase text-muted-foreground flex items-center gap-1">
-                    <Zap className="h-3 w-3 text-indigo-500" />
+                    <Zap className="h-3 w-3 text-muted-foreground" />
                     Matched Rules ({request.matchedRules.length})
                   </h3>
                   <MatchedRulesDisplay rules={request.matchedRules} />
@@ -476,7 +457,7 @@ export function RequestDetail({ request }: RequestDetailProps) {
                   <div className="flex items-center gap-1">
                     <span className={cn(
                       "w-2 h-2 rounded-full",
-                      streamConnection.isEnded ? "bg-gray-400" : "bg-emerald-500 animate-pulse"
+                      streamConnection.isEnded ? "bg-zinc-400" : "bg-emerald-500 animate-pulse"
                     )} />
                     <span className="text-muted-foreground">
                       {streamConnection.isEnded ? "Ended" : "Live"}
@@ -498,10 +479,10 @@ export function RequestDetail({ request }: RequestDetailProps) {
                       <div
                         key={msg.id}
                         className={cn(
-                          "flex items-start gap-2 p-2 rounded text-xs font-mono",
+                          "flex items-start gap-2 p-2 rounded text-xs font-mono border-l-2 bg-muted/30",
                           msg.direction === "inbound"
-                            ? "bg-blue-50 dark:bg-blue-950/30"
-                            : "bg-green-50 dark:bg-green-950/30"
+                            ? "border-blue-500"
+                            : "border-emerald-500"
                         )}
                       >
                         {/* Direction indicator */}
@@ -509,7 +490,7 @@ export function RequestDetail({ request }: RequestDetailProps) {
                           "shrink-0 p-1 rounded",
                           msg.direction === "inbound"
                             ? "text-blue-600 dark:text-blue-400"
-                            : "text-green-600 dark:text-green-400"
+                            : "text-emerald-600 dark:text-emerald-400"
                         )}>
                           {msg.direction === "inbound" ? (
                             <ArrowDown className="h-3 w-3" />

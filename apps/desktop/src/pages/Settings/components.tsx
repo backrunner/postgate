@@ -74,11 +74,9 @@ export function Section({
   children: ReactNode;
 }) {
   return (
-    <section className="rounded-lg border bg-card">
-      <div className="px-4 py-3 border-b">
-        <h2 className="text-sm font-medium">{title}</h2>
-      </div>
-      <div className="p-4">{children}</div>
+    <section className="space-y-4 border-b pb-6 last:border-b-0 last:pb-0">
+      <h2 className="text-sm font-medium">{title}</h2>
+      {children}
     </section>
   );
 }
@@ -101,7 +99,7 @@ export function SettingRow({
         <div className="min-w-0">
           <p className="text-sm font-medium">{label}</p>
           {description && (
-            <p className="text-xs text-muted-foreground truncate">{description}</p>
+            <p className="text-xs text-muted-foreground">{description}</p>
           )}
         </div>
       </div>
@@ -127,20 +125,6 @@ export function InfoItem({
   );
 }
 
-export function ProfileChip({ label, active }: { label: string; active: boolean }) {
-  return (
-    <div className="flex h-8 items-center gap-2 rounded-md border bg-muted/20 px-2.5 text-xs">
-      <span
-        className={cn(
-          "h-1.5 w-1.5 rounded-full",
-          active ? "bg-emerald-500" : "bg-muted-foreground/40",
-        )}
-      />
-      <span className="truncate text-muted-foreground">{label}</span>
-    </div>
-  );
-}
-
 export function StatusLine({
   status,
   error,
@@ -153,10 +137,8 @@ export function StatusLine({
   return (
     <div
       className={cn(
-        "flex items-start gap-2 rounded-md border px-3 py-2 text-xs",
-        error
-          ? "border-destructive/20 bg-destructive/10 text-destructive"
-          : "border-emerald-500/20 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+        "flex items-start gap-1.5 text-xs",
+        error ? "text-destructive" : "text-muted-foreground",
       )}
     >
       {error ? (

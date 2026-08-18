@@ -225,7 +225,7 @@
 
     <section class="rules-section">
       <div class="rule-editor" aria-label={copy.ruleExampleAria}>
-        <div class="editor-bar"><span></span><span></span><span></span><b>local.rules</b></div>
+        <div class="editor-bar"><b>local.rules</b></div>
         <pre><code><i>{copy.ruleCommentRoute}</i>
 api.example.com <mark>host://127.0.0.1:3000</mark>
 
@@ -283,8 +283,8 @@ example.com <mark>debug://</mark></code></pre>
     border: 1px solid var(--pg-glass-line);
     border-radius: 8px;
     background: var(--pg-nav-glass);
-    box-shadow: 0 10px 36px color-mix(in srgb, var(--pg-shadow) 20%, transparent);
-    backdrop-filter: blur(24px) saturate(150%);
+    box-shadow: 0 4px 16px color-mix(in srgb, var(--pg-shadow) 8%, transparent);
+    backdrop-filter: blur(20px);
     transform: translateX(-50%);
   }
 
@@ -447,7 +447,7 @@ example.com <mark>debug://</mark></code></pre>
   .scene-axis.gate { left: 58%; background: color-mix(in srgb, var(--pg-primary) 50%, var(--pg-line)); }
   .scene-axis.upstream { left: 92%; }
   .scene-axis.upstream span { right: .7rem; left: auto; }
-  .scene-axis.gate img { position: absolute; top: 45%; left: -1.4rem; width: 2.8rem; height: 2.8rem; border-radius: 8px; box-shadow: 0 12px 30px var(--pg-shadow); }
+  .scene-axis.gate img { position: absolute; top: 45%; left: -1.4rem; width: 2.8rem; height: 2.8rem; border-radius: 8px; box-shadow: 0 4px 14px color-mix(in srgb, var(--pg-shadow) 18%, transparent); }
 
   .route-line {
     position: absolute;
@@ -470,11 +470,9 @@ example.com <mark>debug://</mark></code></pre>
     width: min(15rem, 55%);
     height: 2.4rem;
     padding: 0 .7rem;
-    border: 1px solid var(--pg-glass-line);
+    border: 1px solid var(--pg-line);
     border-radius: 6px;
-    background: var(--pg-packet);
-    box-shadow: 0 10px 28px color-mix(in srgb, var(--pg-shadow) 20%, transparent);
-    backdrop-filter: blur(16px);
+    background: var(--pg-bg);
     color: var(--pg-muted);
     font: .7rem/1 var(--font-mono);
     animation: packet-flow 7s linear infinite;
@@ -500,7 +498,7 @@ example.com <mark>debug://</mark></code></pre>
     position: relative;
     z-index: 3;
     scroll-margin-top: 5rem;
-    padding: 2.5rem 0 5.5rem;
+    padding: 3.5rem 0;
     background: var(--pg-band);
     border-top: 1px solid var(--pg-line);
     border-bottom: 1px solid var(--pg-line);
@@ -515,7 +513,7 @@ example.com <mark>debug://</mark></code></pre>
     margin: 0 auto;
   }
 
-  .workflow-section { padding: 7rem 0; }
+  .workflow-section { padding: 5.5rem 0; }
 
   .section-intro {
     max-width: 48rem;
@@ -564,7 +562,7 @@ example.com <mark>debug://</mark></code></pre>
     grid-template-columns: .75fr 1.25fr;
     align-items: center;
     gap: 5rem;
-    padding: 7rem 0;
+    padding: 5.5rem 0;
     border-top: 1px solid var(--pg-line);
   }
 
@@ -596,21 +594,16 @@ example.com <mark>debug://</mark></code></pre>
     border: 1px solid var(--pg-line);
     border-radius: 8px;
     background: var(--pg-code);
-    box-shadow: 0 24px 60px color-mix(in srgb, var(--pg-shadow) 22%, transparent);
   }
 
-  .editor-bar { display: flex; align-items: center; gap: .4rem; height: 2.7rem; padding: 0 .8rem; border-bottom: 1px solid var(--pg-line); }
-  .editor-bar span { width: .55rem; height: .55rem; border-radius: 50%; background: var(--pg-line); }
-  .editor-bar span:first-child { background: #ef6a5b; }
-  .editor-bar span:nth-child(2) { background: #e7b84b; }
-  .editor-bar span:nth-child(3) { background: #54b66e; }
-  .editor-bar b { margin-left: .5rem; color: var(--pg-muted); font: 500 .7rem/1 var(--font-mono); }
+  .editor-bar { display: flex; align-items: center; gap: .4rem; height: 2.4rem; padding: 0 .8rem; border-bottom: 1px solid var(--pg-line); }
+  .editor-bar b { color: var(--pg-muted); font: 500 .7rem/1 var(--font-mono); }
   .rule-editor pre { margin: 0; padding: 1.5rem; overflow: auto; color: var(--pg-ink); font: .78rem/1.8 var(--font-mono); }
   .rule-editor i { color: var(--pg-editor-comment); font-style: normal; }
   .rule-editor mark { background: transparent; color: var(--pg-editor-action); }
 
   .closing-section {
-    padding: 7rem 0;
+    padding: 5.5rem 0;
     border-top: 1px solid var(--pg-line);
     text-align: center;
   }
@@ -680,6 +673,6 @@ example.com <mark>debug://</mark></code></pre>
   }
 
   @media (prefers-reduced-transparency: reduce) {
-    .landing-nav, .packet { background: var(--pg-surface); backdrop-filter: none; }
+    .landing-nav { background: var(--pg-surface); backdrop-filter: none; }
   }
 </style>

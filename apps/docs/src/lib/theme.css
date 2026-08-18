@@ -32,8 +32,6 @@
   --pg-nav-glass: rgba(255, 255, 255, .72);
   --pg-glass-hover: rgba(255, 255, 255, .72);
   --pg-glass-line: rgba(255, 255, 255, .9);
-  --pg-glass-shadow: 0 24px 70px rgba(24, 24, 27, .12), inset 0 1px 0 rgba(255, 255, 255, .95);
-  --pg-packet: rgba(255, 255, 255, .74);
 }
 
 :root[data-theme="dark"] {
@@ -62,8 +60,6 @@
   --pg-nav-glass: rgba(9, 9, 11, .72);
   --pg-glass-hover: rgba(255, 255, 255, .07);
   --pg-glass-line: rgba(255, 255, 255, .12);
-  --pg-glass-shadow: 0 24px 70px rgba(0, 0, 0, .34), inset 0 1px 0 rgba(255, 255, 255, .1);
-  --pg-packet: rgba(24, 24, 27, .78);
 }
 
 :root[data-theme="dark"] .sd-root {
@@ -92,7 +88,7 @@ button, a {
 .sd-topbar {
   background: color-mix(in srgb, var(--sd-bg) 78%, transparent);
   border-bottom-color: color-mix(in srgb, var(--sd-line) 65%, transparent);
-  backdrop-filter: blur(22px) saturate(150%);
+  backdrop-filter: blur(20px);
 }
 
 .sd-brand img {
@@ -151,7 +147,7 @@ button, a {
 .sd-search-dialog,
 .sd-mobile-menu {
   background: color-mix(in srgb, var(--sd-panel) 78%, transparent);
-  backdrop-filter: blur(24px) saturate(150%);
+  backdrop-filter: blur(20px);
 }
 
 @media (prefers-reduced-transparency: reduce) {

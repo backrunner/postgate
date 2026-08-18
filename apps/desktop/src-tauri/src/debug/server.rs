@@ -670,6 +670,21 @@ fn parse_console_arg(value: serde_json::Value) -> ConsoleArg {
             ConsoleArg::Array(arr.into_iter().map(parse_console_arg).collect())
         }
         serde_json::Value::Object(obj) => {
+            // The inline debug injector uses the same tagged representation
+            // that ConsoleArg exposes to the frontend (`{ type, value }`).
+            // Keep accepting the legacy inject-client format below as well.
+            if obj
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some()
+            {
+                if let Ok(arg) =
+                    serde_json::from_value::<ConsoleArg>(serde_json::Value::Object(obj.clone()))
+                {
+                    return arg;
+                }
+            }
+
             // Check for special types
             if let Some(serde_json::Value::String(t)) = obj.get("__type__") {
                 match t.as_str() {
@@ -784,6 +799,29 @@ mod tests {
         assert_eq!(error["id"], 7);
         assert_eq!(error["error"]["code"], -32000);
         assert_eq!(error["error"]["message"], "not connected");
+    }
+
+    #[test]
+    fn test_parse_console_arg_accepts_inline_injector_tagged_values() {
+        for value in [
+            serde_json::json!({ "type": "string", "value": "hello" }),
+            serde_json::json!({ "type": "number", "value": 42.5 }),
+            serde_json::json!({ "type": "undefined" }),
+            serde_json::json!({
+                "type": "array",
+                "value": [
+                    { "type": "boolean", "value": true },
+                    { "type": "null" }
+                ]
+            }),
+            serde_json::json!({
+                "type": "error",
+                "value": { "name": "Error", "message": "boom", "stack": null }
+            }),
+        ] {
+            let parsed = parse_console_arg(value.clone());
+            assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+        }
     }
 
     #[tokio::test]

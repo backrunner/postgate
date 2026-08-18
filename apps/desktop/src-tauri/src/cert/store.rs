@@ -59,16 +59,27 @@ impl CertStore {
 
         let temp_path_str = temp_path.to_str().unwrap();
 
-        // Use osascript to run the security command with administrator privileges
-        // This will prompt the user for their password via the native macOS dialog
-        // Note: This may fail in development mode (cargo tauri dev) due to missing
-        // GUI session context. It works correctly when running the packaged .app
-        let script = format!(
-            r#"do shell script "security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain '{}'" with administrator privileges"#,
-            temp_path_str
-        );
-
-        let output = Command::new("osascript").args(["-e", &script]).output()?;
+        // Run `security add-trusted-cert` directly as the current user.
+        //
+        // Since macOS 11 the `security` tool itself requests administrator
+        // authorization (via SecTrustSettingsSetTrustSettings) and presents the
+        // native password dialog — but only when it runs inside the user's GUI
+        // session. Wrapping it in osascript's `with administrator privileges`
+        // executes it as root outside that session, so the dialog can never
+        // appear and the call fails with "The authorization was denied since
+        // no user interaction was possible". Invoking it directly lets the
+        // system show its own authorization prompt.
+        let output = Command::new("security")
+            .args([
+                "add-trusted-cert",
+                "-d",
+                "-r",
+                "trustRoot",
+                "-k",
+                "/Library/Keychains/System.keychain",
+                temp_path_str,
+            ])
+            .output()?;
 
         // Clean up temp file
         let _ = std::fs::remove_file(&temp_path);
@@ -76,24 +87,23 @@ impl CertStore {
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             // Check if user cancelled
-            if stderr.contains("User canceled") || stderr.contains("-128") {
+            if stderr.contains("User canceled") || stderr.contains("canceled by the user") {
                 return Err(PostGateError::Certificate(
                     "Installation cancelled by user".into(),
                 ));
             }
-            // Check for authorization denied (common in dev mode)
+            // Authorization UI unavailable (e.g. no GUI session)
             if stderr.contains("authorization was denied") || stderr.contains("no user interaction")
             {
                 return Err(PostGateError::Certificate(
-                    "Cannot install certificate in development mode. Please either: \
-                    1) Build and run the packaged .app, or \
-                    2) Export the certificate and install manually via Keychain Access"
+                    "macOS could not show the authorization dialog. Export the certificate and \
+                    install it manually via Keychain Access, then set it to \"Always Trust\"."
                         .into(),
                 ));
             }
             return Err(PostGateError::Certificate(format!(
                 "Failed to install certificate: {}",
-                stderr
+                stderr.trim()
             )));
         }
 

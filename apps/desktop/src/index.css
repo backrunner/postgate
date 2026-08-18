@@ -92,6 +92,13 @@
   body {
     @apply bg-background text-foreground;
     font-feature-settings: "rlig" 1, "calt" 1;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  :where(input, textarea, [contenteditable="true"], [data-selectable="true"], pre, code, .monaco-editor, .monaco-editor *) {
+    -webkit-user-select: text;
+    user-select: text;
   }
 }
 

@@ -14,12 +14,12 @@ import {
   Bug,
   FileDown,
   FileUp,
-  HardDriveUpload,
   ChevronDown,
   Sun,
   Moon,
   Monitor,
-  Clock3
+  Clock3,
+  LockKeyhole,
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
@@ -48,7 +48,6 @@ import { McpAccessSection } from "./McpAccessSection";
 import {
   formatTimestamp,
   InfoItem,
-  ProfileChip,
   PortInput,
   Section,
   SettingRow,
@@ -827,26 +826,25 @@ export function SettingsPage() {
             </div>
           </Section>
 
-          {/* Profile Transfer */}
-          <Section title="Profile Transfer">
+          {/* Profile */}
+          <Section title="Profile">
             <div className="space-y-4">
-              <div className="flex items-start justify-between gap-4">
-                <div className="flex items-start gap-3 min-w-0">
-                  <div className="h-9 w-9 rounded-lg bg-muted/50 flex items-center justify-center shrink-0 mt-0.5">
-                    <HardDriveUpload className="h-4 w-4 text-muted-foreground" />
-                  </div>
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium">Portable Profile</p>
-                    <p className="text-xs text-muted-foreground mt-0.5 leading-relaxed">
-                      Export or restore rules, values, replay collections, certificate material, UI preferences, and sync setup. Treat profile files as sensitive.
-                    </p>
+              <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium">Backup & restore</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    Rules, values, replay, certificates, and settings.
+                  </p>
+                  <div className="mt-2 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <LockKeyhole className="h-3 w-3 shrink-0" />
+                    <span>Contains private keys and credentials.</span>
                   </div>
                 </div>
-                <div className="flex shrink-0 flex-wrap justify-end gap-2">
+                <div className="flex w-full gap-2 sm:w-auto sm:shrink-0">
                   <Button
                     variant="outline"
                     size="sm"
-                    className="h-8 gap-1.5 text-xs"
+                    className="h-8 flex-1 gap-1.5 text-xs sm:flex-none"
                     onClick={handleImportProfile}
                     disabled={profileBusy !== null}
                   >
@@ -855,25 +853,11 @@ export function SettingsPage() {
                     ) : (
                       <FileUp className="h-3.5 w-3.5" />
                     )}
-                    Import
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-8 gap-1.5 text-xs whitespace-nowrap"
-                    onClick={handleImportWhistleRules}
-                    disabled={profileBusy !== null}
-                  >
-                    {profileBusy === "whistle" ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <FileUp className="h-3.5 w-3.5" />
-                    )}
-                    Import from Whistle
+                    {profileBusy === "import" ? "Restoring" : "Restore"}
                   </Button>
                   <Button
                     size="sm"
-                    className="h-8 gap-1.5 text-xs"
+                    className="h-8 flex-1 gap-1.5 text-xs sm:flex-none"
                     onClick={handleExportProfile}
                     disabled={profileBusy !== null}
                   >
@@ -882,22 +866,13 @@ export function SettingsPage() {
                     ) : (
                       <FileDown className="h-3.5 w-3.5" />
                     )}
-                    Export
+                    {profileBusy === "export" ? "Exporting" : "Export"}
                   </Button>
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2 md:grid-cols-3">
-                <ProfileChip label="Rules" active />
-                <ProfileChip label="Values" active />
-                <ProfileChip label="Replay" active />
-                <ProfileChip label="Certificate" active />
-                <ProfileChip label="UI Settings" active />
-                <ProfileChip label="Sync" active />
-              </div>
-
               {profileSummary && (
-                <div className="grid grid-cols-2 gap-3 rounded-md border bg-muted/20 p-3 md:grid-cols-4">
+                <div className="grid grid-cols-2 gap-3 border-t pt-3 md:grid-cols-4">
                   <InfoItem label="Rule Groups" value={String(profileSummary.ruleGroups)} mono />
                   <InfoItem label="Values" value={String(profileSummary.values)} mono />
                   <InfoItem label="Collections" value={String(profileSummary.collections)} mono />
@@ -906,6 +881,29 @@ export function SettingsPage() {
               )}
 
               <StatusLine status={profileStatus} error={profileError} />
+
+              <div className="flex flex-col gap-3 border-t pt-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium">Whistle rules</p>
+                  <p className="mt-0.5 text-xs text-muted-foreground">
+                    Import an existing rule set.
+                  </p>
+                </div>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-8 w-full gap-1.5 text-xs sm:w-auto"
+                  onClick={handleImportWhistleRules}
+                  disabled={profileBusy !== null}
+                >
+                  {profileBusy === "whistle" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <FileUp className="h-3.5 w-3.5" />
+                  )}
+                  {profileBusy === "whistle" ? "Importing" : "Import rules"}
+                </Button>
+              </div>
             </div>
           </Section>
 

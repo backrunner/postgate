@@ -8,7 +8,6 @@
   interface ReleaseAsset {
     name: string;
     browser_download_url: string;
-    size: number;
   }
 
   interface GithubRelease {
@@ -115,9 +114,6 @@
     return candidates.find((candidate) => /(x64|x86_64)/i.test(candidate.name));
   }
 
-  function formatSize(bytes: number): string {
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  }
 </script>
 
 <div class="release-tool" data-state={state}>
@@ -208,7 +204,7 @@
             <Download size={16} />
             <span>
               <strong>{copy.downloadSilicon}</strong>
-              <small>.dmg · {formatSize(siliconAsset.size)}</small>
+              <small>{release?.tag_name}</small>
             </span>
           </a>
         {:else}
@@ -219,7 +215,7 @@
             <Download size={16} />
             <span>
               <strong>{copy.downloadIntel}</strong>
-              <small>.dmg · {formatSize(intelAsset.size)}</small>
+              <small>{release?.tag_name}</small>
             </span>
           </a>
         {:else}
@@ -354,7 +350,7 @@
     align-items: center;
     gap: .6rem;
     min-height: 3.25rem;
-    padding: 0 .9rem;
+    padding: .65rem .9rem;
     border-radius: 6px;
     font-size: .8rem;
     text-decoration: none;
@@ -377,19 +373,20 @@
 
   .download-button span { min-width: 0; }
 
-  .download-button strong,
-  .download-button small {
+  .download-button strong {
     display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 1.25;
+    overflow-wrap: anywhere;
   }
 
   .download-button small {
+    display: block;
     margin-top: .1rem;
     font-size: .66rem;
     font-weight: 400;
+    line-height: 1.35;
     opacity: .68;
+    overflow-wrap: anywhere;
   }
 
   .download-button.disabled {

@@ -3,7 +3,7 @@
   import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
   import { faApple } from '@fortawesome/free-brands-svg-icons/faApple';
   import { faWindows } from '@fortawesome/free-brands-svg-icons/faWindows';
-  import { Download, ExternalLink, LoaderCircle } from 'lucide-svelte';
+  import { Download, ExternalLink, LoaderCircle, MonitorDown } from 'lucide-svelte';
 
   interface ReleaseAsset {
     name: string;
@@ -39,6 +39,9 @@
       error: 'We could not check release packages right now.',
       loading: 'Checking GitHub for the newest release packages.',
       notes: 'Changelog',
+      mobileEyebrow: 'Desktop only',
+      mobileTitle: 'Continue on your computer',
+      mobileDescription: 'PostGate does not have a mobile app. Open postgate.alkinum.io on your Mac to download and use the desktop app. Windows support is coming soon.',
       platformAria: 'Choose a download platform',
       downloadSilicon: 'Download for Apple silicon',
       downloadIntel: 'Download for Intel',
@@ -56,6 +59,9 @@
       error: '暂时无法检查 Release 安装包。',
       loading: '正在检查最新的 Release 安装包。',
       notes: '更新记录',
+      mobileEyebrow: '仅支持桌面端',
+      mobileTitle: '请在电脑上继续',
+      mobileDescription: 'PostGate 暂无移动端应用。请在 Mac 上访问 postgate.alkinum.io，下载并使用桌面版；Windows 版本正在准备中。',
       platformAria: '选择下载平台',
       downloadSilicon: '下载 Apple 芯片版',
       downloadIntel: '下载 Intel 版',
@@ -115,6 +121,17 @@
 </script>
 
 <div class="release-tool" data-state={state}>
+  <div class="mobile-guidance">
+    <span class="mobile-guidance-icon" aria-hidden="true">
+      <MonitorDown size={22} strokeWidth={1.8} />
+    </span>
+    <div>
+      <p class="eyebrow">{copy.mobileEyebrow}</p>
+      <h2>{copy.mobileTitle}</h2>
+      <p class="mobile-guidance-copy">{copy.mobileDescription}</p>
+    </div>
+  </div>
+
   <div class="release-meta">
     <p class="eyebrow">{channelLabel}</p>
     <div class="version-line">
@@ -220,6 +237,33 @@
     gap: 3rem;
     width: min(1120px, calc(100% - 2rem));
     margin: 0 auto;
+  }
+
+  .mobile-guidance {
+    display: none;
+    align-items: flex-start;
+    gap: .9rem;
+    max-width: 36rem;
+  }
+
+  .mobile-guidance-icon {
+    display: grid;
+    flex: 0 0 2.75rem;
+    place-items: center;
+    width: 2.75rem;
+    height: 2.75rem;
+    border: 1px solid var(--pg-line);
+    border-radius: 7px;
+    background: var(--pg-bg);
+    color: var(--pg-ink);
+  }
+
+  .mobile-guidance-copy {
+    margin: .5rem 0 0;
+    color: var(--pg-muted);
+    font-size: .86rem;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
   }
 
   .eyebrow {
@@ -394,11 +438,15 @@
     to { transform: rotate(360deg); }
   }
 
-  @media (max-width: 820px) {
+  @media (max-width: 820px), (hover: none) and (pointer: coarse) {
     .release-tool {
-      grid-template-columns: 1fr;
-      gap: 1.75rem;
+      display: block;
     }
+
+    .release-meta,
+    .release-body { display: none; }
+
+    .mobile-guidance { display: flex; }
   }
 
   @media (max-width: 580px) {

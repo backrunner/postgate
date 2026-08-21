@@ -264,7 +264,11 @@ example.com <mark>debug://</mark></code></pre>
 
   .landing {
     min-height: 100vh;
-    background: var(--pg-bg);
+    background:
+      radial-gradient(60rem 34rem at 50% -10rem, color-mix(in srgb, var(--pg-muted) 18%, transparent), transparent 72%),
+      radial-gradient(42rem 26rem at 88% 26%, color-mix(in srgb, var(--pg-link) 9%, transparent), transparent 70%),
+      radial-gradient(38rem 24rem at 8% 62%, color-mix(in srgb, var(--pg-link) 5%, transparent), transparent 70%),
+      var(--pg-bg);
     color: var(--pg-ink);
     font-family: var(--font-sans);
   }
@@ -498,10 +502,7 @@ example.com <mark>debug://</mark></code></pre>
     position: relative;
     z-index: 3;
     scroll-margin-top: 5rem;
-    padding: 3.5rem 0;
-    background: var(--pg-band);
-    border-top: 1px solid var(--pg-line);
-    border-bottom: 1px solid var(--pg-line);
+    padding: 4rem 0;
   }
 
   .workflow-section,

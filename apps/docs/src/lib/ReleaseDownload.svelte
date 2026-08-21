@@ -1,8 +1,5 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { FontAwesomeIcon } from '@fortawesome/svelte-fontawesome';
-  import { faApple } from '@fortawesome/free-brands-svg-icons/faApple';
-  import { faWindows } from '@fortawesome/free-brands-svg-icons/faWindows';
   import { Download, ExternalLink, LoaderCircle, MonitorDown } from 'lucide-svelte';
 
   interface ReleaseAsset {
@@ -20,7 +17,6 @@
   }
 
   type MacArch = 'mac-arm' | 'mac-intel';
-  type Platform = 'macos' | 'windows';
 
   const releasesApiUrl = '/api/releases';
   const releasesUrl = 'https://github.com/backrunner/postgate/releases';
@@ -41,7 +37,6 @@
       mobileEyebrow: 'Desktop only',
       mobileTitle: 'Continue on your computer',
       mobileDescription: 'PostGate does not have a mobile app. Open postgate.alkinum.io on your Mac to download and use the desktop app. Windows support is coming soon.',
-      platformAria: 'Choose a download platform',
       downloadSilicon: 'Download for Apple silicon',
       downloadIntel: 'Download for Intel',
       unavailable: 'No package in this release',
@@ -61,7 +56,6 @@
       mobileEyebrow: '仅支持桌面端',
       mobileTitle: '请在电脑上继续',
       mobileDescription: 'PostGate 暂无移动端应用。请在 Mac 上访问 postgate.alkinum.io，下载并使用桌面版；Windows 版本正在准备中。',
-      platformAria: '选择下载平台',
       downloadSilicon: '下载 Apple 芯片版',
       downloadIntel: '下载 Intel 版',
       unavailable: '该版本没有此安装包',
@@ -74,16 +68,36 @@
 
   let state: 'loading' | 'ready' | 'empty' | 'error' = 'loading';
   let release: GithubRelease | null = null;
-  let selectedPlatform: Platform = 'macos';
+  let isWindows = false;
+  let detectedArch: MacArch = 'mac-arm';
 
   $: channelLabel = release?.prerelease ? copy.beta : copy.stable;
   $: siliconAsset = release ? selectAsset(release.assets, 'mac-arm') : undefined;
   $: intelAsset = release ? selectAsset(release.assets, 'mac-intel') : undefined;
+  $: detectedAsset = detectedArch === 'mac-arm' ? siliconAsset : intelAsset;
+  $: alternateAsset = detectedArch === 'mac-arm' ? intelAsset : siliconAsset;
 
   onMount(() => {
-    if (navigator.platform.toLowerCase().includes('win')) selectedPlatform = 'windows';
+    if (navigator.platform.toLowerCase().includes('win')) {
+      isWindows = true;
+    } else {
+      void detectMacArch();
+    }
     void loadAvailableRelease();
   });
+
+  async function detectMacArch() {
+    try {
+      const uaData = (navigator as Navigator & {
+        userAgentData?: { getHighEntropyValues(hints: string[]): Promise<{ architecture?: string }> };
+      }).userAgentData;
+      if (!uaData) return;
+      const { architecture } = await uaData.getHighEntropyValues(['architecture']);
+      if (architecture === 'x86') detectedArch = 'mac-intel';
+    } catch {
+      // Keep the Apple silicon default when arch detection is unavailable.
+    }
+  }
 
   async function loadAvailableRelease() {
     state = 'loading';
@@ -156,28 +170,7 @@
   </div>
 
   <div class="release-body">
-    <div class="platform-switch" role="group" aria-label={copy.platformAria}>
-      <button
-        type="button"
-        class:active={selectedPlatform === 'macos'}
-        aria-pressed={selectedPlatform === 'macos'}
-        on:click={() => selectedPlatform = 'macos'}
-      >
-        <FontAwesomeIcon icon={faApple} fixedWidth style="width: 15px; height: 15px;" />
-        <span>macOS</span>
-      </button>
-      <button
-        type="button"
-        class:active={selectedPlatform === 'windows'}
-        aria-pressed={selectedPlatform === 'windows'}
-        on:click={() => selectedPlatform = 'windows'}
-      >
-        <FontAwesomeIcon icon={faWindows} fixedWidth style="width: 14px; height: 14px;" />
-        <span>Windows</span>
-      </button>
-    </div>
-
-    {#if selectedPlatform === 'windows'}
+    {#if isWindows}
       <div class="platform-note">
         <p>{copy.windowsPreview}</p>
         <a href={releasesUrl} target="_blank" rel="noreferrer">
@@ -186,10 +179,7 @@
         </a>
       </div>
     {:else if state === 'loading'}
-      <div class="download-group" aria-hidden="true">
-        <div class="download-button skeleton"></div>
-        <div class="download-button skeleton"></div>
-      </div>
+      <div class="download-button skeleton" aria-hidden="true"></div>
     {:else if state === 'error'}
       <div class="platform-note">
         <a href={releasesUrl} target="_blank" rel="noreferrer">
@@ -199,28 +189,34 @@
       </div>
     {:else}
       <div class="download-group">
-        {#if siliconAsset}
-          <a class="download-button primary" href={siliconAsset.browser_download_url} download={siliconAsset.name}>
+        {#if detectedAsset}
+          <a class="download-button primary" href={detectedAsset.browser_download_url} download={detectedAsset.name}>
             <Download size={16} />
             <span>
-              <strong>{copy.downloadSilicon}</strong>
+              <strong>{detectedArch === 'mac-arm' ? copy.downloadSilicon : copy.downloadIntel}</strong>
               <small>{release?.tag_name}</small>
             </span>
           </a>
         {:else}
           <span class="download-button disabled">{copy.unavailable}</span>
         {/if}
-        {#if intelAsset}
-          <a class="download-button secondary" href={intelAsset.browser_download_url} download={intelAsset.name}>
+        {#if alternateAsset}
+          <a class="download-button secondary" href={alternateAsset.browser_download_url} download={alternateAsset.name}>
             <Download size={16} />
             <span>
-              <strong>{copy.downloadIntel}</strong>
+              <strong>{detectedArch === 'mac-arm' ? copy.downloadIntel : copy.downloadSilicon}</strong>
               <small>{release?.tag_name}</small>
             </span>
           </a>
-        {:else}
-          <span class="download-button disabled">{copy.unavailable}</span>
         {/if}
+      </div>
+
+      <div class="platform-note">
+        <p>{copy.windowsPreview}</p>
+        <a href={releasesUrl} target="_blank" rel="noreferrer">
+          {copy.viewReleases}
+          <ExternalLink size={12} />
+        </a>
       </div>
     {/if}
   </div>
@@ -229,8 +225,8 @@
 <style>
   .release-tool {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
-    gap: 3rem;
+    grid-template-columns: minmax(0, .95fr) minmax(32rem, 1.05fr);
+    gap: clamp(2rem, 5vw, 5rem);
     width: min(1120px, calc(100% - 2rem));
     margin: 0 auto;
   }
@@ -306,42 +302,12 @@
     display: flex;
     flex-direction: column;
     gap: 1rem;
-  }
-
-  .platform-switch {
-    display: inline-flex;
-    align-self: flex-start;
-    padding: .2rem;
-    border: 1px solid var(--pg-line);
-    border-radius: 7px;
-    background: var(--pg-band);
-  }
-
-  .platform-switch button {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: .45rem;
-    min-height: 1.9rem;
-    padding: 0 .8rem;
-    border: 0;
-    border-radius: 5px;
-    background: transparent;
-    color: var(--pg-muted);
-    font: 600 .78rem/1 var(--sd-font-sans);
-    cursor: pointer;
-    transition: background 160ms ease, color 160ms ease;
-  }
-
-  .platform-switch button.active {
-    background: var(--pg-bg);
-    color: var(--pg-ink);
-    box-shadow: 0 1px 2px color-mix(in srgb, var(--pg-shadow) 10%, transparent);
+    padding-left: 8%;
   }
 
   .download-group {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    display: flex;
+    flex-wrap: wrap;
     gap: .6rem;
   }
 
@@ -349,8 +315,9 @@
     display: flex;
     align-items: center;
     gap: .6rem;
+    width: fit-content;
     min-height: 3.25rem;
-    padding: .65rem .9rem;
+    padding: .65rem 1.1rem;
     border-radius: 6px;
     font-size: .8rem;
     text-decoration: none;
@@ -397,6 +364,7 @@
   }
 
   .download-button.skeleton {
+    width: min(100%, 15rem);
     border: 1px solid var(--pg-line);
     background: var(--pg-bg);
   }
@@ -435,6 +403,13 @@
     to { transform: rotate(360deg); }
   }
 
+  @media (max-width: 920px) {
+    .release-tool {
+      grid-template-columns: minmax(0, 1fr) minmax(25rem, 1.1fr);
+      gap: 2rem;
+    }
+  }
+
   @media (max-width: 820px), (hover: none) and (pointer: coarse) {
     .release-tool {
       display: block;
@@ -448,12 +423,10 @@
 
   @media (max-width: 580px) {
     .release-tool { width: calc(100% - 1rem); }
-    .download-group { grid-template-columns: 1fr; }
   }
 
   @media (prefers-reduced-motion: reduce) {
     .spin { animation: none; }
-    .platform-switch button,
     .download-button { transition: none; }
   }
 </style>

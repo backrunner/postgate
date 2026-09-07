@@ -45,7 +45,7 @@ The proxy binds to localhost by default. Captures, rules, replay collections, ce
 
 ## Install And Run
 
-Download a signed build from [GitHub Releases](https://github.com/backrunner/postgate/releases/latest), or run PostGate from source with Node.js 22.13+, pnpm 11.10+, Rust 1.77+, and the [Tauri 2 platform prerequisites](https://v2.tauri.app/start/prerequisites/):
+Download a signed build from [GitHub Releases](https://github.com/backrunner/postgate/releases/latest), or run PostGate from source with Node.js 22.13+, pnpm 12.3.4+, Rust 1.77+, and the [Tauri 2 platform prerequisites](https://v2.tauri.app/start/prerequisites/):
 
 ```bash
 pnpm install

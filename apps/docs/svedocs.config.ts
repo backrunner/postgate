@@ -94,6 +94,7 @@ export default defineConfig({
         'search.loadingIndex': '正在加载搜索索引…',
         'search.indexError': '无法加载搜索索引。',
         'search.empty': '没有匹配的文档。',
+        'search.close': '关闭搜索',
         'toc.label': '本页内容',
         'heading.anchor': '链接到本节',
         'article.kind.doc': '文档',
@@ -116,8 +117,13 @@ export default defineConfig({
         'postgate.nav.debug': '调试',
         'postgate.nav.plugins': '插件',
         'postgate.nav.download': '下载',
+        'error.status': '错误 {status}',
         'error.notFound.title': '页面未找到',
         'error.notFound.description': '找不到与当前地址对应的页面。',
+        'error.generic.title': '页面加载出错',
+        'error.generic.description': '请求页面时发生了意外错误。',
+        'error.home': '返回首页',
+        'error.docs': '返回文档',
         'error.backToDocs': '返回文档'
       }
     }

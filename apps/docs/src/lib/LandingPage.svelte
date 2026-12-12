@@ -3,7 +3,7 @@
   import { faGithub } from '@fortawesome/free-brands-svg-icons/faGithub';
   import { ArrowRight, BookOpen, Bug, Radar, Repeat2, SlidersHorizontal } from 'lucide-svelte';
   import { ThemeToggle } from 'svedocs/theme';
-  import ReleaseDownload from '$lib/ReleaseDownload.svelte';
+  import ReleaseDownload from '#lib/ReleaseDownload.svelte';
 
   export let locale: 'en' | 'zh' = 'en';
 

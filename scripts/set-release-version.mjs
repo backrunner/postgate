@@ -8,21 +8,30 @@ if (!version || !semverPattern.test(version)) {
 }
 
 for (const path of ["package.json", "apps/desktop/package.json", "apps/desktop/src-tauri/tauri.conf.json"]) {
-  const document = JSON.parse(await readFile(path, "utf8"));
+  const currentContent = await readFile(path, "utf8");
+  const document = JSON.parse(currentContent);
   document.version = version;
-  await writeFile(path, `${JSON.stringify(document, null, 2)}\n`);
+  const nextContent = `${JSON.stringify(document, null, 2)}\n`;
+  if (nextContent !== currentContent) {
+    await writeFile(path, nextContent);
+  }
 }
 
 const cargoPath = "apps/desktop/src-tauri/Cargo.toml";
 const cargoManifest = await readFile(cargoPath, "utf8");
+const cargoVersionPattern =
+  /^(\[package\][^\r\n]*(?:\r?\n(?!\[)[^\r\n]*)*\r?\n[ \t]*version[ \t]*=[ \t]*)"[^"]+"/m;
+
+if (!cargoVersionPattern.test(cargoManifest)) {
+  throw new Error("Could not find the package version in Cargo.toml");
+}
+
 const nextCargoManifest = cargoManifest.replace(
-  /(\[package\][\s\S]*?\nversion\s*=\s*)"[^"]+"/,
+  cargoVersionPattern,
   `$1"${version}"`,
 );
 
-if (nextCargoManifest === cargoManifest) {
-  throw new Error("Could not update the package version in Cargo.toml");
+if (nextCargoManifest !== cargoManifest) {
+  await writeFile(cargoPath, nextCargoManifest);
 }
-
-await writeFile(cargoPath, nextCargoManifest);
 console.log(`Prepared PostGate v${version}`);

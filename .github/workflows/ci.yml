@@ -11,7 +11,7 @@ on:
 env:
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: short
-  NODE_VERSION: 22.13.0
+  NODE_VERSION: 22.19.0
 
 jobs:
   check:

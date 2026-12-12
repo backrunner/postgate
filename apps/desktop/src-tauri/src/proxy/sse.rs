@@ -23,6 +23,9 @@ pub struct SseEvent {
 pub struct SseParser {
     buffer: String,
     current_event: SseEvent,
+    /// Trailing incomplete UTF-8 sequence (1..=3 bytes) split across network chunks.
+    utf8_tail: [u8; 4],
+    utf8_tail_len: usize,
 }
 
 impl SseParser {
@@ -30,22 +33,94 @@ impl SseParser {
         Self {
             buffer: String::new(),
             current_event: SseEvent::default(),
+            utf8_tail: [0; 4],
+            utf8_tail_len: 0,
         }
     }
 
-    /// Feed data into the parser and return any complete events
+    fn push_utf8_chunk(&mut self, mut data: &[u8]) {
+        if self.utf8_tail_len > 0 && !data.is_empty() {
+            // Complete any multi-byte UTF-8 scalar split across the previous chunk boundary.
+            let take = (4 - self.utf8_tail_len).min(data.len());
+            let mut combined = [0u8; 4];
+            combined[..self.utf8_tail_len].copy_from_slice(&self.utf8_tail[..self.utf8_tail_len]);
+            combined[self.utf8_tail_len..self.utf8_tail_len + take]
+                .copy_from_slice(&data[..take]);
+            let total = self.utf8_tail_len + take;
+            match std::str::from_utf8(&combined[..total]) {
+                Ok(valid) => {
+                    self.buffer.push_str(valid);
+                    self.utf8_tail_len = 0;
+                    data = &data[take..];
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&combined[..valid_up_to]).unwrap_or("");
+                        self.buffer.push_str(valid);
+                        let consumed_from_data = valid_up_to.saturating_sub(self.utf8_tail_len);
+                        self.utf8_tail_len = 0;
+                        data = &data[consumed_from_data..];
+                    } else if let Some(err_len) = err.error_len() {
+                        // Genuinely invalid byte sequence — emit U+FFFD and advance past it.
+                        self.buffer.push('\u{FFFD}');
+                        let consumed_from_data = err_len.saturating_sub(self.utf8_tail_len);
+                        self.utf8_tail_len = 0;
+                        data = &data[consumed_from_data.min(data.len())..];
+                    } else {
+                        // Still incomplete (< 4 bytes total because `data` was 1-2 bytes).
+                        self.utf8_tail[..total].copy_from_slice(&combined[..total]);
+                        self.utf8_tail_len = total;
+                        return;
+                    }
+                }
+            }
+        }
+
+        while !data.is_empty() {
+            match std::str::from_utf8(data) {
+                Ok(valid) => {
+                    self.buffer.push_str(valid);
+                    return;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        if let Ok(valid) = std::str::from_utf8(&data[..valid_up_to]) {
+                            self.buffer.push_str(valid);
+                        }
+                        data = &data[valid_up_to..];
+                    }
+                    if let Some(err_len) = err.error_len() {
+                        self.buffer.push('\u{FFFD}');
+                        data = &data[err_len..];
+                    } else {
+                        // Incomplete multi-byte codepoint at the very end of `data` (1..=3 bytes).
+                        self.utf8_tail[..data.len()].copy_from_slice(data);
+                        self.utf8_tail_len = data.len();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Feed data into the parser and return any complete events.
+    ///
+    /// Scans lines with a byte cursor and compacts `self.buffer` at most once
+    /// per `feed()` call (O(N) instead of O(K²) per-line string copies), while
+    /// preserving multi-byte UTF-8 characters split across network chunks.
     pub fn feed(&mut self, data: &[u8]) -> Vec<SseEvent> {
-        let text = String::from_utf8_lossy(data);
-        self.buffer.push_str(&text);
+        self.push_utf8_chunk(data);
 
         let mut events = Vec::new();
+        let mut cursor = 0usize;
 
-        // Process complete lines
-        while let Some(newline_pos) = self.buffer.find('\n') {
-            let line = self.buffer[..newline_pos]
-                .trim_end_matches('\r')
-                .to_string();
-            self.buffer = self.buffer[newline_pos + 1..].to_string();
+        // Process complete lines in one forward pass
+        while let Some(rel_nl) = self.buffer[cursor..].find('\n') {
+            let line_end = cursor + rel_nl;
+            let line = self.buffer[cursor..line_end].trim_end_matches('\r');
+            cursor = line_end + 1;
 
             if line.is_empty() {
                 // Empty line marks end of event
@@ -71,6 +146,12 @@ impl SseParser {
                 }
             }
             // Comment lines (starting with ':') are ignored
+        }
+
+        if cursor >= self.buffer.len() {
+            self.buffer.clear();
+        } else if cursor > 0 {
+            self.buffer.drain(..cursor);
         }
 
         events
@@ -140,5 +221,18 @@ mod tests {
         let events3 = parser.feed(b"ld\n\n");
         assert_eq!(events3.len(), 1);
         assert_eq!(events3[0].data, "hello world");
+    }
+
+    #[test]
+    fn test_sse_parser_preserves_multibyte_utf8_split_across_chunks() {
+        let mut parser = SseParser::new();
+        let raw = "data: 你好🚀世界\n\n".as_bytes();
+        let mut collected = Vec::new();
+        // Feed 1 byte at a time so every 3-byte CJK and 4-byte emoji is split across chunks.
+        for byte in raw {
+            collected.extend(parser.feed(std::slice::from_ref(byte)));
+        }
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].data, "你好🚀世界");
     }
 }

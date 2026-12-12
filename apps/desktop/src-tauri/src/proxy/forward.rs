@@ -242,6 +242,7 @@ async fn forward_http(
     let stream = TcpStream::connect(&addr)
         .await
         .map_err(|e| PostGateError::Proxy(format!("Failed to connect to {}: {}", addr, e)))?;
+    let _ = stream.set_nodelay(true);
 
     let io = TokioIo::new(stream);
 
@@ -314,6 +315,7 @@ async fn forward_https(
     let stream = TcpStream::connect(&addr)
         .await
         .map_err(|e| PostGateError::Proxy(format!("Failed to connect to {}: {}", addr, e)))?;
+    let _ = stream.set_nodelay(true);
 
     // TLS handshake with upstream
     let connector = create_tls_connector()?;

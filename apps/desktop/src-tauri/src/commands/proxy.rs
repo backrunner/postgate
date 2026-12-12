@@ -148,8 +148,18 @@ pub async fn get_request_body(
     id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<Vec<u8>>> {
-    let body = state.body_storage.get_request_body(&id).await;
-    Ok(body.map(|b| b.data.to_vec()))
+    if let Some(body) = state.body_storage.get_request_body(&id).await {
+        return Ok(Some(body.data.to_vec()));
+    }
+    // 0-byte bodies are intentionally omitted from `BodyStorage`; return an
+    // empty Vec directly when `capture_index` confirms the request had 0 bytes
+    // so the UI does not issue a redundant fallback SQLite query on every GET.
+    if let Some(meta) = state.capture_index.get(&id) {
+        if meta.request_size == 0 && (meta.response_status.is_some() || meta.error.is_some()) {
+            return Ok(Some(Vec::new()));
+        }
+    }
+    Ok(None)
 }
 
 /// Get response body by ID
@@ -158,15 +168,21 @@ pub async fn get_response_body(
     id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<Vec<u8>>> {
-    let body = state.body_storage.get_response_body(&id).await;
-    Ok(body.map(|b| b.data.to_vec()))
+    if let Some(body) = state.body_storage.get_response_body(&id).await {
+        return Ok(Some(body.data.to_vec()));
+    }
+    if let Some(meta) = state.capture_index.get(&id) {
+        if meta.response_size == Some(0) {
+            return Ok(Some(Vec::new()));
+        }
+    }
+    Ok(None)
 }
 
 /// Clear all captured data
 #[tauri::command]
 pub async fn clear_captured_data(state: State<'_, Arc<AppState>>) -> Result<()> {
-    state.body_storage.clear().await;
-    state.capture_index.clear();
+    state.clear_captured_memory().await;
     Ok(())
 }
 
@@ -215,14 +231,7 @@ pub async fn get_persisted_response_body(
 /// Clear all captured history (both memory and persistent)
 #[tauri::command]
 pub async fn clear_captured_history(state: State<'_, Arc<AppState>>) -> Result<()> {
-    // Clear memory storage
-    state.body_storage.clear().await;
-    state.capture_index.clear();
-
-    // Clear persistent storage
-    let storage = state.get_captured_storage().await?;
-    storage.clear_all().await?;
-
+    state.clear_captured_all().await?;
     Ok(())
 }
 

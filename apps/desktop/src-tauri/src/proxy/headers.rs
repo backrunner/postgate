@@ -44,38 +44,38 @@ use std::collections::{HashMap, HashSet};
 ///   forwarding path uses the original `HeaderMap` and doesn't read this.
 /// * Everything else joins with `", "` (the general list-form per RFC 7230).
 pub fn headermap_to_flat(headers: &HeaderMap) -> HashMap<String, String> {
-    let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
+    let mut out: HashMap<String, String> = HashMap::with_capacity(headers.len());
     for (name, value) in headers.iter() {
-        let key = name.as_str().to_ascii_lowercase();
-        let v = value.to_str().unwrap_or("").to_string();
-        grouped.entry(key).or_default().push(v);
-    }
-
-    let mut out = HashMap::with_capacity(grouped.len());
-    for (k, mut values) in grouped {
-        let joined = if values.len() == 1 {
-            values.pop().unwrap()
-        } else {
-            match k.as_str() {
-                "cookie" => values.join("; "),
+        // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
+        let key = name.as_str();
+        let val = value.to_str().unwrap_or("");
+        if let Some(existing) = out.get_mut(key) {
+            match key {
+                "cookie" => {
+                    existing.push_str("; ");
+                    existing.push_str(val);
+                }
                 // Set-Cookie does not combine. Keep the first; real forwarding
                 // reads the HeaderMap directly.
-                "set-cookie" => values.into_iter().next().unwrap_or_default(),
-                _ => values.join(", "),
+                "set-cookie" => {}
+                _ => {
+                    existing.push_str(", ");
+                    existing.push_str(val);
+                }
             }
-        };
-        out.insert(k, joined);
+        } else {
+            out.insert(key.to_owned(), val.to_owned());
+        }
     }
     out
 }
 
 /// Hop-by-hop request headers we never forward upstream.
 ///
-/// The historical list (`Connection`, `Keep-Alive`, `Proxy-Connection`,
-/// `Transfer-Encoding`, `Upgrade`, `Host`) lives in
-/// [`crate::proxy::upstream::build_upstream_request`]; we keep it in one
-/// place here so h1 / h2 / proxy-chain paths agree. `Host` is dropped
-/// because hyper derives it from the absolute URI.
+/// Note: `te` is handled separately via [`sanitize_request_te_in_place`] so
+/// `TE: trailers` (permitted by RFC 9113 §8.2.2 and required by gRPC over
+/// HTTP/2) survives while non-`trailers` hop-by-hop encodings are stripped.
+#[inline]
 fn is_hop_by_hop_request_header(name: &str) -> bool {
     matches!(
         name,
@@ -85,11 +85,132 @@ fn is_hop_by_hop_request_header(name: &str) -> bool {
             | "transfer-encoding"
             | "upgrade"
             | "host"
-            | "te"
             | "trailer"
             | "proxy-authenticate"
             | "proxy-authorization"
     )
+}
+
+const HOP_BY_HOP_REQUEST_HEADERS: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "trailer",
+    "proxy-authenticate",
+    "proxy-authorization",
+];
+
+/// Extract custom hop-by-hop header names nominated inside `Connection: a, b`
+/// (RFC 9110 §7.6.1). Allocates nothing in the 99.9% case where `Connection`
+/// is absent or only lists standard tokens (`keep-alive`, `close`, `upgrade`).
+fn collect_connection_nominated_headers(headers: &HeaderMap) -> Option<HashSet<String>> {
+    let mut set: Option<HashSet<String>> = None;
+    for val in headers.get_all("connection") {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for token in raw.split(',') {
+            let t = token.trim();
+            if t.is_empty()
+                || t.eq_ignore_ascii_case("keep-alive")
+                || t.eq_ignore_ascii_case("close")
+                || t.eq_ignore_ascii_case("upgrade")
+            {
+                continue;
+            }
+            set.get_or_insert_with(HashSet::new)
+                .insert(t.to_ascii_lowercase());
+        }
+    }
+    set
+}
+
+/// Normalize `TE` on outgoing requests: keep `te: trailers` (normalized to
+/// lowercase ASCII so `h2`'s byte-exact check accepts it) if any `TE` token is
+/// `"trailers"`, and drop all other `TE` values.
+fn sanitize_request_te_in_place(headers: &mut HeaderMap) {
+    if !headers.contains_key("te") {
+        return;
+    }
+    let has_trailers = headers.get_all("te").iter().any(|val| {
+        val.to_str()
+            .map(|raw| {
+                raw.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("trailers"))
+            })
+            .unwrap_or(false)
+    });
+    headers.remove("te");
+    if has_trailers {
+        headers.insert(
+            HeaderName::from_static("te"),
+            HeaderValue::from_static("trailers"),
+        );
+    }
+}
+
+/// Fast zero-rule path: remove hop-by-hop headers (including custom headers
+/// listed in `Connection`) in place and normalize `TE: trailers`.
+pub fn strip_hop_by_hop_request_headers(headers: &mut HeaderMap) {
+    if let Some(nominated) = collect_connection_nominated_headers(headers) {
+        for name in nominated {
+            if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
+                headers.remove(hn);
+            }
+        }
+    }
+    for name in HOP_BY_HOP_REQUEST_HEADERS {
+        headers.remove(name);
+    }
+    sanitize_request_te_in_place(headers);
+}
+
+/// Fast HTTP/2 response/trailer path: drop forbidden hop-by-hop headers and
+/// normalize valid `TE: trailers` to lowercase ASCII (since `h2` performs a
+/// case-sensitive `te != "trailers"` check that rejects `TE: Trailers`).
+pub fn strip_h2_forbidden_headers_in_place(headers: &mut HeaderMap) {
+    if let Some(nominated) = collect_connection_nominated_headers(headers) {
+        for name in nominated {
+            if let Ok(hn) = HeaderName::from_bytes(name.as_bytes()) {
+                headers.remove(hn);
+            }
+        }
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "upgrade",
+        "host",
+    ] {
+        headers.remove(name);
+    }
+    if headers.contains_key("te") {
+        let all_trailers = headers.get_all("te").iter().all(|te| {
+            te.to_str()
+                .map(|s| s.trim().eq_ignore_ascii_case("trailers"))
+                .unwrap_or(false)
+        });
+        headers.remove("te");
+        if all_trailers {
+            headers.insert(
+                HeaderName::from_static("te"),
+                HeaderValue::from_static("trailers"),
+            );
+        }
+    }
+}
+
+/// Fast `Bytes` equality check: O(1) pointer + length check before falling back
+/// to byte-by-byte comparison. Avoids multi-MB `memcmp` when unmodified bodies
+/// share the same underlying `Bytes` buffer.
+#[inline]
+pub fn bytes_equal_fast(a: &Bytes, b: &Bytes) -> bool {
+    (a.len() == b.len() && a.as_ptr() == b.as_ptr()) || a == b
 }
 
 /// Build the outgoing request `HeaderMap` for the upstream call.
@@ -116,59 +237,70 @@ pub fn build_forward_request_headers(
     let mut out = HeaderMap::with_capacity(original.len());
 
     // 1. Start from the original multi-value map, minus removed / hop-by-hop.
-    let removed: HashSet<String> = headers_to_remove
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let removed: Option<HashSet<String>> = if headers_to_remove.is_empty() {
+        None
+    } else {
+        Some(
+            headers_to_remove
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
+        )
+    };
+
+    let nominated = collect_connection_nominated_headers(original);
 
     for (name, value) in original.iter() {
-        let key_lower = name.as_str().to_ascii_lowercase();
-        if removed.contains(&key_lower) {
+        // `HeaderName::as_str()` is guaranteed lowercase ASCII.
+        let key = name.as_str();
+        if removed.as_ref().is_some_and(|set| set.contains(key)) {
             continue;
         }
-        if is_hop_by_hop_request_header(&key_lower) {
+        if is_hop_by_hop_request_header(key)
+            || nominated.as_ref().is_some_and(|set| set.contains(key))
+        {
             continue;
         }
         // If the rules explicitly modified this header we'll overwrite it
         // below; skip here so the multi-value doesn't leak in as leftovers.
-        if modified_flat
-            .get(&key_lower)
-            .map(|v| v != original_flat.get(&key_lower).unwrap_or(&String::new()))
-            .unwrap_or(false)
-        {
-            continue;
+        if let Some(mod_val) = modified_flat.get(key) {
+            let orig_val = original_flat.get(key).map(String::as_str).unwrap_or("");
+            if mod_val.as_str() != orig_val {
+                continue;
+            }
         }
-        if let Ok(hn) = HeaderName::from_bytes(name.as_str().as_bytes()) {
-            out.append(hn, value.clone());
-        }
+        out.append(name.clone(), value.clone());
     }
 
     // 2. Overlay rule-modified headers. A header is "modified" if:
     //    * its key isn't in original_flat (new header added by rule), OR
     //    * its value differs from original_flat's value (rule changed it).
     for (k, v) in modified_flat {
-        let k_lower = k.to_ascii_lowercase();
-        if removed.contains(&k_lower) {
+        let k_lower: std::borrow::Cow<'_, str> = if k.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(k.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(k.as_str())
+        };
+        let key = k_lower.as_ref();
+        if removed.as_ref().is_some_and(|set| set.contains(key)) {
             continue;
         }
-        if is_hop_by_hop_request_header(&k_lower) {
+        if is_hop_by_hop_request_header(key)
+            || nominated.as_ref().is_some_and(|set| set.contains(key))
+        {
             continue;
         }
-        if k_lower.starts_with(':') {
+        if key.starts_with(':') {
             // Pseudo-headers like :method land here after h2 normalization;
             // never forward them as real HTTP headers.
             continue;
         }
-        let is_new = !original_flat.contains_key(&k_lower);
-        let is_changed = original_flat
-            .get(&k_lower)
-            .map(|orig| orig != v)
-            .unwrap_or(false);
-        if !is_new && !is_changed {
-            continue;
+        match original_flat.get(key) {
+            Some(orig) if orig == v => continue,
+            _ => {}
         }
         if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(k_lower.as_bytes()),
+            HeaderName::from_bytes(key.as_bytes()),
             HeaderValue::from_str(v),
         ) {
             // `insert` semantics: replace all existing values for this name.
@@ -176,6 +308,7 @@ pub fn build_forward_request_headers(
         }
     }
 
+    sanitize_request_te_in_place(&mut out);
     out
 }
 
@@ -188,7 +321,7 @@ pub fn sync_request_body_headers(
     original_body: &Bytes,
     final_body: &Bytes,
 ) {
-    let body_changed = original_body != final_body;
+    let body_changed = !bytes_equal_fast(original_body, final_body);
     if body_changed {
         headers.remove("content-encoding");
         headers.remove("transfer-encoding");
@@ -220,24 +353,29 @@ pub fn build_forward_response_headers(
 ) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(original.len() + modification.cookies.len());
 
-    let removed: HashSet<String> = modification
-        .headers_to_remove
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    let removed: Option<HashSet<String>> = if modification.headers_to_remove.is_empty() {
+        None
+    } else {
+        Some(
+            modification
+                .headers_to_remove
+                .iter()
+                .map(|s| s.to_ascii_lowercase())
+                .collect(),
+        )
+    };
 
     // 1. Passthrough untouched headers from the upstream response with full
     //    multi-value fidelity (critical for Set-Cookie).
     for (name, value) in original.iter() {
-        let key_lower = name.as_str().to_ascii_lowercase();
-        if removed.contains(&key_lower) {
+        // `HeaderName::as_str()` is guaranteed lowercase ASCII.
+        let key = name.as_str();
+        if removed.as_ref().is_some_and(|set| set.contains(key)) {
             continue;
         }
         // Skip keys we're about to overwrite below so the leftover
         // upstream values don't linger.
-        let orig_val = original_flat.get(&key_lower);
-        let mod_val = modification.headers.get(&key_lower);
-        let will_overwrite = match (orig_val, mod_val) {
+        let will_overwrite = match (original_flat.get(key), modification.headers.get(key)) {
             (Some(o), Some(m)) if o != m => true,
             (None, Some(_)) => true,
             _ => false,
@@ -245,29 +383,28 @@ pub fn build_forward_response_headers(
         if will_overwrite {
             continue;
         }
-        if let Ok(hn) = HeaderName::from_bytes(name.as_str().as_bytes()) {
-            out.append(hn, value.clone());
-        }
+        out.append(name.clone(), value.clone());
     }
 
     // 2. Overlay rule-modified response headers (status-code / cookies are
     //    handled separately). These are the keys the applicator actually
     //    touched — set(), append(), or remove()d earlier.
     for (k, v) in &modification.headers {
-        let k_lower = k.to_ascii_lowercase();
-        if removed.contains(&k_lower) {
+        let k_lower: std::borrow::Cow<'_, str> = if k.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(k.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(k.as_str())
+        };
+        let key = k_lower.as_ref();
+        if removed.as_ref().is_some_and(|set| set.contains(key)) {
             continue;
         }
-        let is_new = !original_flat.contains_key(&k_lower);
-        let is_changed = original_flat
-            .get(&k_lower)
-            .map(|orig| orig != v)
-            .unwrap_or(false);
-        if !is_new && !is_changed {
-            continue;
+        match original_flat.get(key) {
+            Some(orig) if orig == v => continue,
+            _ => {}
         }
         if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(k_lower.as_bytes()),
+            HeaderName::from_bytes(key.as_bytes()),
             HeaderValue::from_str(v),
         ) {
             out.insert(name, value);
@@ -276,12 +413,7 @@ pub fn build_forward_response_headers(
 
     // 3. Append `resCookies://` Set-Cookie entries as their own header lines
     //    so the client sees N distinct `Set-Cookie` headers, not one joined
-    //    string. Existing Set-Cookie values from upstream are already in
-    //    `out` via step 1 (or, if the modification map also touched
-    //    "set-cookie", via step 2 — which, combined with the multi-value
-    //    upstream pass-through, is the one case that can't perfectly
-    //    round-trip through a flat map). The appended cookies keep their
-    //    own distinct lines regardless.
+    //    string.
     if !modification.cookies.is_empty() {
         let name = HeaderName::from_static("set-cookie");
         for cookie in &modification.cookies {
@@ -328,6 +460,26 @@ pub fn flat_to_headermap(flat: &HashMap<String, String>) -> HeaderMap {
     out
 }
 
+/// Move an owned `HeaderMap` onto a `hyper::http::response::Builder` with zero
+/// per-header cloning when the builder's header map is still empty.
+pub fn apply_owned_headers_to_response_builder(
+    mut builder: hyper::http::response::Builder,
+    headers: HeaderMap,
+) -> hyper::http::response::Builder {
+    if let Some(target) = builder.headers_mut() {
+        if target.is_empty() {
+            *target = headers;
+        } else {
+            for (name, value) in headers {
+                if let Some(name) = name {
+                    target.append(name, value);
+                }
+            }
+        }
+    }
+    builder
+}
+
 /// Apply a `HeaderMap` to a `hyper::http::response::Builder`, short-circuit
 /// callers use this via a builder extension. The builder has an internal
 /// `HeaderMap` we can mutate directly.
@@ -354,9 +506,10 @@ pub fn apply_headers_to_response_builder_h2(
     let mut builder = builder;
     if let Some(target) = builder.headers_mut() {
         for (name, value) in headers.iter() {
-            let key = name.as_str().to_ascii_lowercase();
+            // `HeaderName::as_str()` is guaranteed lowercase ASCII.
+            let key = name.as_str();
             if matches!(
-                key.as_str(),
+                key,
                 "connection"
                     | "keep-alive"
                     | "proxy-connection"
@@ -369,11 +522,15 @@ pub fn apply_headers_to_response_builder_h2(
             if key == "te" {
                 let ok = value
                     .to_str()
-                    .map(|s| s.eq_ignore_ascii_case("trailers"))
+                    .map(|s| s.trim().eq_ignore_ascii_case("trailers"))
                     .unwrap_or(false);
-                if !ok {
-                    continue;
+                if ok {
+                    target.insert(
+                        HeaderName::from_static("te"),
+                        HeaderValue::from_static("trailers"),
+                    );
                 }
+                continue;
             }
             target.append(name.clone(), value.clone());
         }
@@ -653,5 +810,95 @@ mod tests {
         let out = build_forward_response_headers(&orig, &orig_flat, &modification, None);
         assert!(out.get("x-powered-by").is_none());
         assert!(out.get("content-type").is_some());
+    }
+
+    #[test]
+    fn strip_hop_by_hop_and_h2_forbidden_in_place() {
+        let mut req = HeaderMap::new();
+        req.insert(
+            HeaderName::from_static("connection"),
+            HeaderValue::from_static("keep-alive"),
+        );
+        req.insert(
+            HeaderName::from_static("host"),
+            HeaderValue::from_static("example.com"),
+        );
+        req.insert(
+            HeaderName::from_static("accept"),
+            HeaderValue::from_static("*/*"),
+        );
+        strip_hop_by_hop_request_headers(&mut req);
+        assert!(req.get("connection").is_none());
+        assert!(req.get("host").is_none());
+        assert_eq!(req.get("accept").and_then(|v| v.to_str().ok()), Some("*/*"));
+
+        let mut resp = HeaderMap::new();
+        resp.insert(
+            HeaderName::from_static("transfer-encoding"),
+            HeaderValue::from_static("chunked"),
+        );
+        resp.insert(
+            HeaderName::from_static("te"),
+            HeaderValue::from_static("gzip"),
+        );
+        resp.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("application/json"),
+        );
+        strip_h2_forbidden_headers_in_place(&mut resp);
+        assert!(resp.get("transfer-encoding").is_none());
+        assert!(resp.get("te").is_none());
+        assert_eq!(
+            resp.get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+    }
+
+    #[test]
+    fn preserves_and_normalizes_te_trailers_and_connection_nominated_headers() {
+        let mut req = HeaderMap::new();
+        req.insert(
+            HeaderName::from_static("connection"),
+            HeaderValue::from_static("keep-alive, X-Custom-Hop"),
+        );
+        req.insert(
+            HeaderName::from_static("x-custom-hop"),
+            HeaderValue::from_static("secret-hop"),
+        );
+        req.insert(
+            HeaderName::from_static("te"),
+            HeaderValue::from_static("gzip, Trailers"),
+        );
+        strip_hop_by_hop_request_headers(&mut req);
+        assert!(req.get("connection").is_none());
+        assert!(req.get("x-custom-hop").is_none());
+        assert_eq!(
+            req.get("te").and_then(|v| v.to_str().ok()),
+            Some("trailers"),
+            "gRPC te: trailers must be preserved and lowercased"
+        );
+
+        let mut h2_resp = HeaderMap::new();
+        h2_resp.insert(
+            HeaderName::from_static("te"),
+            HeaderValue::from_static("Trailers"),
+        );
+        strip_h2_forbidden_headers_in_place(&mut h2_resp);
+        assert_eq!(
+            h2_resp.get("te").and_then(|v| v.to_str().ok()),
+            Some("trailers")
+        );
+
+        let mut h2_multi_te = HeaderMap::new();
+        h2_multi_te.append(
+            HeaderName::from_static("te"),
+            HeaderValue::from_static("trailers"),
+        );
+        h2_multi_te.append(
+            HeaderName::from_static("te"),
+            HeaderValue::from_static("gzip"),
+        );
+        strip_h2_forbidden_headers_in_place(&mut h2_multi_te);
+        assert!(h2_multi_te.get("te").is_none());
     }
 }

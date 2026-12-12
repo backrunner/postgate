@@ -3,10 +3,12 @@
 //! This module defines the core types for rule matching and actions,
 //! with full compatibility for whistle rule syntax.
 
+use moka::sync::Cache;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// A rule group containing multiple rules
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,27 +184,23 @@ impl RuleFilters {
 
     pub fn matches_context(&self, ctx: FilterContext<'_>) -> bool {
         // Check method filter
-        if !self.methods.is_empty() {
-            let method_upper = ctx.method.to_uppercase();
-            if !self
+        if !self.methods.is_empty()
+            && !self
                 .methods
                 .iter()
-                .any(|m| m.to_uppercase() == method_upper)
-            {
-                return false;
-            }
+                .any(|m| m.eq_ignore_ascii_case(ctx.method))
+        {
+            return false;
         }
 
         // Check protocol filter
-        if !self.protocols.is_empty() {
-            let proto_lower = ctx.protocol.to_lowercase();
-            if !self
+        if !self.protocols.is_empty()
+            && !self
                 .protocols
                 .iter()
-                .any(|p| p.to_lowercase() == proto_lower)
-            {
-                return false;
-            }
+                .any(|p| p.eq_ignore_ascii_case(ctx.protocol))
+        {
+            return false;
         }
 
         // Check port filter
@@ -212,11 +210,18 @@ impl RuleFilters {
 
         // Check header filters
         for (key, expected_value) in &self.headers {
-            let key_lower = key.to_lowercase();
-            let value = ctx.request_headers.get(&key_lower).or_else(|| {
-                ctx.response_headers
-                    .and_then(|headers| headers.get(&key_lower))
-            });
+            let value = if key.bytes().all(|b| !b.is_ascii_uppercase()) {
+                ctx.request_headers.get(key.as_str()).or_else(|| {
+                    ctx.response_headers
+                        .and_then(|headers| headers.get(key.as_str()))
+                })
+            } else {
+                let key_lower = key.to_ascii_lowercase();
+                ctx.request_headers.get(&key_lower).or_else(|| {
+                    ctx.response_headers
+                        .and_then(|headers| headers.get(&key_lower))
+                })
+            };
             match value {
                 Some(value) if header_value_matches(value, expected_value) => {}
                 _ => return false,
@@ -233,7 +238,7 @@ impl RuleFilters {
             if !self
                 .content_types
                 .iter()
-                .any(|t| ct.to_lowercase().contains(&t.to_lowercase()))
+                .any(|t| contains_ignore_ascii_case(ct, t))
             {
                 return false;
             }
@@ -272,16 +277,23 @@ impl RuleFilters {
             let _ = body;
         }
 
-        // Check host filter
+        // Check host filter (ASCII case-insensitive)
         if !self.hosts.is_empty() {
-            let host = url::Url::parse(ctx.url)
-                .ok()
-                .and_then(|u| u.host_str().map(|h| h.to_string()));
-            if let Some(h) = host {
+            if let Some(h) = extract_url_host_fast(ctx.url) {
+                let h_lower: std::borrow::Cow<'_, str> =
+                    if h.bytes().any(|b| b.is_ascii_uppercase()) {
+                        std::borrow::Cow::Owned(h.to_ascii_lowercase())
+                    } else {
+                        std::borrow::Cow::Borrowed(h)
+                    };
                 if !self.hosts.iter().any(|pattern| {
-                    h == *pattern
-                        || h.ends_with(&format!(".{}", pattern))
-                        || wildcard_match(pattern, &h)
+                    let p_lower: std::borrow::Cow<'_, str> =
+                        if pattern.bytes().any(|b| b.is_ascii_uppercase()) {
+                            std::borrow::Cow::Owned(pattern.to_ascii_lowercase())
+                        } else {
+                            std::borrow::Cow::Borrowed(pattern.as_str())
+                        };
+                    domain_matches(&h_lower, &p_lower) || wildcard_match(&p_lower, &h_lower)
                 }) {
                     return false;
                 }
@@ -298,11 +310,7 @@ impl RuleFilters {
 
         // Check include patterns (supports regex)
         // Whistle: if include is specified, at least ONE must match
-        if !self.include.is_empty() && !self.include.iter().any(|p| pattern_matches(p, ctx.url)) {
-            return false;
-        }
-
-        true
+        self.include.is_empty() || self.include.iter().any(|p| pattern_matches(p, ctx.url))
     }
 }
 
@@ -310,8 +318,58 @@ fn header_value_matches(value: &str, expected: &str) -> bool {
     if expected.starts_with('/') || expected.starts_with('^') || expected.contains(".*") {
         pattern_matches(expected, value)
     } else {
-        value.to_lowercase().contains(&expected.to_lowercase())
+        contains_ignore_ascii_case(value, expected)
     }
+}
+
+#[inline]
+pub(crate) fn domain_matches(host: &str, domain: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let domain = domain.trim_end_matches('.');
+    host.eq_ignore_ascii_case(domain)
+        || (host.len() > domain.len()
+            && host.as_bytes()[host.len() - domain.len()..]
+                .eq_ignore_ascii_case(domain.as_bytes())
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb
+            .windows(nb.len())
+            .any(|window| window.eq_ignore_ascii_case(nb));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+#[inline]
+fn extract_url_host_fast(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map(|(_, r)| r)?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        return Some(&authority[..=end]).filter(|h| h.len() > 2);
+    }
+    Some(
+        authority
+            .split_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(authority),
+    )
+    .filter(|h| !h.is_empty())
 }
 
 /// Pattern for matching requests
@@ -352,10 +410,138 @@ pub struct PatternMatchResult {
     pub remaining_path: String,
 }
 
+/// Pre-parsed request target shared across all candidate rules during a single
+/// `RuleEngine::match_request` pass. Avoids re-parsing the URL with
+/// `url::Url::parse` once per rule.
+pub(crate) struct MatchTarget<'a> {
+    pub url: &'a str,
+    pub scheme: &'a str,
+    pub authority: &'a str,
+    pub host: &'a str,
+    pub port: u16,
+    pub path: &'a str,
+    pub query: Option<&'a str>,
+    pub path_and_query: &'a str,
+}
+
+impl<'a> MatchTarget<'a> {
+    #[inline]
+    fn url_without_query(&self) -> &'a str {
+        match self.url.find(['?', '#']) {
+            Some(idx) => &self.url[..idx],
+            None => self.url,
+        }
+    }
+}
+
 impl Pattern {
     /// Check if this pattern matches a URL
     pub fn matches(&self, url: &str) -> bool {
         self.match_with_remainder(url, 0).matched
+    }
+
+    /// Match pattern using pre-parsed URL components (fast path used by `RuleEngine`).
+    pub(crate) fn match_with_target(&self, target: &MatchTarget<'_>) -> PatternMatchResult {
+        let no_match = PatternMatchResult {
+            matched: false,
+            remaining_path: String::new(),
+        };
+
+        match self {
+            Pattern::Exact(s) => {
+                if target.url == s || target.url_without_query() == s {
+                    PatternMatchResult {
+                        matched: true,
+                        remaining_path: String::new(),
+                    }
+                } else {
+                    no_match
+                }
+            }
+            Pattern::Wildcard(pattern) => PatternMatchResult {
+                matched: whistle_wildcard_match(pattern, target.url),
+                remaining_path: String::new(),
+            },
+            Pattern::Regex(re) => PatternMatchResult {
+                matched: re.is_match(target.url),
+                remaining_path: String::new(),
+            },
+            Pattern::PathPrefix(prefix) => {
+                if target.path.starts_with(prefix.as_str()) {
+                    let rest = &target.path[prefix.len()..];
+                    if rest.is_empty()
+                        || is_path_separator(rest.as_bytes()[0])
+                        || prefix.ends_with('/')
+                    {
+                        let remaining = match target.query {
+                            Some(q) => format!("{rest}?{q}"),
+                            None => rest.to_string(),
+                        };
+                        PatternMatchResult {
+                            matched: true,
+                            remaining_path: remaining,
+                        }
+                    } else {
+                        no_match
+                    }
+                } else {
+                    no_match
+                }
+            }
+            Pattern::All => PatternMatchResult {
+                matched: true,
+                remaining_path: target.path_and_query.to_string(),
+            },
+            Pattern::Domain(domain) => {
+                if domain_matches(target.host, domain) {
+                    PatternMatchResult {
+                        matched: true,
+                        remaining_path: target.path_and_query.to_string(),
+                    }
+                } else {
+                    no_match
+                }
+            }
+            Pattern::Url {
+                protocol,
+                host,
+                path: pattern_path,
+            } => Self::match_url_parts(
+                target.scheme,
+                target.host,
+                target.authority,
+                target.path,
+                target.query,
+                target.path_and_query,
+                protocol.as_deref(),
+                host,
+                pattern_path.as_deref(),
+            ),
+            Pattern::Port(expected_port) => {
+                if target.port == *expected_port {
+                    PatternMatchResult {
+                        matched: true,
+                        remaining_path: target.path_and_query.to_string(),
+                    }
+                } else {
+                    no_match
+                }
+            }
+            Pattern::NoSchema {
+                host,
+                path: pattern_path,
+            } => Self::match_url_parts(
+                target.scheme,
+                target.host,
+                target.authority,
+                target.path,
+                target.query,
+                target.path_and_query,
+                None,
+                host,
+                pattern_path.as_deref(),
+            ),
+        }
     }
 
     /// Match pattern and return remaining path for whistle-compatible path forwarding
@@ -404,11 +590,8 @@ impl Pattern {
             },
             Pattern::PathPrefix(prefix) => {
                 // Whistle: path prefix uses starts_with, not contains
-                let path = if let Ok(parsed) = url::Url::parse(url) {
-                    parsed.path().to_string()
-                } else {
-                    url.to_string()
-                };
+                let parsed = url::Url::parse(url).ok();
+                let path = parsed.as_ref().map(|p| p.path()).unwrap_or(url);
 
                 // starts_with + boundary check
                 if path.starts_with(prefix.as_str()) {
@@ -418,17 +601,13 @@ impl Pattern {
                         || is_path_separator(rest.as_bytes()[0])
                         || prefix.ends_with('/')
                     {
-                        let query = if let Ok(parsed) = url::Url::parse(url) {
-                            parsed
-                                .query()
-                                .map(|q| format!("?{}", q))
-                                .unwrap_or_default()
-                        } else {
-                            String::new()
+                        let remaining = match parsed.as_ref().and_then(|p| p.query()) {
+                            Some(q) => format!("{rest}?{q}"),
+                            None => rest.to_string(),
                         };
                         PatternMatchResult {
                             matched: true,
-                            remaining_path: format!("{}{}", rest, query),
+                            remaining_path: remaining,
                         }
                     } else {
                         no_match
@@ -440,13 +619,13 @@ impl Pattern {
             Pattern::All => {
                 if let Ok(parsed) = url::Url::parse(url) {
                     let path = parsed.path();
-                    let query = parsed
-                        .query()
-                        .map(|q| format!("?{}", q))
-                        .unwrap_or_default();
+                    let remaining = match parsed.query() {
+                        Some(q) => format!("{path}?{q}"),
+                        None => path.to_string(),
+                    };
                     PatternMatchResult {
                         matched: true,
-                        remaining_path: format!("{}{}", path, query),
+                        remaining_path: remaining,
                     }
                 } else {
                     PatternMatchResult {
@@ -460,15 +639,15 @@ impl Pattern {
                 // Whistle: also tries matching with port stripped (isDomain)
                 if let Ok(parsed) = url::Url::parse(url) {
                     let host = parsed.host_str().unwrap_or("");
-                    if host == domain || host.ends_with(&format!(".{}", domain)) {
+                    if domain_matches(host, domain) {
                         let path = parsed.path();
-                        let query = parsed
-                            .query()
-                            .map(|q| format!("?{}", q))
-                            .unwrap_or_default();
+                        let remaining = match parsed.query() {
+                            Some(q) => format!("{path}?{q}"),
+                            None => path.to_string(),
+                        };
                         PatternMatchResult {
                             matched: true,
-                            remaining_path: format!("{}{}", path, query),
+                            remaining_path: remaining,
                         }
                     } else {
                         no_match
@@ -490,13 +669,13 @@ impl Pattern {
                 if port == *expected_port {
                     if let Ok(parsed) = url::Url::parse(url) {
                         let path = parsed.path();
-                        let query = parsed
-                            .query()
-                            .map(|q| format!("?{}", q))
-                            .unwrap_or_default();
+                        let remaining = match parsed.query() {
+                            Some(q) => format!("{path}?{q}"),
+                            None => path.to_string(),
+                        };
                         PatternMatchResult {
                             matched: true,
-                            remaining_path: format!("{}{}", path, query),
+                            remaining_path: remaining,
                         }
                     } else {
                         PatternMatchResult {
@@ -526,78 +705,92 @@ impl Pattern {
         expected_host: &str,
         expected_path: Option<&str>,
     ) -> PatternMatchResult {
+        let parsed = match url::Url::parse(url) {
+            Ok(p) => p,
+            Err(_) => {
+                return PatternMatchResult {
+                    matched: false,
+                    remaining_path: String::new(),
+                };
+            }
+        };
+
+        let url_host = parsed.host_str().unwrap_or("");
+        let url_authority = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
+        let url_path = parsed.path();
+        let query = parsed.query();
+        let path_and_query = match query {
+            Some(q) => std::borrow::Cow::Owned(format!("{url_path}?{q}")),
+            None => std::borrow::Cow::Borrowed(url_path),
+        };
+
+        Self::match_url_parts(
+            parsed.scheme(),
+            url_host,
+            url_authority,
+            url_path,
+            query,
+            &path_and_query,
+            expected_protocol,
+            expected_host,
+            expected_path,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn match_url_parts(
+        scheme: &str,
+        url_host: &str,
+        url_authority: &str,
+        url_path: &str,
+        query: Option<&str>,
+        path_and_query: &str,
+        expected_protocol: Option<&str>,
+        expected_host: &str,
+        expected_path: Option<&str>,
+    ) -> PatternMatchResult {
         let no_match = PatternMatchResult {
             matched: false,
             remaining_path: String::new(),
         };
 
-        let parsed = match url::Url::parse(url) {
-            Ok(p) => p,
-            Err(_) => return no_match,
-        };
-
         // Check protocol
         if let Some(proto) = expected_protocol {
-            if parsed.scheme() != proto {
+            if scheme != proto {
                 return no_match;
             }
         }
 
         // Check host (exact or wildcard)
-        let url_host = parsed.host_str().unwrap_or("");
-        let url_authority = parsed[url::Position::BeforeHost..url::Position::AfterPort].to_string();
         if url_host != expected_host
             && url_authority != expected_host
             && !wildcard_match(expected_host, url_host)
-            && !wildcard_match(expected_host, &url_authority)
+            && !wildcard_match(expected_host, url_authority)
         {
             return no_match;
         }
 
-        let url_path = parsed.path();
-        let query = parsed
-            .query()
-            .map(|q| format!("?{}", q))
-            .unwrap_or_default();
-
         if let Some(p) = expected_path {
-            // Pattern has a path — do prefix matching with boundary check (whistle compatible)
-            let p_normalized = if p.ends_with('/') {
-                p.to_string()
+            // Pattern has a path — prefix matching with whistle boundary check (zero allocations)
+            let matched_prefix = if url_path == p {
+                true
+            } else if url_path.starts_with(p) {
+                p.ends_with('/') || is_path_separator(url_path.as_bytes()[p.len()])
             } else {
-                format!("{}/", p)
-            };
-            let url_path_normalized = if url_path.ends_with('/') || url_path == p {
-                url_path.to_string()
-            } else {
-                format!("{}/", url_path)
+                p.ends_with('/') && url_path.len() + 1 == p.len() && p.starts_with(url_path)
             };
 
-            if url_path.starts_with(p)
-                || url_path_normalized.starts_with(&p_normalized)
-                || url_path == p
-            {
-                // Whistle boundary check: the char after the match must be a separator
-                let after_match_pos = p.len();
-                if after_match_pos < url_path.len() {
-                    let next_byte = url_path.as_bytes()[after_match_pos];
-                    if !is_path_separator(next_byte) && !p.ends_with('/') {
-                        return no_match;
-                    }
-                }
-
+            if matched_prefix {
                 let remaining = if url_path.len() > p.len() {
-                    &url_path[p.len()..]
+                    url_path[p.len()..].trim_start_matches('/')
                 } else {
                     ""
                 };
-                let remaining = remaining.trim_start_matches('/');
-                let remaining = if remaining.is_empty() && query.is_empty() {
-                    String::new()
-                } else if remaining.is_empty() {
-                    query
-                } else {
-                    format!("/{}{}", remaining, query)
+                let remaining = match (remaining.is_empty(), query) {
+                    (true, None) => String::new(),
+                    (true, Some(q)) => format!("?{q}"),
+                    (false, None) => format!("/{remaining}"),
+                    (false, Some(q)) => format!("/{remaining}?{q}"),
                 };
                 PatternMatchResult {
                     matched: true,
@@ -610,7 +803,7 @@ impl Pattern {
             // No path in pattern — match host only, keep full path
             PatternMatchResult {
                 matched: true,
-                remaining_path: format!("{}{}", url_path, query),
+                remaining_path: path_and_query.to_string(),
             }
         }
     }
@@ -623,7 +816,7 @@ impl Pattern {
             Pattern::Regex(re) => re.is_match(host),
             Pattern::PathPrefix(_) => false,
             Pattern::All => true,
-            Pattern::Domain(domain) => host == domain || host.ends_with(&format!(".{}", domain)),
+            Pattern::Domain(domain) => domain_matches(host, domain),
             Pattern::Url {
                 host: pattern_host,
                 path,
@@ -655,32 +848,69 @@ fn is_path_separator(b: u8) -> bool {
     b == b'/' || b == b'?' || b == b'\\'
 }
 
-/// Simple wildcard matching (basic `*` and `?`)
-/// Used for host matching and simple cases
+/// Simple wildcard matching (basic `*` and `?`) using O(N + M) two-pointer
+/// iterative glob matching. Zero heap allocations for ASCII inputs and
+/// immune to exponential backtracking on multi-`*` patterns.
 pub fn wildcard_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_match_slice(pattern.as_bytes(), text.as_bytes(), b'*', b'?');
+    }
     let pattern_chars: Vec<char> = pattern.chars().collect();
     let text_chars: Vec<char> = text.chars().collect();
+    wildcard_match_slice(&pattern_chars, &text_chars, '*', '?')
+}
 
-    fn match_helper(pattern: &[char], text: &[char]) -> bool {
-        match (pattern.first(), text.first()) {
-            (None, None) => true,
-            (Some('*'), _) => {
-                match_helper(&pattern[1..], text)
-                    || (!text.is_empty() && match_helper(pattern, &text[1..]))
-            }
-            (Some('?'), Some(_)) => match_helper(&pattern[1..], &text[1..]),
-            (Some(p), Some(t)) if *p == *t => match_helper(&pattern[1..], &text[1..]),
-            (None, Some(_)) => false,
-            (Some(_), None) => pattern.iter().all(|&c| c == '*'),
-            _ => false,
+#[inline]
+fn wildcard_match_slice<T: PartialEq + Copy>(
+    pattern: &[T],
+    text: &[T],
+    star: T,
+    question: T,
+) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx: usize = 0;
+
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == question || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == star {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
         }
     }
 
-    match_helper(&pattern_chars, &text_chars)
+    while pi < pattern.len() && pattern[pi] == star {
+        pi += 1;
+    }
+
+    pi == pattern.len()
+}
+
+/// Global bounded cache for compiled regexes used by rule filters, whistle
+/// multi-star wildcards, and replace actions. Cloning a `Regex` is an O(1)
+/// `Arc` increment inside the `regex` crate.
+pub(crate) fn cached_regex(pattern: &str) -> Option<Regex> {
+    static CACHE: OnceLock<Cache<String, Option<Regex>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Cache::builder().max_capacity(2048).build());
+    if let Some(existing) = cache.get(pattern) {
+        return existing;
+    }
+    let compiled = Regex::new(pattern).ok();
+    cache.insert(pattern.to_string(), compiled.clone());
+    compiled
 }
 
 /// Whistle-compatible wildcard matching for URL patterns.
-/// Compiles a whistle wildcard URL pattern to regex and matches.
+/// Compiles a whistle wildcard URL pattern to a cached regex and matches.
 ///
 /// Whistle wildcard semantics:
 /// - Domain: `*` = single segment `[^/?.]*`, `**` = any non-/? chars `[^/?]*`, `***` with `.` = optional subdomain
@@ -692,8 +922,17 @@ fn whistle_wildcard_match(pattern: &str, text: &str) -> bool {
         return wildcard_match(pattern, text);
     }
 
-    // Compile to regex
-    if let Some(re) = compile_whistle_wildcard(pattern) {
+    static WILDCARD_CACHE: OnceLock<Cache<String, Option<Regex>>> = OnceLock::new();
+    let cache = WILDCARD_CACHE.get_or_init(|| Cache::builder().max_capacity(1024).build());
+    let compiled = if let Some(existing) = cache.get(pattern) {
+        existing
+    } else {
+        let re = compile_whistle_wildcard(pattern);
+        cache.insert(pattern.to_string(), re.clone());
+        re
+    };
+
+    if let Some(re) = compiled {
         re.is_match(text)
     } else {
         wildcard_match(pattern, text)
@@ -891,21 +1130,56 @@ pub fn parse_regex_with_flags(pattern: &str) -> Option<String> {
     None
 }
 
+#[derive(Clone)]
+enum CachedFilterPattern {
+    Regex(Regex),
+    Literal,
+}
+
 /// Match pattern against text, supporting both substring and regex.
 /// Used by includeFilter/excludeFilter and filter:// patterns.
+/// Compiled regexes are cached globally so hot-path filter evaluation never
+/// recompiles the same regex on every request.
 pub fn pattern_matches(pattern: &str, text: &str) -> bool {
+    // Fast path for plain literal substrings (skip cache lookup completely)
+    let looks_like_regex = pattern.starts_with('/')
+        || pattern.starts_with('^')
+        || pattern.contains(".*")
+        || pattern.ends_with('$');
+    if !looks_like_regex {
+        return text.contains(pattern);
+    }
+
+    static FILTER_CACHE: OnceLock<Cache<String, CachedFilterPattern>> = OnceLock::new();
+    let cache = FILTER_CACHE.get_or_init(|| Cache::builder().max_capacity(2048).build());
+
+    let entry = if let Some(existing) = cache.get(pattern) {
+        existing
+    } else {
+        let compiled = compile_filter_pattern(pattern);
+        cache.insert(pattern.to_string(), compiled.clone());
+        compiled
+    };
+
+    match entry {
+        CachedFilterPattern::Regex(re) => re.is_match(text),
+        CachedFilterPattern::Literal => text.contains(pattern),
+    }
+}
+
+fn compile_filter_pattern(pattern: &str) -> CachedFilterPattern {
     // Try whistle-style /regex/flags format first
     if pattern.starts_with('/') {
         if let Some(regex_str) = parse_regex_with_flags(pattern) {
             if let Ok(re) = Regex::new(&regex_str) {
-                return re.is_match(text);
+                return CachedFilterPattern::Regex(re);
             }
         }
         // Fallback: try treating content (minus outer slashes) as regex
         let trimmed = pattern.trim_matches('/');
         if !trimmed.is_empty() {
             if let Ok(re) = Regex::new(trimmed) {
-                return re.is_match(text);
+                return CachedFilterPattern::Regex(re);
             }
         }
     }
@@ -913,12 +1187,11 @@ pub fn pattern_matches(pattern: &str, text: &str) -> bool {
     // Try as regex if it looks like a regex pattern
     if pattern.starts_with('^') || pattern.contains(".*") || pattern.ends_with('$') {
         if let Ok(re) = Regex::new(pattern) {
-            return re.is_match(text);
+            return CachedFilterPattern::Regex(re);
         }
     }
 
-    // Fallback to substring match
-    text.contains(pattern)
+    CachedFilterPattern::Literal
 }
 
 /// Action to perform when a rule matches (whistle compatible)
@@ -1265,6 +1538,13 @@ mod tests {
         assert!(wildcard_match("*", "anything"));
         assert!(wildcard_match("test?", "test1"));
         assert!(!wildcard_match("test?", "test12"));
+        // Multi-star worst-case backtracking input (must finish in linear time)
+        let pathological_text = "a".repeat(64);
+        assert!(!wildcard_match(
+            "a*a*a*a*a*a*a*a*a*a*b",
+            &pathological_text
+        ));
+        assert!(wildcard_match("*.测试.com", "sub.测试.com"));
     }
 
     #[test]

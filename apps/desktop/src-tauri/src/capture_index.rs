@@ -44,20 +44,42 @@ impl CaptureIndex {
         }
     }
 
-    pub fn record(&self, data: CapturedRequestData) {
+    pub fn record(&self, mut data: CapturedRequestData) {
         let id = data.id.clone();
-        let is_new = !self.entries.contains_key(&id);
-        self.entries.insert(id.clone(), data);
-
-        if !is_new {
-            return;
-        }
-
+        // Acquire `order` before touching `entries` so `record()` and `clear()`
+        // follow a consistent lock order and never leak orphaned entries.
         let mut order = self.order.lock();
-        order.push_front(id);
-        while order.len() > self.max_entries {
-            if let Some(removed) = order.pop_back() {
-                self.entries.remove(&removed);
+        match self.entries.entry(id.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(mut existing) => {
+                // Coalesce `Started` fields (`remote_addr`, `request_headers`,
+                // `content_type`, `tls_version`) when `Completed`/`Error` updates
+                // omit them, matching SQLite's COALESCE upsert semantics.
+                let prev = existing.get();
+                if data.remote_addr.is_none() {
+                    data.remote_addr = prev.remote_addr.clone();
+                }
+                if data.request_headers.is_none() {
+                    data.request_headers = prev.request_headers.clone();
+                }
+                if data.content_type.is_none() {
+                    data.content_type = prev.content_type.clone();
+                }
+                if data.tls_version.is_none() {
+                    data.tls_version = prev.tls_version.clone();
+                }
+                if data.request_size == 0 && prev.request_size > 0 {
+                    data.request_size = prev.request_size;
+                }
+                existing.insert(data);
+            }
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                vacant.insert(data);
+                order.push_front(id);
+                while order.len() > self.max_entries {
+                    if let Some(removed) = order.pop_back() {
+                        self.entries.remove(&removed);
+                    }
+                }
             }
         }
     }
@@ -67,8 +89,9 @@ impl CaptureIndex {
     }
 
     pub fn clear(&self) {
+        let mut order = self.order.lock();
         self.entries.clear();
-        self.order.lock().clear();
+        order.clear();
     }
 
     pub fn search(&self, mut query: CaptureIndexQuery) -> CaptureIndexPage {
@@ -187,4 +210,46 @@ pub(crate) fn capture_matches(data: &CapturedRequestData, query: &CaptureIndexQu
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_coalesces_started_fields_on_completed_update() {
+        let index = CaptureIndex::new(8);
+        index.record(CapturedRequestData {
+            id: "req-1".into(),
+            method: "GET".into(),
+            url: "https://example.com/a".into(),
+            host: "example.com".into(),
+            path: "/a".into(),
+            remote_addr: Some("127.0.0.1:54321".into()),
+            tls_version: Some("TLS 1.3".into()),
+            content_type: Some("application/json".into()),
+            request_size: 42,
+            ..Default::default()
+        });
+
+        // Completed event omitting remote_addr / request_size must preserve Started metadata.
+        index.record(CapturedRequestData {
+            id: "req-1".into(),
+            method: "GET".into(),
+            url: "https://example.com/a".into(),
+            host: "example.com".into(),
+            path: "/a".into(),
+            response_status: Some(200),
+            response_size: Some(0),
+            ..Default::default()
+        });
+
+        let entry = index.get("req-1").unwrap();
+        assert_eq!(entry.response_status, Some(200));
+        assert_eq!(entry.response_size, Some(0));
+        assert_eq!(entry.request_size, 42);
+        assert_eq!(entry.remote_addr.as_deref(), Some("127.0.0.1:54321"));
+        assert_eq!(entry.tls_version.as_deref(), Some("TLS 1.3"));
+        assert_eq!(entry.content_type.as_deref(), Some("application/json"));
+    }
 }

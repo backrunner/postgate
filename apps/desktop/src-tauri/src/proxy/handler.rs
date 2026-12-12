@@ -5,8 +5,9 @@ use crate::plugin::{PluginRequest, PluginRequestContext, PluginResponse};
 use crate::proxy::body::{collect_body, CapturedBody, RequestCapturingBody, MAX_BODY_SIZE};
 use crate::proxy::error_page::ProxyErrorKind;
 use crate::proxy::headers::{
-    apply_headers_to_response_builder, build_forward_request_headers,
-    build_forward_response_headers, flat_to_headermap, headermap_to_flat,
+    apply_headers_to_response_builder, apply_owned_headers_to_response_builder,
+    build_forward_request_headers, build_forward_response_headers, bytes_equal_fast,
+    flat_to_headermap, headermap_to_flat, strip_hop_by_hop_request_headers,
     sync_request_body_headers,
 };
 use crate::proxy::sse;
@@ -164,12 +165,15 @@ async fn handle_request(
         .map(|r| r.rule.raw_line.clone())
         .collect();
 
+    let (parts, body) = req.into_parts();
+    let has_matched_rules = !matched_rules.is_empty();
+
     // Buffer only when a matched action actually needs request bytes. The
     // common pass-through case keeps the Incoming body intact and streams it
     // through a bounded capture wrapper later.
-    let (parts, body) = req.into_parts();
-    let buffer_request_body = rules_require_request_body(&matched_rules)
-        || rules_may_short_circuit_request(&matched_rules);
+    let buffer_request_body = has_matched_rules
+        && (rules_require_request_body(&matched_rules)
+            || rules_may_short_circuit_request(&matched_rules));
     let (request_body, streaming_body) = if buffer_request_body {
         let request_body = match collect_body(body, MAX_BODY_SIZE).await {
             Ok(body) => body,
@@ -205,14 +209,59 @@ async fn handle_request(
             .unwrap_or(0),
     ));
 
-    // Ensure the in-memory values store is populated so `{name}` references
-    // in rule actions resolve on the first request after startup.
-    let _ = ctx.app_state.ensure_values_loaded().await;
-
-    // Build query + cookie maps for template interpolation.
-    let query_map = build_query_map(&uri);
-    let cookie_map = build_cookie_map(&request_headers);
-    let now_ms = chrono::Utc::now().timestamp_millis();
+    // Zero-rule fast path: skip values DB check, query/cookie parsing,
+    // remote resource fetch, and rule applicator when no rules matched.
+    let (query_map, cookie_map, now_ms, mut remote_resources, mut request_modification) =
+        if has_matched_rules {
+            let _ = ctx.app_state.ensure_values_loaded().await;
+            let query_map = build_query_map(&uri);
+            let cookie_map = build_cookie_map(&request_headers);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let values_ctx = RequestCtx {
+                url: &uri,
+                method: &method,
+                client_ip: &client_ip,
+                req_headers: &request_headers,
+                query: &query_map,
+                req_cookies: &cookie_map,
+                now_ms,
+            };
+            let remote_resources: ResolvedResources = ctx
+                .remote_resource_cache
+                .fetch_all(
+                    &ctx.upstream_client,
+                    &remote_resource_urls_for_request(&matched_rules),
+                )
+                .await;
+            let resolve_ctx = ResolveCtx {
+                store: Some(&ctx.app_state.values_store),
+                ctx: Some(&values_ctx),
+                remote_resources: Some(&remote_resources),
+            };
+            let request_modification = apply_request_rules_with_values(
+                &matched_rules,
+                &uri,
+                &method,
+                &request_headers,
+                request_body.as_ref().map(|body| &body.data),
+                &resolve_ctx,
+            );
+            (
+                query_map,
+                cookie_map,
+                now_ms,
+                remote_resources,
+                request_modification,
+            )
+        } else {
+            (
+                HashMap::new(),
+                HashMap::new(),
+                timestamp,
+                ResolvedResources::new(),
+                crate::rules::RequestModification::default(),
+            )
+        };
     let values_ctx = RequestCtx {
         url: &uri,
         method: &method,
@@ -222,36 +271,12 @@ async fn handle_request(
         req_cookies: &cookie_map,
         now_ms,
     };
-    let mut remote_resources: ResolvedResources = ctx
-        .remote_resource_cache
-        .fetch_all(
-            &ctx.upstream_client,
-            &remote_resource_urls_for_request(&matched_rules),
-        )
-        .await;
-
-    // Apply request rules
-    let mut request_modification = {
-        let resolve_ctx = ResolveCtx {
-            store: Some(&ctx.app_state.values_store),
-            ctx: Some(&values_ctx),
-            remote_resources: Some(&remote_resources),
-        };
-        apply_request_rules_with_values(
-            &matched_rules,
-            &uri,
-            &method,
-            &request_headers,
-            request_body.as_ref().map(|body| &body.data),
-            &resolve_ctx,
-        )
-    };
 
     // `enable://abort` — tear down the connection without a normal response.
     // Maps to whistle's abort feature, used to simulate peer resets during
     // testing. We send `Connection: close` with an empty body and 444; hyper
     // then closes the TCP connection after flushing.
-    if crate::rules::should_abort(&request_modification) {
+    if has_matched_rules && crate::rules::should_abort(&request_modification) {
         tracing::debug!("abort:// matched for {}; closing connection", uri);
         return Ok(Response::builder()
             .status(444) // nginx convention: "no response"
@@ -269,7 +294,11 @@ async fn handle_request(
         .as_deref()
         .and_then(|m| Method::from_bytes(m.as_bytes()).ok())
         .unwrap_or_else(|| parts.method.clone());
-    let final_method_str = final_method.to_string();
+    let final_method_str = if request_modification.method.is_some() {
+        final_method.to_string()
+    } else {
+        method.clone()
+    };
 
     let mut body_to_send = request_modification
         .body
@@ -288,75 +317,96 @@ async fn handle_request(
     }
 
     // Build the target URI using ForwardTarget for whistle-compatible path forwarding.
-    let base_target_uri = if let Some(target) = &request_modification.target_host {
-        let remaining_path = request_modification.remaining_path.as_deref().unwrap_or("");
+    let url_modified = request_modification.target_host.is_some()
+        || request_modification.path.is_some()
+        || request_modification.query_params.is_some();
+    let target_uri = if url_modified {
+        let base_target_uri = if let Some(target) = &request_modification.target_host {
+            let remaining_path = request_modification.remaining_path.as_deref().unwrap_or("");
 
-        match super::forward::ForwardTarget::parse(target, remaining_path, &protocol) {
-            Ok(ft) => {
-                tracing::debug!(
-                    "Forwarding {} to {} (remaining: {})",
-                    uri,
-                    ft.build_url(),
-                    remaining_path
-                );
-                ft.build_url()
+            match super::forward::ForwardTarget::parse(target, remaining_path, &protocol) {
+                Ok(ft) => {
+                    tracing::debug!(
+                        "Forwarding {} to {} (remaining: {})",
+                        uri,
+                        ft.build_url(),
+                        remaining_path
+                    );
+                    ft.build_url()
+                }
+                Err(e) => {
+                    tracing::error!("Failed to parse target {}: {}", target, e);
+                    uri.clone()
+                }
             }
+        } else {
+            uri.clone()
+        };
+        match super::forward::apply_request_url_modifications(
+            &base_target_uri,
+            request_modification.path.as_deref(),
+            request_modification.query_params.as_deref(),
+        ) {
+            Ok(url) => url,
             Err(e) => {
-                tracing::error!("Failed to parse target {}: {}", target, e);
-                parts.uri.to_string()
+                tracing::error!("Failed to apply URL modifications for {}: {}", uri, e);
+                base_target_uri
             }
         }
     } else {
-        parts.uri.to_string()
-    };
-    let target_uri = match super::forward::apply_request_url_modifications(
-        &base_target_uri,
-        request_modification.path.as_deref(),
-        request_modification.query_params.as_deref(),
-    ) {
-        Ok(url) => url,
-        Err(e) => {
-            tracing::error!("Failed to apply URL modifications for {}: {}", uri, e);
-            base_target_uri
-        }
+        uri.clone()
     };
     let display_uri = target_uri.clone();
-    let display_path = path_and_query_from_url(&display_uri).unwrap_or_else(|| path.clone());
+    let display_path = if url_modified {
+        path_and_query_from_url(&display_uri).unwrap_or_else(|| path.clone())
+    } else {
+        path.clone()
+    };
 
-    // Build the outgoing request headers as soon as the final URL/body are
-    // known so reqWrite:// also fires for short-circuit/plugin responses.
-    let forward_header_map: HeaderMap = build_forward_request_headers(
-        &original_request_headers,
-        &request_headers,
-        &request_modification.headers,
-        &request_modification.headers_to_remove,
-    );
-    let forward_headers = headermap_to_flat(&forward_header_map);
-    persist_request_writes(
-        &request_modification.write_files,
-        RequestWriteContext {
-            method: &final_method_str,
-            url: &target_uri,
-            headers: &forward_headers,
-            body: &body_to_send,
-            force: is_enabled(&request_modification, feature::FORCE_REQ_WRITE),
-        },
-    );
+    // Build the outgoing request headers: when no rules matched, strip
+    // hop-by-hop headers in place without cloning or diffing against flat maps.
+    let forward_header_map: HeaderMap = if has_matched_rules {
+        build_forward_request_headers(
+            &original_request_headers,
+            &request_headers,
+            &request_modification.headers,
+            &request_modification.headers_to_remove,
+        )
+    } else {
+        let mut hm = parts.headers;
+        strip_hop_by_hop_request_headers(&mut hm);
+        hm
+    };
+    if !request_modification.write_files.is_empty() {
+        let forward_headers = headermap_to_flat(&forward_header_map);
+        persist_request_writes(
+            &request_modification.write_files,
+            RequestWriteContext {
+                method: &final_method_str,
+                url: &target_uri,
+                headers: &forward_headers,
+                body: &body_to_send,
+                force: is_enabled(&request_modification, feature::FORCE_REQ_WRITE),
+            },
+        );
+    }
 
     // Emit request started event (after rule match so `disable://capture`
     // can suppress it). Users typically care about the Completed event in
     // the UI, but we still want to surface Started for long-running requests.
-    let capture = crate::rules::capture_enabled(&request_modification);
-    let force_res_write = is_enabled(&request_modification, feature::FORCE_RES_WRITE);
+    let capture = !has_matched_rules || crate::rules::capture_enabled(&request_modification);
+    let force_res_write =
+        has_matched_rules && is_enabled(&request_modification, feature::FORCE_RES_WRITE);
     if let (true, Some(request_body)) = (capture, request_body.as_ref()) {
-        ctx.body_storage
-            .store_request_body(&request_id, request_body.clone())
-            .await;
-        ctx.app_state
-            .persist_body(request_id.clone(), request_body.capture_bytes(), true);
+        if request_body.size > 0 {
+            ctx.body_storage
+                .store_request_body_sync(&request_id, request_body.clone());
+            ctx.app_state
+                .persist_body(request_id.clone(), request_body.capture_bytes(), true);
+        }
     }
     if capture {
-        ctx.app_state.emit_request_event(&CapturedRequestEvent {
+        ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
             id: request_id.clone(),
             event_type: RequestEventType::Started,
             data: CapturedRequestData {
@@ -614,21 +664,16 @@ async fn handle_request(
         tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
     }
 
-    // Rebuild request with modified body and headers
+    // Rebuild request with modified body and move forward_header_map directly.
     let mut new_req = Request::builder()
         .method(final_method.clone())
         .uri(&target_uri);
 
-    // Apply the preserved/merged header map.
-    {
-        if let Some(dst) = new_req.headers_mut() {
-            for (name, value) in forward_header_map.iter() {
-                dst.append(name.clone(), value.clone());
-            }
-        }
+    if let Some(dst) = new_req.headers_mut() {
+        *dst = forward_header_map;
     }
 
-    let outgoing_body = match streaming_body {
+    let outgoing_body: super::upstream::UpstreamBody = match streaming_body {
         Some(body) => RequestCapturingBody::new(
             body,
             request_id.clone(),
@@ -637,6 +682,7 @@ async fn handle_request(
             request_size.clone(),
             capture,
         )
+        .map_err(|e| -> super::upstream::UpstreamBoxError { Box::new(e) })
         .boxed(),
         None => Full::new(body_to_send.clone())
             .map_err(|_| unreachable!())
@@ -651,7 +697,8 @@ async fn handle_request(
     // When an upstream proxy rule matched we bypass the shared pooled client
     // (the pool can't route chained proxies) and always take the buffering
     // path via `forward_collect_with_proxy`.
-    let buffer_response_body = crate::rules::rules_require_response_body(&matched_rules);
+    let buffer_response_body =
+        has_matched_rules && crate::rules::rules_require_response_body(&matched_rules);
     tracing::trace!(
         target: "postgate::perf",
         "[{}] {} {} — {} matched rules, {}",
@@ -784,82 +831,97 @@ async fn handle_request(
             // Fast path: no matched rule rewrites the body, so stream straight
             // through. The client's TTFB then matches the upstream's TTFB.
             let status = parts.status.as_u16();
-            let original_resp_headers: HeaderMap = parts.headers.clone();
-            let upstream_headers: HashMap<String, String> =
-                headermap_to_flat(&original_resp_headers);
+            let (final_status, final_header_map, final_headers, response_content_type) =
+                if !has_matched_rules {
+                    // Zero-rule fast path: move upstream HeaderMap straight to the
+                    // client response with ZERO header cloning and a single flatten
+                    // only when capture is enabled.
+                    let final_header_map = parts.headers;
+                    let response_content_type = final_header_map
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let final_headers = if capture {
+                        headermap_to_flat(&final_header_map)
+                    } else {
+                        HashMap::new()
+                    };
+                    (status, final_header_map, final_headers, response_content_type)
+                } else {
+                    let original_resp_headers = parts.headers;
+                    let upstream_headers: HashMap<String, String> =
+                        headermap_to_flat(&original_resp_headers);
+                    let response_content_type = upstream_headers.get("content-type").cloned();
+                    prefetch_response_remote_resources(
+                        &ctx,
+                        &mut remote_resources,
+                        &matched_rules,
+                        &display_uri,
+                        &final_method_str,
+                        &request_headers,
+                        &upstream_headers,
+                        status,
+                        response_content_type.as_deref(),
+                    )
+                    .await;
+                    let resolve_ctx = ResolveCtx {
+                        store: Some(&ctx.app_state.values_store),
+                        ctx: Some(&values_ctx),
+                        remote_resources: Some(&remote_resources),
+                    };
+                    let response_modification = apply_response_rules_with_values(
+                        &matched_rules,
+                        &display_uri,
+                        &final_method_str,
+                        &request_headers,
+                        &upstream_headers,
+                        status,
+                        None,
+                        response_content_type.as_deref(),
+                        &resolve_ctx,
+                    );
 
-            // Apply non-body response rules (headers, status, cookies,
-            // header-removes, delay). `response_modification.body` is
-            // guaranteed None here because we only took this path when no
-            // rule requires the body.
-            let response_content_type = upstream_headers.get("content-type").cloned();
-            prefetch_response_remote_resources(
-                &ctx,
-                &mut remote_resources,
-                &matched_rules,
-                &display_uri,
-                &final_method_str,
-                &request_headers,
-                &upstream_headers,
-                status,
-                response_content_type.as_deref(),
-            )
-            .await;
-            let resolve_ctx = ResolveCtx {
-                store: Some(&ctx.app_state.values_store),
-                ctx: Some(&values_ctx),
-                remote_resources: Some(&remote_resources),
-            };
-            let response_modification = apply_response_rules_with_values(
-                &matched_rules,
-                &display_uri,
-                &final_method_str,
-                &request_headers,
-                &upstream_headers,
-                status,
-                None,
-                response_content_type.as_deref(),
-                &resolve_ctx,
-            );
+                    let final_status = response_modification.status_code.unwrap_or(status);
+                    let final_header_map: HeaderMap = build_forward_response_headers(
+                        &original_resp_headers,
+                        &upstream_headers,
+                        &response_modification,
+                        None,
+                    );
+                    let final_headers = headermap_to_flat(&final_header_map);
 
-            let final_status = response_modification.status_code.unwrap_or(status);
-            // Rebuild the outgoing response HeaderMap while preserving the
-            // upstream's multi-value headers (notably multiple Set-Cookie).
-            // This replaces the legacy flat-map finalization which would
-            // collapse multiple Set-Cookie entries into one joined string.
-            let final_header_map: HeaderMap = build_forward_response_headers(
-                &original_resp_headers,
-                &upstream_headers,
-                &response_modification,
-                None,
-            );
-            let final_headers = headermap_to_flat(&final_header_map);
+                    // Apply response delay (resDelay://) before sending the first
+                    // byte so the client observes the full TTFB penalty.
+                    if let Some(delay_ms) = response_modification.delay_ms {
+                        tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+                    }
 
-            // Apply response delay (resDelay://) before sending the first
-            // byte so the client observes the full TTFB penalty, not just
-            // the inter-chunk gap.
-            if let Some(delay_ms) = response_modification.delay_ms {
-                tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-            }
+                    (
+                        final_status,
+                        final_header_map,
+                        final_headers,
+                        response_content_type,
+                    )
+                };
 
             // Wrap body so we can capture bytes for the UI and emit the
             // Completed event when the stream ends, without blocking delivery.
             let wrapped = PassthroughCapturingBody::new(
                 body,
                 PassthroughMeta {
-                    request_id: request_id.clone(),
+                    request_id,
                     timestamp,
-                    method: final_method_str.clone(),
-                    url: display_uri.clone(),
-                    host: host.clone(),
-                    path: display_path.clone(),
-                    request_headers: request_headers.clone(),
+                    method: final_method_str,
+                    url: display_uri,
+                    host,
+                    path: display_path,
+                    request_headers,
                     response_status: final_status,
-                    response_headers: final_headers.clone(),
-                    matched_rules: matched_rule_ids.clone(),
+                    response_headers: final_headers,
+                    matched_rules: matched_rule_ids,
                     protocol: "http1".to_string(),
                     content_type: response_content_type,
-                    request_size: request_size.load(Ordering::Relaxed),
+                    request_size: request_size.clone(),
                     start_time,
                     persistence_enabled: ctx.app_state.is_persistence_enabled(),
                     tls_version: None,
@@ -870,7 +932,7 @@ async fn handle_request(
             );
 
             let builder = Response::builder().status(final_status);
-            let builder = apply_headers_to_response_builder(builder, &final_header_map);
+            let builder = apply_owned_headers_to_response_builder(builder, final_header_map);
             Ok(builder.body(wrapped.boxed()).unwrap())
         }
         Ok(ForwardResult::Normal {
@@ -1027,7 +1089,7 @@ async fn handle_request(
             if let Some(speed_kbps) = response_modification.speed_kbps {
                 final_body = super::throttle::apply_throttle(final_body, Some(speed_kbps)).await;
             }
-            let body_was_modified = final_body != response_body.data;
+            let body_was_modified = !bytes_equal_fast(&final_body, &response_body.data);
 
             // Finalize headers: apply `headers_to_remove`, fold in cookies,
             // strip stale content-encoding/transfer-encoding and set
@@ -1216,10 +1278,16 @@ async fn handle_connect(
     tokio::task::spawn(async move {
         match hyper::upgrade::on(req).await {
             Ok(upgraded) => {
-                // Create TLS acceptor for MITM. ALPN advertisement must
-                // reflect `enable_http2` so disabling h2 actually prevents
-                // clients from negotiating it.
-                match TlsAcceptor::new(&ca, &host, ctx_clone.enable_http2) {
+                // Create TLS acceptor for MITM. Cache hits return immediately
+                // with zero allocation; cold host cert signing is offloaded to
+                // Tokio's blocking pool so async I/O workers don't stall.
+                match TlsAcceptor::get_or_create_async(
+                    ca.clone(),
+                    host.clone(),
+                    ctx_clone.enable_http2,
+                )
+                .await
+                {
                     Ok(acceptor) => {
                         // Pass the upgraded connection wrapped in TokioIo
                         let io = TokioIo::new(upgraded);
@@ -1260,7 +1328,7 @@ async fn handle_connect(
 /// When `buffer_body` is true, the body is drained into memory so rule
 /// actions like `resBody://` and `htmlAppend://` can rewrite it.
 async fn forward_http_request_check_sse(
-    req: Request<BoxBody<Bytes, hyper::Error>>,
+    req: Request<super::upstream::UpstreamBody>,
     _request_id: &str,
     ctx: &Arc<ProxyContext>,
     buffer_body: bool,
@@ -1460,8 +1528,12 @@ fn is_valid_hostname(host: &str) -> bool {
         return true;
     }
 
-    // Allow IP addresses (both IPv4 and IPv6)
-    if host.parse::<std::net::IpAddr>().is_ok() {
+    // Allow IP addresses (both IPv4 and IPv6, with or without URI brackets)
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.parse::<std::net::IpAddr>().is_ok() {
         return true;
     }
 

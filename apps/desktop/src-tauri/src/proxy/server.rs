@@ -34,7 +34,7 @@ pub struct ProxyConfig {
 }
 
 fn default_max_connections() -> usize {
-    10
+    32
 }
 fn default_idle_timeout() -> u64 {
     60
@@ -209,6 +209,9 @@ impl ProxyServer {
         while running.load(Ordering::SeqCst) {
             match listener.accept().await {
                 Ok((stream, peer_addr)) => {
+                    // Disable Nagle's algorithm so small HTTP/TLS/H2 frames
+                    // aren't delayed 40-200ms waiting for TCP delayed ACKs.
+                    let _ = stream.set_nodelay(true);
                     let ctx = ctx.clone();
 
                     tokio::spawn(async move {

@@ -36,7 +36,7 @@ pub(crate) fn setup(app: &mut App, state: Arc<AppState>) -> tauri::Result<()> {
         .default_window_icon()
         .map(template_icon_from_app_icon)
         .unwrap_or_else(fallback_tray_icon_image);
-    tray = tray.icon(icon).icon_as_template(true);
+    tray = tray.icon_templated(icon);
 
     tray.build(app)?;
 

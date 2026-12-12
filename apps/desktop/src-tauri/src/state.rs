@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, OnceCell, Semaphore};
 
 /// Application-wide shared state
 pub struct AppState {
@@ -36,24 +36,30 @@ pub struct AppState {
     pub values_store: Arc<DashMap<String, String>>,
     /// Whether `values_store` has been populated from the database yet.
     values_loaded: AtomicBool,
-    database: tokio::sync::RwLock<Option<std::sync::Arc<Database>>>,
+    database: OnceCell<std::sync::Arc<Database>>,
     debug_server: tokio::sync::RwLock<Option<Arc<DebugServer>>>,
     pub mcp_runtime: tokio::sync::RwLock<Option<McpRuntime>>,
     debug_session_manager: Arc<SessionManager>,
     // Captured request persistence
-    captured_storage: tokio::sync::RwLock<Option<Arc<CapturedRequestStorage>>>,
+    captured_storage: OnceCell<Arc<CapturedRequestStorage>>,
     persistence_enabled: AtomicBool,
-    /// Async channel for offloading `app_handle.emit` + persistence off the
-    /// proxy hot path. Populated on first use via `ensure_emit_worker`.
-    emit_tx: OnceLock<mpsc::Sender<CapturedRequestEvent>>,
-    /// Bounded channel for captured metadata persistence. Kept separate from
-    /// UI emits so a slow WebView/IPC pipe cannot delay SQLite rows that body
-    /// persistence depends on.
-    request_persist_tx: OnceLock<mpsc::Sender<CapturedRequestData>>,
-    /// Bounded channel for body persistence. Body writes can involve SQLite
-    /// and filesystem IO; spawning one task per body lets slow disks create an
-    /// unbounded backlog that eventually steals runtime capacity from proxying.
-    body_persist_tx: OnceLock<mpsc::Sender<BodyPersistJob>>,
+    /// Monotonic generation bumped on every "Clear captured" action so queued
+    /// IPC / SQLite persistence batches from before the clear are discarded
+    /// instead of resurrecting deleted rows or racing `remove_dir_all`.
+    clear_generation: AtomicU64,
+    /// Serializes active persistence writes against `clear_all()` filesystem
+    /// and SQLite cleanup.
+    persist_clear_lock: AsyncMutex<()>,
+    /// Async channel for offloading `app_handle.emit` off the proxy hot path.
+    /// Populated on first use via `ensure_emit_worker`.
+    emit_tx: OnceLock<mpsc::Sender<(u64, CapturedRequestEvent)>>,
+    /// Single ordered persistence channel carrying both metadata upserts and
+    /// body writes so metadata batches always commit before dependent bodies
+    /// under SQLite WAL mode.
+    persist_tx: OnceLock<mpsc::Sender<(u64, PersistJob)>>,
+    /// Bounds total in-flight body bytes queued in `persist_tx` (64 bodies) so
+    /// slow disk IO cannot exhaust RAM while metadata still gets 4096 slots.
+    body_persist_sem: Arc<Semaphore>,
     /// Bounded channel for high-frequency SSE/WebSocket UI events. Stream
     /// frames must never wait on the Tauri IPC pipe.
     stream_tx: OnceLock<mpsc::Sender<StreamUiEvent>>,
@@ -96,41 +102,36 @@ impl AppState {
             data_dir,
             values_store: Arc::new(DashMap::new()),
             values_loaded: AtomicBool::new(false),
-            database: tokio::sync::RwLock::new(None),
+            database: OnceCell::new(),
             debug_server: tokio::sync::RwLock::new(None),
             mcp_runtime: tokio::sync::RwLock::new(None),
             debug_session_manager,
-            captured_storage: tokio::sync::RwLock::new(None),
+            captured_storage: OnceCell::new(),
             persistence_enabled: AtomicBool::new(false),
+            clear_generation: AtomicU64::new(0),
+            persist_clear_lock: AsyncMutex::new(()),
             emit_tx: OnceLock::new(),
-            request_persist_tx: OnceLock::new(),
-            body_persist_tx: OnceLock::new(),
+            persist_tx: OnceLock::new(),
+            body_persist_sem: Arc::new(Semaphore::new(64)),
             stream_tx: OnceLock::new(),
             dropped_events: AtomicU64::new(0),
             last_drop_warn_ms: AtomicI64::new(0),
         })
     }
 
-    /// Get or initialize the database
+    /// Get or initialize the database (single-flight via `OnceCell` so startup
+    /// callers never race on SQLite WAL initialization or open duplicate pools).
     pub async fn get_database(&self) -> crate::error::Result<std::sync::Arc<Database>> {
-        // Check if already initialized
-        {
-            let guard = self.database.read().await;
-            if let Some(ref db) = *guard {
-                return Ok(db.clone());
-            }
-        }
-
-        // Initialize database
-        let db_path = self.data_dir.join("postgate.db");
-        let db = std::sync::Arc::new(Database::new(&db_path).await?);
-
-        {
-            let mut guard = self.database.write().await;
-            *guard = Some(db.clone());
-        }
-
-        Ok(db)
+        let db = self
+            .database
+            .get_or_try_init(|| async {
+                let db_path = self.data_dir.join("postgate.db");
+                Ok::<_, crate::error::PostGateError>(std::sync::Arc::new(
+                    Database::new(&db_path).await?,
+                ))
+            })
+            .await?;
+        Ok(Arc::clone(db))
     }
 
     /// Ensure the in-memory values store is populated from the database.
@@ -149,29 +150,43 @@ impl AppState {
         Ok(())
     }
 
-    /// Get or initialize captured request storage
+    /// Get or initialize captured request storage (single-flight via `OnceCell`).
     pub async fn get_captured_storage(&self) -> crate::error::Result<Arc<CapturedRequestStorage>> {
-        // Check if already initialized
-        {
-            let guard = self.captured_storage.read().await;
-            if let Some(ref storage) = *guard {
-                return Ok(storage.clone());
-            }
-        }
+        let storage = self
+            .captured_storage
+            .get_or_try_init(|| async {
+                let db = self.get_database().await?;
+                Ok::<_, crate::error::PostGateError>(Arc::new(CapturedRequestStorage::new(
+                    db.pool().clone(),
+                    &self.data_dir,
+                )))
+            })
+            .await?;
+        Ok(Arc::clone(storage))
+    }
 
-        // Initialize storage
-        let db = self.get_database().await?;
-        let storage = Arc::new(CapturedRequestStorage::new(
-            db.pool().clone(),
-            &self.data_dir,
-        ));
+    #[inline]
+    pub fn current_clear_generation(&self) -> u64 {
+        self.clear_generation.load(Ordering::Acquire)
+    }
 
-        {
-            let mut guard = self.captured_storage.write().await;
-            *guard = Some(storage.clone());
-        }
+    /// Clear in-memory captured bodies + index and fence queued IPC events.
+    pub async fn clear_captured_memory(&self) {
+        self.clear_generation.fetch_add(1, Ordering::AcqRel);
+        self.body_storage.clear().await;
+        self.capture_index.clear();
+    }
 
-        Ok(storage)
+    /// Clear both in-memory and SQLite/filesystem captured history while
+    /// fencing and serializing against background persistence batches.
+    pub async fn clear_captured_all(&self) -> crate::error::Result<()> {
+        self.clear_generation.fetch_add(1, Ordering::AcqRel);
+        self.body_storage.clear().await;
+        self.capture_index.clear();
+        let _guard = self.persist_clear_lock.lock().await;
+        let storage = self.get_captured_storage().await?;
+        storage.clear_all().await?;
+        Ok(())
     }
 
     /// Set whether persistence is enabled
@@ -201,30 +216,31 @@ impl AppState {
 
     /// Emit a request event to the frontend and persist asynchronously.
     ///
-    /// The hot path (proxy code) does ONLY a non-blocking channel send here.
-    /// A dedicated background task deserializes + calls `app_handle.emit`
-    /// (which runs serde_json on the current thread + writes to the Tauri
-    /// IPC pipe) and then kicks off persistence. Doing this work inline used
-    /// to add milliseconds per request on busy pages (80+ resources each
-    /// emitting started + completed events).
+    /// Prefer [`Self::emit_request_event_owned`] on hot paths to avoid cloning
+    /// the event before redacting sensitive headers in place.
     pub fn emit_request_event(self: &Arc<Self>, event: &CapturedRequestEvent) {
-        let event = event.redacted_sensitive_headers();
+        self.emit_request_event_owned(event.clone());
+    }
+
+    /// Emit an owned request event without extra cloning. Redacts sensitive
+    /// headers in place, updates the in-memory index, and dispatches to
+    /// bounded background workers for persistence and Tauri IPC.
+    pub fn emit_request_event_owned(self: &Arc<Self>, mut event: CapturedRequestEvent) {
+        let generation = self.current_clear_generation();
+        redact_capture_headers(&mut event.data);
         self.capture_index.record(event.data.clone());
 
         // Broadcast for in-process subscribers — skip the clone cost if no
         // one is listening (there are currently no subscribers in tree, but
         // the API is retained for future use).
         if self.request_tx.receiver_count() > 0 && self.request_tx.send(event.clone()).is_err() {
-            // Broadcast fails only if all receivers have dropped since
-            // we last checked — no real user-visible problem, so just
-            // bump the drop counter silently.
             self.record_drop();
         }
 
         if self.is_persistence_enabled()
             && self
-                .ensure_request_persist_worker()
-                .try_send(event.data.clone())
+                .ensure_persist_worker()
+                .try_send((generation, PersistJob::Request(Box::new(event.data.clone()))))
                 .is_err()
         {
             self.record_drop();
@@ -234,7 +250,7 @@ impl AppState {
         // try_send keeps the hot path non-blocking. If the worker is saturated
         // (e.g. frontend paused), drop the event rather than back-pressure the
         // proxy — the UI is informational, not critical correctness.
-        if let Err(e) = tx.try_send(event) {
+        if let Err(e) = tx.try_send((generation, event)) {
             self.record_drop();
             match e {
                 mpsc::error::TrySendError::Full(_) => {
@@ -293,17 +309,42 @@ impl AppState {
 
     /// Start (lazily) the background task that drains the emit queue. One
     /// task per `AppState`; returns the sender.
-    fn ensure_emit_worker(self: &Arc<Self>) -> &mpsc::Sender<CapturedRequestEvent> {
+    ///
+    /// Opportunistically coalesces already-queued burst events into a single
+    /// `proxy:request-batch` IPC message (zero added delay when idle, since
+    /// single events still emit immediately via `proxy:request`).
+    fn ensure_emit_worker(self: &Arc<Self>) -> &mpsc::Sender<(u64, CapturedRequestEvent)> {
         self.emit_tx.get_or_init(|| {
-            // Bounded queue so we don't grow memory unboundedly if the UI is
-            // slow to drain. 4096 is enough to buffer several seconds of
-            // high-rate capture on a typical page load.
-            let (tx, mut rx) = mpsc::channel::<CapturedRequestEvent>(4096);
+            const MAX_IPC_BATCH: usize = 64;
+            let (tx, mut rx) = mpsc::channel::<(u64, CapturedRequestEvent)>(4096);
             let this = self.clone();
             tokio::spawn(async move {
-                while let Some(event) = rx.recv().await {
-                    if let Err(e) = this.app_handle.emit("proxy:request", &event) {
-                        tracing::warn!("Failed to emit request event: {}", e);
+                let mut batch = Vec::with_capacity(MAX_IPC_BATCH);
+                while let Some((first_gen, first)) = rx.recv().await {
+                    batch.clear();
+                    let min_gen = this.current_clear_generation();
+                    if first_gen >= min_gen {
+                        batch.push(first);
+                    }
+                    while batch.len() < MAX_IPC_BATCH {
+                        match rx.try_recv() {
+                            Ok((gen, ev)) => {
+                                if gen >= this.current_clear_generation() {
+                                    batch.push(ev);
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    if batch.len() == 1 {
+                        if let Err(e) = this.app_handle.emit("proxy:request", &batch[0]) {
+                            tracing::warn!("Failed to emit request event: {}", e);
+                        }
+                    } else if let Err(e) = this.app_handle.emit("proxy:request-batch", &batch) {
+                        tracing::warn!("Failed to emit request event batch: {}", e);
                     }
                 }
             });
@@ -311,14 +352,62 @@ impl AppState {
         })
     }
 
-    fn ensure_request_persist_worker(self: &Arc<Self>) -> &mpsc::Sender<CapturedRequestData> {
-        self.request_persist_tx.get_or_init(|| {
-            let (tx, mut rx) = mpsc::channel::<CapturedRequestData>(4096);
+    /// Unified background worker that drains request metadata and body writes
+    /// in order, always committing metadata batches before writing any bodies
+    /// drained in the same cycle so SQLite WAL readers never miss parent rows.
+    fn ensure_persist_worker(self: &Arc<Self>) -> &mpsc::Sender<(u64, PersistJob)> {
+        self.persist_tx.get_or_init(|| {
+            const MAX_PERSIST_BATCH: usize = 128;
+            let (tx, mut rx) = mpsc::channel::<(u64, PersistJob)>(4096);
             let this = self.clone();
             tokio::spawn(async move {
-                while let Some(data) = rx.recv().await {
-                    if let Err(e) = this.persist_request(data).await {
-                        tracing::warn!("Failed to persist captured request: {}", e);
+                let mut req_batch = Vec::with_capacity(MAX_PERSIST_BATCH);
+                let mut body_batch = Vec::with_capacity(32);
+                while let Some(first) = rx.recv().await {
+                    req_batch.clear();
+                    body_batch.clear();
+
+                    let mut push_job = |(gen, job): (u64, PersistJob)| {
+                        if gen < this.current_clear_generation() {
+                            return;
+                        }
+                        match job {
+                            PersistJob::Request(req) => req_batch.push(*req),
+                            PersistJob::Body(body) => body_batch.push((gen, body)),
+                        }
+                    };
+
+                    push_job(first);
+                    for _ in 1..MAX_PERSIST_BATCH {
+                        match rx.try_recv() {
+                            Ok(next) => push_job(next),
+                            Err(_) => break,
+                        }
+                    }
+
+                    if req_batch.is_empty() && body_batch.is_empty() {
+                        continue;
+                    }
+
+                    let _clear_guard = this.persist_clear_lock.lock().await;
+                    let active_gen = this.current_clear_generation();
+
+                    if !req_batch.is_empty() {
+                        if let Err(e) = this.persist_requests_batch(&req_batch).await {
+                            tracing::warn!("Failed to persist captured requests: {}", e);
+                        }
+                    }
+
+                    for (gen, job) in body_batch.drain(..) {
+                        if gen < active_gen || this.current_clear_generation() != active_gen {
+                            continue;
+                        }
+                        if let Err(e) = this
+                            .persist_body_internal(job.request_id, job.body, job.is_request)
+                            .await
+                        {
+                            tracing::warn!("Failed to persist body: {}", e);
+                        }
                     }
                 }
             });
@@ -326,11 +415,11 @@ impl AppState {
         })
     }
 
-    /// Persist a captured request to storage using the shared storage handle
-    /// (avoids opening a fresh SQLite pool + re-running migrations per request).
-    async fn persist_request(&self, data: CapturedRequestData) -> crate::error::Result<()> {
+    /// Persist a batch of captured requests to storage in a single SQLite
+    /// transaction when multiple items are queued.
+    async fn persist_requests_batch(&self, batch: &[CapturedRequestData]) -> crate::error::Result<()> {
         let storage = self.get_captured_storage().await?;
-        storage.save_request(&data).await?;
+        storage.save_requests_batch(batch).await?;
         Ok(())
     }
 
@@ -345,38 +434,27 @@ impl AppState {
             return;
         }
 
-        let tx = self.ensure_body_persist_worker();
+        let Ok(permit) = Arc::clone(&self.body_persist_sem).try_acquire_owned() else {
+            self.record_drop();
+            return;
+        };
+
+        let generation = self.current_clear_generation();
+        let tx = self.ensure_persist_worker();
         if tx
-            .try_send(BodyPersistJob {
-                request_id,
-                body,
-                is_request,
-            })
+            .try_send((
+                generation,
+                PersistJob::Body(BodyPersistJob {
+                    request_id,
+                    body,
+                    is_request,
+                    _permit: permit,
+                }),
+            ))
             .is_err()
         {
             self.record_drop();
         }
-    }
-
-    fn ensure_body_persist_worker(self: &Arc<Self>) -> &mpsc::Sender<BodyPersistJob> {
-        self.body_persist_tx.get_or_init(|| {
-            // Each item may hold up to MAX_BODY_SIZE bytes, so keep this
-            // intentionally small. Saturation drops history bodies rather than
-            // allowing disk IO to degrade the live proxy.
-            let (tx, mut rx) = mpsc::channel::<BodyPersistJob>(64);
-            let this = self.clone();
-            tokio::spawn(async move {
-                while let Some(job) = rx.recv().await {
-                    if let Err(e) = this
-                        .persist_body_internal(job.request_id, job.body, job.is_request)
-                        .await
-                    {
-                        tracing::warn!("Failed to persist body: {}", e);
-                    }
-                }
-            });
-            tx
-        })
     }
 
     async fn persist_body_internal(
@@ -541,10 +619,16 @@ impl AppState {
     }
 }
 
+enum PersistJob {
+    Request(Box<CapturedRequestData>),
+    Body(BodyPersistJob),
+}
+
 struct BodyPersistJob {
     request_id: String,
     body: bytes::Bytes,
     is_request: bool,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 enum StreamUiEvent {
@@ -627,11 +711,12 @@ pub(crate) fn redact_headers(headers: &mut HashMap<String, String>) {
     }
 }
 
+#[inline]
 fn is_sensitive_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization" | "cookie" | "set-cookie" | "proxy-authorization"
-    )
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 use rmcp::{
     model::{
-        CallToolRequestParams, CallToolResult, ClientInfo, ListResourcesResult, ListToolsResult,
-        PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResult, ServerCapabilities,
-        ServerInfo,
+        CallToolRequestParams, CallToolResponse, ClientCapabilities, ClientConfig, Implementation,
+        ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     transport::{
@@ -18,13 +18,17 @@ struct Bridge {
 }
 
 impl ServerHandler for Bridge {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
                 .build(),
         )
+        .with_server_info(Implementation::new(
+            "postgate-mcp-stdio",
+            env!("CARGO_PKG_VERSION"),
+        ))
         .with_instructions("Bridge stdio MCP requests to the local PostGate MCP server.")
     }
 
@@ -40,8 +44,12 @@ impl ServerHandler for Bridge {
         &self,
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
-        self.peer.call_tool(request).await.map_err(to_error_data)
+    ) -> Result<CallToolResponse, ErrorData> {
+        self.peer
+            .call_tool(request)
+            .await
+            .map(Into::into)
+            .map_err(to_error_data)
     }
 
     async fn list_resources(
@@ -59,16 +67,19 @@ impl ServerHandler for Bridge {
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, ErrorData> {
+    ) -> Result<ReadResourceResponse, ErrorData> {
         self.peer
             .read_resource(request)
             .await
+            .map(Into::into)
             .map_err(to_error_data)
     }
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     let endpoint = std::env::var("POSTGATE_MCP_ENDPOINT")
         .unwrap_or_else(|_| "http://127.0.0.1:18999/mcp".to_string());
     let token = std::env::var("POSTGATE_MCP_TOKEN")
@@ -77,7 +88,12 @@ async fn main() -> anyhow::Result<()> {
     let transport = StreamableHttpClientTransport::from_config(
         StreamableHttpClientTransportConfig::with_uri(endpoint).auth_header(token),
     );
-    let remote = ClientInfo::default().serve(transport).await?;
+    let remote = ClientConfig::new(
+        ClientCapabilities::default(),
+        Implementation::new("postgate-mcp-stdio", env!("CARGO_PKG_VERSION")),
+    )
+    .serve(transport)
+    .await?;
     let bridge = Bridge {
         peer: remote.peer().clone(),
     };

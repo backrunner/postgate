@@ -59,19 +59,12 @@ impl CapturedRequestStorage {
 
     /// Save captured request metadata (without body)
     pub async fn save_request(&self, data: &CapturedRequestData) -> Result<()> {
-        let request_headers = data
-            .request_headers
-            .as_ref()
-            .map(|h| serde_json::to_string(h).unwrap_or_default());
-        let response_headers = data
-            .response_headers
-            .as_ref()
-            .map(|h| serde_json::to_string(h).unwrap_or_default());
-        let matched_rules =
-            serde_json::to_string(&data.matched_rules).unwrap_or_else(|_| "[]".to_string());
+        self.save_single_request(data, chrono::Utc::now().timestamp_millis())
+            .await
+    }
 
-        sqlx::query(
-            r#"
+    async fn save_single_request(&self, data: &CapturedRequestData, created_at: i64) -> Result<()> {
+        const UPSERT_SQL: &str = r#"
             INSERT INTO captured_requests
             (id, timestamp, method, url, host, path, protocol, 
              request_headers, request_size, response_status, response_headers, 
@@ -97,31 +90,163 @@ impl CapturedRequestStorage {
                 tls_version = COALESCE(excluded.tls_version, captured_requests.tls_version),
                 remote_addr = COALESCE(excluded.remote_addr, captured_requests.remote_addr),
                 is_complete = excluded.is_complete
-            "#,
-        )
-        .bind(&data.id)
-        .bind(data.timestamp)
-        .bind(&data.method)
-        .bind(&data.url)
-        .bind(&data.host)
-        .bind(&data.path)
-        .bind(&data.protocol)
-        .bind(&request_headers)
-        .bind(data.request_size as i64)
-        .bind(data.response_status.map(|s| s as i32))
-        .bind(&response_headers)
-        .bind(data.response_size.map(|s| s as i64))
-        .bind(&data.content_type)
-        .bind(data.duration_ms.map(|d| d as i64))
-        .bind(&matched_rules)
-        .bind(&data.error)
-        .bind(&data.tls_version)
-        .bind(&data.remote_addr)
-        .bind(data.response_status.is_some() as i32)
-        .bind(chrono::Utc::now().timestamp_millis())
-        .execute(&self.pool)
-        .await
-        .map_err(|e| PostGateError::Storage(format!("Failed to save captured request: {}", e)))?;
+            "#;
+
+        let request_headers = data
+            .request_headers
+            .as_ref()
+            .map(|h| serde_json::to_string(h).unwrap_or_default());
+        let response_headers = data
+            .response_headers
+            .as_ref()
+            .map(|h| serde_json::to_string(h).unwrap_or_default());
+        let matched_rules =
+            serde_json::to_string(&data.matched_rules).unwrap_or_else(|_| "[]".to_string());
+
+        sqlx::query(UPSERT_SQL)
+            .bind(&data.id)
+            .bind(data.timestamp)
+            .bind(&data.method)
+            .bind(&data.url)
+            .bind(&data.host)
+            .bind(&data.path)
+            .bind(&data.protocol)
+            .bind(&request_headers)
+            .bind(data.request_size as i64)
+            .bind(data.response_status.map(|s| s as i32))
+            .bind(&response_headers)
+            .bind(data.response_size.map(|s| s as i64))
+            .bind(&data.content_type)
+            .bind(data.duration_ms.map(|d| d as i64))
+            .bind(&matched_rules)
+            .bind(&data.error)
+            .bind(&data.tls_version)
+            .bind(&data.remote_addr)
+            .bind(data.response_status.is_some() as i32)
+            .bind(created_at)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| PostGateError::Storage(format!("Failed to save captured request: {}", e)))?;
+
+        Ok(())
+    }
+
+    /// Save a batch of captured request records inside a single SQLite
+    /// transaction when `batch.len() > 1`, avoiding per-request fsync overhead
+    /// during high-throughput bursts.
+    pub async fn save_requests_batch(&self, batch: &[CapturedRequestData]) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+
+        const UPSERT_SQL: &str = r#"
+            INSERT INTO captured_requests
+            (id, timestamp, method, url, host, path, protocol, 
+             request_headers, request_size, response_status, response_headers, 
+             response_size, content_type, duration_ms, matched_rules, 
+             error, tls_version, remote_addr, is_complete, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                timestamp = excluded.timestamp,
+                method = excluded.method,
+                url = excluded.url,
+                host = excluded.host,
+                path = excluded.path,
+                protocol = excluded.protocol,
+                request_headers = COALESCE(excluded.request_headers, captured_requests.request_headers),
+                request_size = excluded.request_size,
+                response_status = excluded.response_status,
+                response_headers = excluded.response_headers,
+                response_size = excluded.response_size,
+                content_type = COALESCE(excluded.content_type, captured_requests.content_type),
+                duration_ms = excluded.duration_ms,
+                matched_rules = excluded.matched_rules,
+                error = excluded.error,
+                tls_version = COALESCE(excluded.tls_version, captured_requests.tls_version),
+                remote_addr = COALESCE(excluded.remote_addr, captured_requests.remote_addr),
+                is_complete = excluded.is_complete
+            "#;
+
+        let created_at = chrono::Utc::now().timestamp_millis();
+
+        if batch.len() == 1 {
+            return self.save_single_request(&batch[0], created_at).await;
+        }
+
+        let mut tx = match self.pool.begin().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                return Err(PostGateError::Storage(format!(
+                    "Failed to begin captured request batch: {}",
+                    e
+                )));
+            }
+        };
+
+        let mut batch_failed: Option<PostGateError> = None;
+        for data in batch {
+            let request_headers = data
+                .request_headers
+                .as_ref()
+                .map(|h| serde_json::to_string(h).unwrap_or_default());
+            let response_headers = data
+                .response_headers
+                .as_ref()
+                .map(|h| serde_json::to_string(h).unwrap_or_default());
+            let matched_rules =
+                serde_json::to_string(&data.matched_rules).unwrap_or_else(|_| "[]".to_string());
+
+            if let Err(e) = sqlx::query(UPSERT_SQL)
+                .bind(&data.id)
+                .bind(data.timestamp)
+                .bind(&data.method)
+                .bind(&data.url)
+                .bind(&data.host)
+                .bind(&data.path)
+                .bind(&data.protocol)
+                .bind(&request_headers)
+                .bind(data.request_size as i64)
+                .bind(data.response_status.map(|s| s as i32))
+                .bind(&response_headers)
+                .bind(data.response_size.map(|s| s as i64))
+                .bind(&data.content_type)
+                .bind(data.duration_ms.map(|d| d as i64))
+                .bind(&matched_rules)
+                .bind(&data.error)
+                .bind(&data.tls_version)
+                .bind(&data.remote_addr)
+                .bind(data.response_status.is_some() as i32)
+                .bind(created_at)
+                .execute(&mut *tx)
+                .await
+            {
+                batch_failed = Some(PostGateError::Storage(format!(
+                    "Failed to save captured request: {}",
+                    e
+                )));
+                break;
+            }
+        }
+
+        if let Some(first_err) = batch_failed {
+            // Roll back the failed batch and fall back to per-row upserts so a
+            // single bad row cannot discard up to 127 valid captured requests.
+            let _ = tx.rollback().await;
+            let mut last_err = Some(first_err);
+            for item in batch {
+                if let Err(e) = self.save_single_request(item, created_at).await {
+                    last_err = Some(e);
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+            return Ok(());
+        }
+
+        tx.commit().await.map_err(|e| {
+            PostGateError::Storage(format!("Failed to commit captured request batch: {}", e))
+        })?;
 
         Ok(())
     }

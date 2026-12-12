@@ -16,7 +16,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::Client;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use quinn::crypto::rustls::QuicServerConfig;
 use std::error::Error;
 use std::future::Future;
@@ -50,9 +50,16 @@ impl QuicServer {
         max_idle_per_host: usize,
         idle_timeout: Duration,
     ) -> Result<Self> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let provider = super::tls::crypto_provider();
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
         let certified_key = ca.get_cert_for_host("localhost")?;
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| {
+                PostGateError::Proxy(format!("Failed to build QUIC TLS config: {error}"))
+            })?
             .with_no_client_auth()
             .with_single_cert(
                 certified_key.cert_chain.clone(),
@@ -87,6 +94,7 @@ impl QuicServer {
         })?;
 
         let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
             .pool_idle_timeout(idle_timeout)
             .pool_max_idle_per_host(max_idle_per_host.max(1))
             .build(LoopbackConnector {
@@ -455,7 +463,10 @@ mod tests {
         roots
             .add(CertificateDer::from(ca.get_ca_der().to_vec()))
             .unwrap();
-        let mut tls = rustls::ClientConfig::builder()
+        let mut tls =
+            rustls::ClientConfig::builder_with_provider(crate::proxy::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         tls.alpn_protocols = vec![H3_ALPN.to_vec()];

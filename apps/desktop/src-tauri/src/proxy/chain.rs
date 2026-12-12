@@ -76,6 +76,7 @@ async fn forward_via_proxy_inner(
             let tcp = TcpStream::connect(&proxy_addr)
                 .await
                 .map_err(|e| PostGateError::Proxy(format!("SOCKS connect: {}", e)))?;
+            let _ = tcp.set_nodelay(true);
 
             let tunneled = match proxy.kind {
                 UpstreamProxyKind::Socks5 => {
@@ -110,6 +111,7 @@ async fn forward_via_proxy_inner(
             let tcp = TcpStream::connect(&proxy_addr)
                 .await
                 .map_err(|e| PostGateError::Proxy(format!("Proxy connect error: {}", e)))?;
+            let _ = tcp.set_nodelay(true);
 
             if target_is_https {
                 // HTTPS target: use HTTP CONNECT to tunnel, then TLS to the

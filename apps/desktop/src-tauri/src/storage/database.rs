@@ -1,8 +1,11 @@
 use crate::error::{PostGateError, Result};
 use crate::replay::{Collection, RequestHistory, SavedRequest};
 use crate::rules::RuleGroup;
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use std::path::Path;
+use std::time::Duration;
 
 /// Database wrapper for persistent storage
 pub struct Database {
@@ -17,11 +20,18 @@ impl Database {
             std::fs::create_dir_all(parent)?;
         }
 
-        let database_url = format!("sqlite:{}?mode=rwc", path.display());
+        let connect_options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(5))
+            .pragma("temp_store", "MEMORY")
+            .pragma("cache_size", "-16384");
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
-            .connect(&database_url)
+            .connect_with(connect_options)
             .await
             .map_err(|e| PostGateError::Storage(format!("Failed to connect to database: {}", e)))?;
 

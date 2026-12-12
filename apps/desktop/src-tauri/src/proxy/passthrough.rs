@@ -7,13 +7,14 @@
 //! full_body_download`. Whistle streams by default — this module brings
 //! PostGate in line when no matched rule rewrites the body.
 
-use crate::proxy::body::{BodyStorage, CapturedBody, MAX_BODY_SIZE};
+use crate::proxy::body::{BodyStorage, BoundedBodyAccumulator, CapturedBody, MAX_BODY_SIZE};
 use crate::rules::ResponseModification;
 use crate::state::{AppState, CapturedRequestData, CapturedRequestEvent, RequestEventType};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -100,7 +101,7 @@ pub struct PassthroughMeta {
     pub matched_rules: Vec<String>,
     pub protocol: String,
     pub content_type: Option<String>,
-    pub request_size: u64,
+    pub request_size: Arc<AtomicU64>,
     pub start_time: std::time::Instant,
     pub persistence_enabled: bool,
     pub tls_version: Option<String>,
@@ -112,12 +113,12 @@ pub struct PassthroughMeta {
 
 pub struct PassthroughCapturingBody {
     inner: Incoming,
-    meta: PassthroughMeta,
+    meta: Option<PassthroughMeta>,
     app_state: Arc<AppState>,
     body_storage: Arc<BodyStorage>,
-    collected: BytesMut,
+    accum: BoundedBodyAccumulator,
     total_bytes: u64,
-    truncated: bool,
+    capture: bool,
     ended: bool,
 }
 
@@ -128,14 +129,16 @@ impl PassthroughCapturingBody {
         app_state: Arc<AppState>,
         body_storage: Arc<BodyStorage>,
     ) -> Self {
+        let capture = meta.capture;
+        let hint = inner.size_hint().lower().min(MAX_BODY_SIZE as u64) as usize;
         Self {
             inner,
-            meta,
+            meta: Some(meta),
             app_state,
             body_storage,
-            collected: BytesMut::new(),
+            accum: BoundedBodyAccumulator::new(MAX_BODY_SIZE, hint),
             total_bytes: 0,
-            truncated: false,
+            capture,
             ended: false,
         }
     }
@@ -145,56 +148,60 @@ impl PassthroughCapturingBody {
             return;
         }
         self.ended = true;
-        if !emit || !self.meta.capture {
+        let Some(meta) = self.meta.take() else {
+            return;
+        };
+        if !emit || !meta.capture {
             return;
         }
 
-        let collected = std::mem::take(&mut self.collected).freeze();
-        let duration = self.meta.start_time.elapsed().as_millis() as u64;
+        let collected = self.accum.take_bytes();
+        let duration = meta.start_time.elapsed().as_millis() as u64;
         let response_size = self.total_bytes;
-        let truncated = self.truncated;
-
-        // Storage is now DashMap-backed so store_response_body is
-        // essentially synchronous; still avoid holding the body poll path
-        // longer than needed by spawning.
-        let stored = CapturedBody {
-            data: collected.clone(),
-            size: collected.len(),
-            truncated,
+        let truncated = self.accum.is_truncated() || response_size as usize > collected.len();
+        let persist_body = if response_size > 0 {
+            let stored = CapturedBody {
+                data: collected.clone(),
+                size: response_size as usize,
+                truncated,
+            };
+            self.body_storage
+                .store_response_body_sync(&meta.request_id, stored);
+            meta.persistence_enabled.then_some(collected)
+        } else {
+            None
         };
-        let body_storage = self.body_storage.clone();
-        let request_id = self.meta.request_id.clone();
-        tokio::spawn(async move {
-            body_storage.store_response_body(&request_id, stored).await;
-        });
-        if self.meta.persistence_enabled {
-            self.app_state
-                .persist_body(self.meta.request_id.clone(), collected.clone(), false);
-        }
 
-        self.app_state.emit_request_event(&CapturedRequestEvent {
-            id: self.meta.request_id.clone(),
+        let request_id_for_body = persist_body.as_ref().map(|_| meta.request_id.clone());
+
+        // Move all metadata fields (Strings, HashMaps, Vec) directly with zero clones.
+        self.app_state.emit_request_event_owned(CapturedRequestEvent {
+            id: meta.request_id.clone(),
             event_type: RequestEventType::Completed,
             data: CapturedRequestData {
-                id: self.meta.request_id.clone(),
-                timestamp: self.meta.timestamp,
-                method: self.meta.method.clone(),
-                url: self.meta.url.clone(),
-                host: self.meta.host.clone(),
-                path: self.meta.path.clone(),
-                request_headers: Some(self.meta.request_headers.clone()),
-                response_status: Some(self.meta.response_status),
-                response_headers: Some(self.meta.response_headers.clone()),
+                id: meta.request_id,
+                timestamp: meta.timestamp,
+                method: meta.method,
+                url: meta.url,
+                host: meta.host,
+                path: meta.path,
+                request_headers: Some(meta.request_headers),
+                response_status: Some(meta.response_status),
+                response_headers: Some(meta.response_headers),
                 duration_ms: Some(duration),
-                matched_rules: self.meta.matched_rules.clone(),
-                protocol: self.meta.protocol.clone(),
-                content_type: self.meta.content_type.clone(),
-                request_size: self.meta.request_size,
+                matched_rules: meta.matched_rules,
+                protocol: meta.protocol,
+                content_type: meta.content_type,
+                request_size: meta.request_size.load(Ordering::Relaxed),
                 response_size: Some(response_size),
-                tls_version: self.meta.tls_version.clone(),
+                tls_version: meta.tls_version,
                 ..Default::default()
             },
         });
+
+        if let (Some(req_id), Some(body_bytes)) = (request_id_for_body, persist_body) {
+            self.app_state.persist_body(req_id, body_bytes, false);
+        }
     }
 }
 
@@ -214,16 +221,8 @@ impl Body for PassthroughCapturingBody {
                     self.total_bytes += data.len() as u64;
                     // Cap how much we actually buffer for the UI; bytes flow
                     // to the client regardless.
-                    if self.meta.capture && self.collected.len() < MAX_BODY_SIZE {
-                        let remaining = MAX_BODY_SIZE - self.collected.len();
-                        if data.len() <= remaining {
-                            self.collected.extend_from_slice(data);
-                        } else {
-                            self.collected.extend_from_slice(&data[..remaining]);
-                            self.truncated = true;
-                        }
-                    } else if self.meta.capture {
-                        self.truncated = true;
+                    if self.capture {
+                        self.accum.push_bytes(data);
                     }
                 }
                 Poll::Ready(Some(Ok(frame)))

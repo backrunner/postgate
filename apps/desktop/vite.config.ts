@@ -9,7 +9,7 @@ export default defineConfig({
   plugins: [react()],
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "./src"),
+      "@": path.resolve(import.meta.dirname, "./src"),
     },
   },
   // Vite options tailored for Tauri development
@@ -38,8 +38,8 @@ export default defineConfig({
     // Tauri runs in modern desktop WebViews; avoid downleveling dependencies
     // that newer Vite/esbuild cannot safely transform for legacy Safari targets.
     target: "es2022",
-    // Don't minify for debug builds
-    minify: !process.env.TAURI_ENV_DEBUG ? "esbuild" : false,
+    // Don't minify for debug builds (uses Vite 8's built-in Oxc minifier in production)
+    minify: !process.env.TAURI_ENV_DEBUG,
     // Produce sourcemaps for debug builds
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
   },

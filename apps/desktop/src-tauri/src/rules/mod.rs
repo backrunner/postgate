@@ -11,8 +11,8 @@ pub use applicator::{
     persist_response_writes, remote_resource_urls_for_request, remote_resource_urls_for_response,
     remote_resource_urls_for_response_context, rules_may_short_circuit_request,
     rules_require_request_body, rules_require_response_body, should_abort, ProxyCreds,
-    RequestWriteContext, ResolveCtx, ResolvedResource, ResolvedResources, ResponseModification,
-    ResponseWriteContext, UpstreamProxy, UpstreamProxyKind,
+    RequestModification, RequestWriteContext, ResolveCtx, ResolvedResource, ResolvedResources,
+    ResponseModification, ResponseWriteContext, UpstreamProxy, UpstreamProxyKind,
 };
 #[allow(unused_imports)]
 pub use engine::{MatchedRule, RuleEngine};

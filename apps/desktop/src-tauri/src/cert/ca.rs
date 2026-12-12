@@ -2,9 +2,11 @@ use crate::error::{PostGateError, Result};
 use moka::sync::Cache;
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
+    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SanType,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::{ProducesTickets, ServerSessionMemoryCache, StoresServerSessions};
+use rustls::ServerConfig;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -19,6 +21,40 @@ const CERT_CACHE_TTL_HOURS: u64 = 23;
 /// Host certificate validity period in days
 const HOST_CERT_VALIDITY_DAYS: i64 = 30;
 
+/// Per-CA TLS `ServerConfig` and session-resumption state.
+///
+/// Bound to a specific [`CertificateAuthority`] instance rather than process
+/// globals so CA regeneration / profile import automatically isolates all
+/// cached leaf `ServerConfig`s, session caches, and TLS 1.3 ticket keys.
+pub(crate) struct CaTlsState {
+    pub(crate) h2_configs: Cache<String, Arc<ServerConfig>>,
+    pub(crate) h1_configs: Cache<String, Arc<ServerConfig>>,
+    pub(crate) dns_session_storage: Arc<dyn StoresServerSessions>,
+    pub(crate) dns_ticketer: Option<Arc<dyn ProducesTickets>>,
+}
+
+impl CaTlsState {
+    fn new() -> Self {
+        let build_cache = || {
+            Cache::builder()
+                .max_capacity(CERT_CACHE_MAX_CAPACITY)
+                .time_to_live(StdDuration::from_secs(CERT_CACHE_TTL_HOURS * 3600))
+                .build()
+        };
+        Self {
+            h2_configs: build_cache(),
+            h1_configs: build_cache(),
+            dns_session_storage: ServerSessionMemoryCache::new(4096),
+            dns_ticketer: rustls::crypto::aws_lc_rs::Ticketer::new().ok(),
+        }
+    }
+
+    fn clear(&self) {
+        self.h2_configs.invalidate_all();
+        self.h1_configs.invalidate_all();
+    }
+}
+
 /// Certificate Authority for generating TLS certificates
 #[derive(Clone)]
 pub struct CertificateAuthority {
@@ -30,8 +66,17 @@ pub struct CertificateAuthority {
     ca_key_pair: Arc<KeyPair>,
     /// CA issuer for signing host certificates (rcgen 0.14+)
     ca_issuer: Arc<Issuer<'static, KeyPair>>,
+    /// Shared ephemeral leaf keypair reused for dynamically generated host
+    /// certificates (standard MITM proxy optimization — avoids generating a
+    /// fresh ECDSA keypair on every new hostname while still issuing unique
+    /// CA-signed certs per host).
+    leaf_key_pair: Arc<KeyPair>,
+    /// Pre-serialized PKCS#8 DER bytes of `leaf_key_pair`.
+    leaf_key_der: Arc<Vec<u8>>,
     /// Cache of generated host certificates (with TTL and max size)
     cert_cache: Cache<String, Arc<CertifiedKey>>,
+    /// Per-CA TLS ServerConfig caches and DNS session resumption state
+    tls_state: Arc<CaTlsState>,
 }
 
 /// A certified key containing certificate chain and private key
@@ -56,12 +101,20 @@ impl CertificateAuthority {
             PostGateError::Certificate(format!("Failed to create CA issuer: {}", e))
         })?;
 
+        let leaf_key_pair = KeyPair::generate().map_err(|e| {
+            PostGateError::Certificate(format!("Failed to generate shared leaf key: {}", e))
+        })?;
+        let leaf_key_der = Arc::new(leaf_key_pair.serialize_der());
+
         Ok(Self {
             ca_cert_der,
             ca_cert_pem,
             ca_key_pair: Arc::new(ca_key_pair),
             ca_issuer: Arc::new(ca_issuer),
+            leaf_key_pair: Arc::new(leaf_key_pair),
+            leaf_key_der,
             cert_cache: Self::create_cache(),
+            tls_state: Arc::new(CaTlsState::new()),
         })
     }
 
@@ -143,12 +196,27 @@ impl CertificateAuthority {
             ));
         }
 
+        // Verify the private key actually matches the CA certificate's public key
+        if key_pair.der_bytes() != x509_cert.public_key().subject_public_key.data.as_ref() {
+            return Err(PostGateError::Certificate(
+                "CA private key does not match CA certificate public key".into(),
+            ));
+        }
+
+        let leaf_key_pair = KeyPair::generate().map_err(|e| {
+            PostGateError::Certificate(format!("Failed to generate shared leaf key: {}", e))
+        })?;
+        let leaf_key_der = Arc::new(leaf_key_pair.serialize_der());
+
         Ok(Self {
             ca_cert_der: cert_der_bytes,
             ca_cert_pem: cert_pem.to_string(),
             ca_key_pair: Arc::new(key_pair),
             ca_issuer: Arc::new(ca_issuer),
+            leaf_key_pair: Arc::new(leaf_key_pair),
+            leaf_key_der,
             cert_cache: Self::create_cache(),
+            tls_state: Arc::new(CaTlsState::new()),
         })
     }
 
@@ -190,9 +258,9 @@ impl CertificateAuthority {
         dn.push(DnType::CountryName, "US");
         params.distinguished_name = dn;
 
-        // Set validity period (10 years)
+        // Set validity period (10 years, backdated 5m for client clock skew)
         let now = OffsetDateTime::now_utc();
-        params.not_before = now;
+        params.not_before = now - Duration::minutes(5);
         params.not_after = now + Duration::days(3650);
 
         // Set as CA
@@ -221,45 +289,52 @@ impl CertificateAuthority {
         Ok((cert, key_pair, cert_der, cert_pem))
     }
 
-    /// Get a certificate for a specific host, generating one if necessary
+    /// Get a certificate for a specific host, generating one if necessary.
+    ///
+    /// Uses single-flight coalescing (`try_get_with`) so concurrent CONNECT
+    /// tunnels to a cold hostname share a single certificate signing pass
+    /// instead of racing to sign N duplicate certs.
     pub fn get_cert_for_host(&self, host: &str) -> Result<Arc<CertifiedKey>> {
-        // Check cache first
+        // Fast zero-allocation cache hit
         if let Some(cached) = self.cert_cache.get(host) {
             return Ok(cached);
         }
 
-        // Generate new certificate
-        let certified_key = self.generate_host_cert(host)?;
-        let certified_key = Arc::new(certified_key);
-
-        // Cache it (with automatic TTL and LRU eviction)
+        // Single-flight generation on cache miss
         self.cert_cache
-            .insert(host.to_string(), certified_key.clone());
-
-        Ok(certified_key)
+            .try_get_with(host.to_string(), || {
+                self.generate_host_cert(host).map(Arc::new)
+            })
+            .map_err(|e| PostGateError::Certificate(e.to_string()))
     }
 
     /// Generate a certificate for a specific host
     fn generate_host_cert(&self, host: &str) -> Result<CertifiedKey> {
+        let bare_host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+
         let mut params = CertificateParams::default();
+        params.use_authority_key_identifier_extension = true;
 
         // Set distinguished name
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CommonName, host);
+        dn.push(DnType::CommonName, bare_host);
         dn.push(DnType::OrganizationName, "PostGate Proxy");
         params.distinguished_name = dn;
 
-        // Set validity period (30 days - short-lived for security)
+        // Set validity period (30 days, backdated 5m for LAN/mobile clock skew)
         let now = OffsetDateTime::now_utc();
-        params.not_before = now;
+        params.not_before = now - Duration::minutes(5);
         params.not_after = now + Duration::days(HOST_CERT_VALIDITY_DAYS);
 
-        // Set Subject Alternative Names
-        let san = if host.parse::<std::net::IpAddr>().is_ok() {
-            SanType::IpAddress(host.parse().unwrap())
+        // Set Subject Alternative Names (IPv4, IPv6, or DNS name)
+        let san = if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+            SanType::IpAddress(ip)
         } else {
-            SanType::DnsName(host.try_into().map_err(|e| {
-                PostGateError::Certificate(format!("Invalid DNS name '{}': {}", host, e))
+            SanType::DnsName(bare_host.try_into().map_err(|e| {
+                PostGateError::Certificate(format!("Invalid DNS name '{}': {}", bare_host, e))
             })?)
         };
         params.subject_alt_names = vec![san];
@@ -273,20 +348,17 @@ impl CertificateAuthority {
             KeyUsagePurpose::KeyEncipherment,
         ];
 
-        // Generate key pair for host
-        let key_pair = KeyPair::generate().map_err(|e| {
-            PostGateError::Certificate(format!("Failed to generate host key: {}", e))
-        })?;
-
-        // Sign with CA using the Issuer (rcgen 0.14+)
+        // Sign with CA using the Issuer and shared leaf keypair (rcgen 0.14+)
         let cert = params
-            .signed_by(&key_pair, &self.ca_issuer)
+            .signed_by(self.leaf_key_pair.as_ref(), &self.ca_issuer)
             .map_err(|e| PostGateError::Certificate(format!("Failed to sign host cert: {}", e)))?;
 
         // Convert to rustls types
         let cert_der = CertificateDer::from(cert.der().to_vec());
         let ca_cert_der = CertificateDer::from(self.ca_cert_der.clone());
-        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            self.leaf_key_der.as_ref().clone(),
+        ));
 
         Ok(CertifiedKey {
             cert_chain: vec![cert_der, ca_cert_der],
@@ -309,9 +381,14 @@ impl CertificateAuthority {
         &self.ca_cert_der
     }
 
-    /// Clear the certificate cache
+    /// Clear the certificate and TLS ServerConfig caches
     pub fn clear_cache(&self) {
         self.cert_cache.invalidate_all();
+        self.tls_state.clear();
+    }
+
+    pub(crate) fn tls_state(&self) -> &CaTlsState {
+        &self.tls_state
     }
 
     /// Get cache statistics

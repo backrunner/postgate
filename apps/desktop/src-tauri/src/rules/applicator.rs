@@ -637,8 +637,8 @@ pub fn apply_request_rules_with_values(
                     if let Some(ref url) = parsed_url {
                         let path = url.path();
                         let new_path = if pattern.starts_with('/') || pattern.starts_with('^') {
-                            // Regex replacement
-                            if let Ok(re) = regex::Regex::new(pattern) {
+                            // Regex replacement (cached)
+                            if let Some(re) = super::types::cached_regex(pattern) {
                                 re.replace_all(path, replacement.as_str()).to_string()
                             } else {
                                 path.replace(pattern, replacement)
@@ -724,7 +724,7 @@ pub fn apply_request_rules_with_values(
                     if let Some(ref body) = modification.body {
                         let body_str = String::from_utf8_lossy(body);
                         let new_body = if *regex {
-                            if let Ok(re) = regex::Regex::new(pattern) {
+                            if let Some(re) = super::types::cached_regex(pattern) {
                                 re.replace_all(&body_str, replacement.as_str()).to_string()
                             } else {
                                 body_str.replace(pattern, replacement)
@@ -1066,7 +1066,7 @@ pub fn apply_response_rules_with_values(
                     if let Some(ref body) = modification.body {
                         let body_str = String::from_utf8_lossy(body);
                         let new_body = if *regex {
-                            if let Ok(re) = regex::Regex::new(pattern) {
+                            if let Some(re) = super::types::cached_regex(pattern) {
                                 re.replace_all(&body_str, replacement.as_str()).to_string()
                             } else {
                                 body_str.replace(pattern, replacement)
@@ -2371,9 +2371,9 @@ fn apply_body_replace(body: &mut Option<Bytes>, pattern: &str, replacement: &str
     if let Some(current) = body.as_ref() {
         let body_str = String::from_utf8_lossy(current);
         let new_body = if regex {
-            match regex::Regex::new(pattern) {
-                Ok(re) => re.replace_all(&body_str, replacement).to_string(),
-                Err(_) => body_str.replace(pattern, replacement),
+            match super::types::cached_regex(pattern) {
+                Some(re) => re.replace_all(&body_str, replacement).to_string(),
+                None => body_str.replace(pattern, replacement),
             }
         } else {
             body_str.replace(pattern, replacement)

@@ -351,6 +351,12 @@ async fn load_captured_request_body(
         return Ok(Some(body.data.to_vec()));
     }
 
+    if let Some(meta) = state.capture_index.get(capture_id) {
+        if meta.request_size == 0 && (meta.response_status.is_some() || meta.error.is_some()) {
+            return Ok(Some(Vec::new()));
+        }
+    }
+
     let storage = state.get_captured_storage().await?;
     storage
         .get_body(capture_id, true)

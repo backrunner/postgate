@@ -3,6 +3,8 @@ use bytes::{Bytes, BytesMut};
 use dashmap::DashMap;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
+use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -10,6 +12,100 @@ use std::task::{Context, Poll};
 
 /// Maximum body size to capture (10MB)
 pub const MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
+
+/// Upper bound on speculative pre-allocation derived from `Content-Length`
+/// hints so a malicious/inflated header can't force a giant eager allocation.
+const MAX_PREALLOC_HINT: usize = 512 * 1024;
+
+/// Zero-copy-on-single-chunk body accumulator.
+///
+/// Most API/HTML/JSON payloads arrive in a single HTTP frame. Storing that
+/// first `Bytes` directly avoids allocating a `BytesMut` and copying the chunk;
+/// only when a second chunk arrives do we allocate (pre-sized using any
+/// `Content-Length` hint) and concatenate.
+pub(crate) struct BoundedBodyAccumulator {
+    state: AccumState,
+    max_capture: usize,
+    size_hint: usize,
+    truncated: bool,
+}
+
+enum AccumState {
+    Empty,
+    Single(Bytes),
+    Multi(BytesMut),
+}
+
+impl BoundedBodyAccumulator {
+    pub fn new(max_capture: usize, size_hint: usize) -> Self {
+        Self {
+            state: AccumState::Empty,
+            max_capture,
+            size_hint: size_hint.min(max_capture).min(MAX_PREALLOC_HINT),
+            truncated: false,
+        }
+    }
+
+    #[inline]
+    pub fn push_bytes(&mut self, chunk: &Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        match &mut self.state {
+            AccumState::Empty => {
+                if chunk.len() <= self.max_capture {
+                    self.state = AccumState::Single(chunk.clone());
+                } else {
+                    self.state = AccumState::Single(chunk.slice(..self.max_capture));
+                    self.truncated = true;
+                }
+            }
+            AccumState::Single(first) => {
+                let captured = first.len();
+                if captured >= self.max_capture {
+                    self.truncated = true;
+                    return;
+                }
+                let remaining = self.max_capture - captured;
+                let to_copy = chunk.len().min(remaining);
+                if chunk.len() > remaining {
+                    self.truncated = true;
+                }
+                let cap = self.size_hint.max(captured + to_copy);
+                let mut buf = BytesMut::with_capacity(cap);
+                buf.extend_from_slice(first);
+                buf.extend_from_slice(&chunk[..to_copy]);
+                self.state = AccumState::Multi(buf);
+            }
+            AccumState::Multi(buf) => {
+                if buf.len() >= self.max_capture {
+                    self.truncated = true;
+                    return;
+                }
+                let remaining = self.max_capture - buf.len();
+                if chunk.len() <= remaining {
+                    buf.extend_from_slice(chunk);
+                } else {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    self.truncated = true;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub fn take_bytes(&mut self) -> Bytes {
+        match std::mem::replace(&mut self.state, AccumState::Empty) {
+            AccumState::Empty => Bytes::new(),
+            AccumState::Single(bytes) => bytes,
+            AccumState::Multi(buf) => buf.freeze(),
+        }
+    }
+}
 
 /// Default byte budget for the in-memory body cache (500 MB, split between
 /// request and response maps via `maybe_evict`). Chosen to sit comfortably
@@ -64,7 +160,12 @@ pub fn capture_bytes(data: &Bytes) -> Bytes {
 /// Collect a complete body for forwarding while recording whether it exceeds
 /// the capture limit. Callers must not use the limit to alter proxied bytes.
 pub async fn collect_body(body: Incoming, max_size: usize) -> Result<CapturedBody, hyper::Error> {
-    let mut collected = BytesMut::new();
+    let hint = body
+        .size_hint()
+        .lower()
+        .min(MAX_PREALLOC_HINT as u64) as usize;
+    let mut single: Option<Bytes> = None;
+    let mut multi: Option<BytesMut> = None;
     let mut truncated = false;
     let mut total_size = 0usize;
 
@@ -72,18 +173,35 @@ pub async fn collect_body(body: Incoming, max_size: usize) -> Result<CapturedBod
 
     while let Some(frame) = body.frame().await {
         let frame = frame?;
-        if let Some(chunk) = frame.data_ref() {
+        if let Ok(chunk) = frame.into_data() {
+            if chunk.is_empty() {
+                continue;
+            }
             total_size += chunk.len();
-
-            collected.extend_from_slice(chunk);
             if total_size > max_size {
                 truncated = true;
+            }
+            if let Some(buf) = multi.as_mut() {
+                buf.extend_from_slice(&chunk);
+            } else if let Some(first) = single.take() {
+                let mut buf = BytesMut::with_capacity(hint.max(first.len() + chunk.len()));
+                buf.extend_from_slice(&first);
+                buf.extend_from_slice(&chunk);
+                multi = Some(buf);
+            } else {
+                single = Some(chunk);
             }
         }
     }
 
+    let data = if let Some(buf) = multi {
+        buf.freeze()
+    } else {
+        single.unwrap_or_default()
+    };
+
     Ok(CapturedBody {
-        data: collected.freeze(),
+        data,
         size: total_size,
         truncated,
     })
@@ -96,23 +214,21 @@ pub async fn collect_body_limited(
     body: Incoming,
     max_size: usize,
 ) -> Result<CapturedBody, hyper::Error> {
-    let mut collected = BytesMut::new();
+    let hint = body.size_hint().lower().min(max_size as u64) as usize;
+    let mut accum = BoundedBodyAccumulator::new(max_size, hint);
     let mut total_size = 0usize;
     let mut body = body;
 
     while let Some(frame) = body.frame().await {
         let frame = frame?;
-        if let Some(chunk) = frame.data_ref() {
+        if let Ok(chunk) = frame.into_data() {
             total_size += chunk.len();
-            if collected.len() < max_size {
-                let remaining = max_size - collected.len();
-                collected.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            }
+            accum.push_bytes(&chunk);
         }
     }
 
     Ok(CapturedBody {
-        data: collected.freeze(),
+        data: accum.take_bytes(),
         size: total_size,
         truncated: total_size > max_size,
     })
@@ -126,7 +242,7 @@ pub struct RequestCapturingBody {
     request_id: String,
     app_state: Arc<AppState>,
     body_storage: Arc<BodyStorage>,
-    collected: BytesMut,
+    accum: BoundedBodyAccumulator,
     transferred: Arc<AtomicU64>,
     capture: bool,
     ended: bool,
@@ -141,12 +257,13 @@ impl RequestCapturingBody {
         transferred: Arc<AtomicU64>,
         capture: bool,
     ) -> Self {
+        let hint = inner.size_hint().lower().min(MAX_BODY_SIZE as u64) as usize;
         Self {
             inner,
             request_id,
             app_state,
             body_storage,
-            collected: BytesMut::new(),
+            accum: BoundedBodyAccumulator::new(MAX_BODY_SIZE, hint),
             transferred,
             capture,
             ended: false,
@@ -162,17 +279,23 @@ impl RequestCapturingBody {
             return;
         }
 
-        let collected = std::mem::take(&mut self.collected).freeze();
+        let transferred = self.transferred.load(Ordering::Relaxed) as usize;
+        if transferred == 0 {
+            // Skip storing/persisting empty bodies (e.g. GET/HEAD/DELETE) so
+            // they don't consume BodyStorage slots or trigger SQLite UPDATEs.
+            return;
+        }
+
+        let collected = self.accum.take_bytes();
         let stored = CapturedBody {
             data: collected.clone(),
-            size: self.transferred.load(Ordering::Relaxed) as usize,
-            truncated: self.transferred.load(Ordering::Relaxed) as usize > collected.len(),
+            size: transferred,
+            truncated: transferred > collected.len() || self.accum.is_truncated(),
         };
-        let storage = self.body_storage.clone();
-        let request_id = self.request_id.clone();
-        tokio::spawn(async move {
-            storage.store_request_body(&request_id, stored).await;
-        });
+        // BodyStorage is DashMap + O(1) FIFO eviction — store directly without
+        // spawning a per-request Tokio task.
+        self.body_storage
+            .store_request_body_sync(&self.request_id, stored);
         self.app_state
             .persist_body(self.request_id.clone(), collected, true);
     }
@@ -191,11 +314,12 @@ impl Body for RequestCapturingBody {
                 if let Some(data) = frame.data_ref() {
                     self.transferred
                         .fetch_add(data.len() as u64, Ordering::Relaxed);
-                    if self.capture && self.collected.len() < MAX_BODY_SIZE {
-                        let remaining = MAX_BODY_SIZE - self.collected.len();
-                        self.collected
-                            .extend_from_slice(&data[..data.len().min(remaining)]);
+                    if self.capture {
+                        self.accum.push_bytes(data);
                     }
+                }
+                if self.inner.is_end_stream() {
+                    self.finish();
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -226,25 +350,26 @@ impl Drop for RequestCapturingBody {
     }
 }
 
+struct BodyIndex {
+    /// FIFO insertion order `(seq, is_request, key)` enabling O(1) eviction.
+    order: VecDeque<(u64, bool, String)>,
+    next_seq: u64,
+    total_entries: usize,
+    total_bytes: usize,
+}
+
 /// Body storage for captured requests.
 ///
-/// Backed by `DashMap` so reads/writes don't require `.await` on the hot path.
-/// A monotonic insertion counter drives FIFO eviction when we exceed
-/// either the entry-count cap or the byte budget; tracking both is cheap
-/// (one `AtomicUsize` add per insert / sub per remove) and protects us
-/// against the two failure modes of a pure count cap: huge bodies blowing
-/// RAM, and tiny bodies gaming a byte budget into an unbounded entry count.
+/// Backed by `DashMap` for lock-free concurrent reads and an atomic
+/// `Mutex<BodyIndex>` coordinating sequence allocation, accounting, FIFO
+/// eviction, `remove`, and `clear` so counters can never underflow or drift.
 pub struct BodyStorage {
     request_bodies: Arc<DashMap<String, (u64, CapturedBody)>>,
     response_bodies: Arc<DashMap<String, (u64, CapturedBody)>>,
-    counter: AtomicU64,
+    index: Mutex<BodyIndex>,
     max_entries: usize,
-    /// Total bytes currently retained across both request + response maps
-    /// (counting the captured slice, not the upstream body size when
-    /// truncated). Shared so the byte budget applies to the pool as a whole
-    /// rather than per-map — otherwise a surge of one direction could
-    /// silently double our actual footprint.
-    total_bytes: Arc<AtomicUsize>,
+    /// Lock-free mirror of `index.total_bytes` for diagnostic reads.
+    total_bytes: AtomicUsize,
     max_total_bytes: usize,
 }
 
@@ -257,15 +382,16 @@ impl BodyStorage {
         Self {
             request_bodies: Arc::new(DashMap::new()),
             response_bodies: Arc::new(DashMap::new()),
-            counter: AtomicU64::new(0),
+            index: Mutex::new(BodyIndex {
+                order: VecDeque::with_capacity(max_entries.min(4096)),
+                next_seq: 0,
+                total_entries: 0,
+                total_bytes: 0,
+            }),
             max_entries,
-            total_bytes: Arc::new(AtomicUsize::new(0)),
+            total_bytes: AtomicUsize::new(0),
             max_total_bytes,
         }
-    }
-
-    fn next_seq(&self) -> u64 {
-        self.counter.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Current live bytes across both request + response maps.
@@ -275,110 +401,77 @@ impl BodyStorage {
 
     /// Insert a body under a fresh sequence number and, if necessary, evict
     /// older entries to stay within both the entry and byte budgets.
-    fn insert(&self, map: &DashMap<String, (u64, CapturedBody)>, id: &str, body: CapturedBody) {
-        let seq = self.next_seq();
+    ///
+    /// Lock ordering is strictly `self.index` -> `DashMap` shard lock across
+    /// `insert`, `remove`, and `clear`, guaranteeing zero deadlocks and exact
+    /// byte/entry accounting under concurrent traffic and UI clears.
+    fn insert(&self, is_request: bool, id: &str, body: CapturedBody) {
+        let map = if is_request {
+            &self.request_bodies
+        } else {
+            &self.response_bodies
+        };
         let body = CapturedBody {
             data: body.capture_bytes(),
             size: body.size,
             truncated: body.truncated || body.data.len() > MAX_BODY_SIZE,
         };
         let new_size = body.data.len();
+        let key = id.to_string();
 
-        // If we're replacing an existing entry, credit its bytes back first
-        // so the running total stays accurate.
-        if let Some((_, (_, old))) = map.remove(id) {
-            self.total_bytes
-                .fetch_sub(old.data.len(), Ordering::Relaxed);
+        let mut idx = self.index.lock();
+        let seq = idx.next_seq;
+        idx.next_seq = idx.next_seq.wrapping_add(1);
+
+        if let Some((_, old)) = map.insert(key.clone(), (seq, body)) {
+            idx.total_bytes = idx
+                .total_bytes
+                .saturating_sub(old.data.len())
+                .saturating_add(new_size);
+        } else {
+            idx.total_entries = idx.total_entries.saturating_add(1);
+            idx.total_bytes = idx.total_bytes.saturating_add(new_size);
+        }
+        idx.order.push_back((seq, is_request, key));
+
+        while idx.total_entries > self.max_entries || idx.total_bytes > self.max_total_bytes {
+            let Some((ev_seq, ev_req, ev_key)) = idx.order.pop_front() else {
+                idx.total_entries = self.request_bodies.len() + self.response_bodies.len();
+                if idx.total_entries == 0 {
+                    idx.total_bytes = 0;
+                }
+                break;
+            };
+            let ev_map = if ev_req {
+                &self.request_bodies
+            } else {
+                &self.response_bodies
+            };
+            if let Some((_, (_, evicted))) =
+                ev_map.remove_if(&ev_key, |_, (entry_seq, _)| *entry_seq == ev_seq)
+            {
+                idx.total_bytes = idx.total_bytes.saturating_sub(evicted.data.len());
+                idx.total_entries = idx.total_entries.saturating_sub(1);
+            }
         }
 
-        self.total_bytes.fetch_add(new_size, Ordering::Relaxed);
-        map.insert(id.to_string(), (seq, body));
-
-        self.maybe_evict();
+        self.total_bytes.store(idx.total_bytes, Ordering::Relaxed);
     }
 
-    /// Evict oldest entries across BOTH maps when either the entry-count
-    /// cap or the byte budget is exceeded. We look at the pool as a whole
-    /// (not per-map) because body sizes are wildly skewed toward responses,
-    /// and a per-map budget would either waste the request-side budget or
-    /// under-protect the response-side one.
-    fn maybe_evict(&self) {
-        let req = &self.request_bodies;
-        let resp = &self.response_bodies;
+    pub fn store_request_body_sync(&self, id: &str, body: CapturedBody) {
+        self.insert(true, id, body);
+    }
 
-        loop {
-            let total_entries = req.len() + resp.len();
-            let total_bytes = self.total_bytes.load(Ordering::Relaxed);
-            let over_entries = total_entries > self.max_entries;
-            let over_bytes = total_bytes > self.max_total_bytes;
-
-            if !over_entries && !over_bytes {
-                return;
-            }
-
-            // Collect (seq, is_request, key) for the oldest entries across
-            // both maps. We only need enough to make meaningful progress —
-            // drop ~10% of the cap, or 32 entries, whichever is larger.
-            let target_drop = (self.max_entries / 10).max(32);
-
-            let mut victims: Vec<(u64, bool, String)> = Vec::with_capacity(total_entries);
-            for entry in req.iter() {
-                victims.push((entry.value().0, true, entry.key().clone()));
-            }
-            for entry in resp.iter() {
-                victims.push((entry.value().0, false, entry.key().clone()));
-            }
-            if victims.len() > target_drop {
-                // We only need the oldest batch, not a fully sorted list.
-                // `select_nth_unstable_by_key` keeps eviction O(n) instead of
-                // O(n log n) when the cache hovers around its byte budget.
-                victims.select_nth_unstable_by_key(target_drop, |(seq, _, _)| *seq);
-                victims.truncate(target_drop);
-            } else {
-                victims.sort_unstable_by_key(|(seq, _, _)| *seq);
-            }
-
-            let mut dropped = 0usize;
-            for (_, is_req, key) in victims {
-                let map = if is_req { req } else { resp };
-                if let Some((_, (_, body))) = map.remove(&key) {
-                    self.total_bytes
-                        .fetch_sub(body.data.len(), Ordering::Relaxed);
-                }
-                dropped += 1;
-
-                // Stop as soon as we're under both limits again, or we've
-                // dropped our target batch. Re-checking avoids evicting
-                // more than necessary for large bodies.
-                let now_bytes = self.total_bytes.load(Ordering::Relaxed);
-                let now_entries = req.len() + resp.len();
-                if now_bytes <= self.max_total_bytes
-                    && now_entries <= self.max_entries
-                    && dropped >= target_drop.min(1)
-                {
-                    return;
-                }
-                if dropped >= target_drop {
-                    break;
-                }
-            }
-
-            // Safety: if we somehow can't make progress (both maps empty
-            // but total_bytes is non-zero due to a bug), reset the counter
-            // rather than loop forever.
-            if req.is_empty() && resp.is_empty() {
-                self.total_bytes.store(0, Ordering::Relaxed);
-                return;
-            }
-        }
+    pub fn store_response_body_sync(&self, id: &str, body: CapturedBody) {
+        self.insert(false, id, body);
     }
 
     pub async fn store_request_body(&self, id: &str, body: CapturedBody) {
-        self.insert(&self.request_bodies, id, body);
+        self.store_request_body_sync(id, body);
     }
 
     pub async fn store_response_body(&self, id: &str, body: CapturedBody) {
-        self.insert(&self.response_bodies, id, body);
+        self.store_response_body_sync(id, body);
     }
 
     pub async fn get_request_body(&self, id: &str) -> Option<CapturedBody> {
@@ -390,19 +483,25 @@ impl BodyStorage {
     }
 
     pub async fn remove(&self, id: &str) {
+        let mut idx = self.index.lock();
         if let Some((_, (_, body))) = self.request_bodies.remove(id) {
-            self.total_bytes
-                .fetch_sub(body.data.len(), Ordering::Relaxed);
+            idx.total_bytes = idx.total_bytes.saturating_sub(body.data.len());
+            idx.total_entries = idx.total_entries.saturating_sub(1);
         }
         if let Some((_, (_, body))) = self.response_bodies.remove(id) {
-            self.total_bytes
-                .fetch_sub(body.data.len(), Ordering::Relaxed);
+            idx.total_bytes = idx.total_bytes.saturating_sub(body.data.len());
+            idx.total_entries = idx.total_entries.saturating_sub(1);
         }
+        self.total_bytes.store(idx.total_bytes, Ordering::Relaxed);
     }
 
     pub async fn clear(&self) {
+        let mut idx = self.index.lock();
         self.request_bodies.clear();
         self.response_bodies.clear();
+        idx.order.clear();
+        idx.total_entries = 0;
+        idx.total_bytes = 0;
         self.total_bytes.store(0, Ordering::Relaxed);
     }
 }
@@ -491,5 +590,109 @@ mod tests {
         drop(sender);
         connection.await.unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn body_storage_fifo_eviction_and_overwrite_accounting() {
+        let storage = BodyStorage::with_limits(3, 1024);
+        storage
+            .store_response_body("a", CapturedBody::new(Bytes::from_static(b"1111"), false))
+            .await;
+        storage
+            .store_response_body("b", CapturedBody::new(Bytes::from_static(b"2222"), false))
+            .await;
+        // Overwrite "a" with a larger payload — should refresh its seq and adjust total_bytes.
+        storage
+            .store_response_body(
+                "a",
+                CapturedBody::new(Bytes::from_static(b"aaaaaaaa"), false),
+            )
+            .await;
+        assert_eq!(storage.current_bytes(), 12);
+
+        storage
+            .store_response_body("c", CapturedBody::new(Bytes::from_static(b"3333"), false))
+            .await;
+        storage
+            .store_response_body("d", CapturedBody::new(Bytes::from_static(b"4444"), false))
+            .await;
+
+        // "b" was oldest active entry (since "a" was refreshed), so "b" should be evicted,
+        // while refreshed "a" and newer "c", "d" remain.
+        assert!(storage.get_response_body("b").await.is_none());
+        assert_eq!(
+            storage.get_response_body("a").await.unwrap().data,
+            Bytes::from_static(b"aaaaaaaa")
+        );
+        assert!(storage.get_response_body("c").await.is_some());
+        assert!(storage.get_response_body("d").await.is_some());
+        assert_eq!(storage.current_bytes(), 16);
+
+        storage.clear().await;
+        assert_eq!(storage.current_bytes(), 0);
+    }
+
+    #[test]
+    fn bounded_accumulator_single_chunk_and_truncation() {
+        let mut single = BoundedBodyAccumulator::new(16, 5);
+        let original = Bytes::from_static(b"hello");
+        single.push_bytes(&original);
+        assert!(!single.is_truncated());
+        let out = single.take_bytes();
+        assert_eq!(out, original);
+        // Zero-copy pointer reuse for single-chunk payloads
+        assert_eq!(out.as_ptr(), original.as_ptr());
+
+        let mut multi = BoundedBodyAccumulator::new(6, 10);
+        multi.push_bytes(&Bytes::from_static(b"abcd"));
+        multi.push_bytes(&Bytes::from_static(b"efgh"));
+        assert!(multi.is_truncated());
+        assert_eq!(multi.take_bytes(), Bytes::from_static(b"abcdef"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_insert_remove_and_clear_never_underflows_accounting() {
+        let storage = Arc::new(BodyStorage::with_limits(16, 4096));
+        let mut tasks = Vec::new();
+
+        for worker in 0..8usize {
+            let st = Arc::clone(&storage);
+            tasks.push(tokio::spawn(async move {
+                for i in 0..200usize {
+                    let key = format!("k-{}", (worker + i) % 24);
+                    st.store_response_body_sync(
+                        &key,
+                        CapturedBody::new(Bytes::from_static(b"0123456789abcdef"), false),
+                    );
+                    if i % 5 == 0 {
+                        st.remove(&key).await;
+                    }
+                    if worker == 0 && i % 25 == 0 {
+                        st.clear().await;
+                    }
+                    assert!(
+                        st.current_bytes() <= 4096,
+                        "live bytes exceeded budget or underflowed: {}",
+                        st.current_bytes()
+                    );
+                }
+            }));
+        }
+
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        // Insert after heavy concurrent clears must still retain entries normally.
+        storage.clear().await;
+        storage.store_request_body_sync(
+            "post-clear",
+            CapturedBody::new(Bytes::from_static(b"alive"), false),
+        );
+        assert_eq!(storage.current_bytes(), 5);
+        assert_eq!(
+            storage.get_request_body("post-clear").await.unwrap().data,
+            Bytes::from_static(b"alive")
+        );
     }
 }

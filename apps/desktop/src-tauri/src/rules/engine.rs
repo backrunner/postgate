@@ -1,7 +1,9 @@
-use super::types::{Rule, RuleAction, RuleGroup};
+use super::types::{MatchTarget, Rule, RuleAction, RuleGroup};
 use dashmap::DashMap;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Rule engine for matching and applying rules
@@ -10,6 +12,15 @@ pub struct RuleEngine {
     groups: DashMap<String, RuleGroup>,
     /// Cached compiled rules for fast matching
     compiled_rules: RwLock<CompiledRuleSet>,
+    /// Lock-free fast-path indicator: when false, no enabled rules exist so
+    /// `match_request_with_client_ip` returns immediately without acquiring
+    /// the RwLock or allocating.
+    has_active_rules: AtomicBool,
+    /// Serializes `rebuild_cache` mutations so concurrent group edits / file
+    /// watcher reloads can never overwrite `compiled_rules` with a stale
+    /// snapshot or desynchronize `has_active_rules`. Never touched on request
+    /// matching paths.
+    rebuild_lock: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -17,12 +28,12 @@ struct CompiledRuleSet {
     rules: Vec<CompiledRule>,
     host_index: HashMap<String, Vec<usize>>,
     fallback: Vec<usize>,
+    has_debug_rules: bool,
 }
 
-/// A compiled rule optimized for fast matching
+/// A compiled rule optimized for fast matching (only enabled rules from enabled groups)
 struct CompiledRule {
     rule: Arc<Rule>,
-    group_enabled: bool,
     /// Shared reference to the owning group's inline value definitions.
     /// `Arc` so cloning into a `MatchedRule` is cheap.
     inline_values: Arc<HashMap<String, String>>,
@@ -46,6 +57,8 @@ impl RuleEngine {
         Self {
             groups: DashMap::new(),
             compiled_rules: RwLock::new(CompiledRuleSet::default()),
+            has_active_rules: AtomicBool::new(false),
+            rebuild_lock: Mutex::new(()),
         }
     }
 
@@ -95,6 +108,7 @@ impl RuleEngine {
 
     /// Rebuild the compiled rules cache
     fn rebuild_cache(&self) {
+        let _rebuild_guard = self.rebuild_lock.lock();
         let mut compiled = Vec::new();
 
         let mut groups: Vec<_> = self.groups.iter().map(|r| r.value().clone()).collect();
@@ -104,17 +118,28 @@ impl RuleEngine {
                 .then_with(|| left.id.cmp(&right.id))
         });
 
+        let mut has_debug_rules = false;
         for group in groups {
+            if !group.enabled {
+                continue;
+            }
             let inline = Arc::new(group.inline_values.clone());
-            let mut rules: Vec<_> = group.rules.iter().collect();
+            let mut rules: Vec<_> = group.rules.iter().filter(|rule| rule.enabled).collect();
             // Applicators execute in vector order and later actions override
             // earlier ones, matching Whistle's bottom-to-top precedence.
             // Stable sorting preserves source order for equal priorities.
             rules.sort_by_key(|rule| rule.priority);
             for rule in rules {
+                if !has_debug_rules
+                    && rule
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, RuleAction::Debug { .. }))
+                {
+                    has_debug_rules = true;
+                }
                 compiled.push(CompiledRule {
                     rule: Arc::new((*rule).clone()),
-                    group_enabled: group.enabled,
                     inline_values: Arc::clone(&inline),
                 });
             }
@@ -133,11 +158,15 @@ impl RuleEngine {
             }
         }
 
-        *self.compiled_rules.write() = CompiledRuleSet {
+        let has_active = !compiled.is_empty();
+        let mut compiled_guard = self.compiled_rules.write();
+        *compiled_guard = CompiledRuleSet {
             rules: compiled,
             host_index,
             fallback,
+            has_debug_rules,
         };
+        self.has_active_rules.store(has_active, Ordering::Release);
     }
 
     /// Match a request against all rules
@@ -174,126 +203,188 @@ impl RuleEngine {
         headers: &HashMap<String, String>,
         client_ip: Option<&str>,
     ) -> Vec<MatchedRule> {
+        // Lock-free fast path when no enabled rules exist (common browsing case).
+        if !self.has_active_rules.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+
         let compiled = self.compiled_rules.read();
+        if compiled.rules.is_empty() {
+            return Vec::new();
+        }
+
+        // Canonicalize host once (strips IPv6 `[...]`, single-colon `:port`,
+        // trailing FQDN `.`, and lowercases uppercase ASCII with zero heap
+        // allocation when already normalized).
+        let norm_host = normalize_index_host_cow(host);
+        let norm_str: &str = norm_host.as_ref();
+        let host_is_ip = norm_str.parse::<std::net::IpAddr>().is_ok();
+
+        // Gather candidate buckets via zero-allocation &str lookups into host_index.
+        let mut single_slice: Option<&[usize]> = None;
+        let mut merged_indices: Option<Vec<usize>> = None;
+
+        if !compiled.fallback.is_empty() {
+            single_slice = Some(&compiled.fallback);
+        }
+
+        if !compiled.host_index.is_empty() {
+            let mut visit_bucket = |key: &str| {
+                if let Some(indices) = compiled.host_index.get(key) {
+                    if let Some(vec) = merged_indices.as_mut() {
+                        vec.extend_from_slice(indices);
+                    } else if let Some(first) = single_slice.take() {
+                        let mut vec = Vec::with_capacity(first.len() + indices.len());
+                        vec.extend_from_slice(first);
+                        vec.extend_from_slice(indices);
+                        merged_indices = Some(vec);
+                    } else {
+                        single_slice = Some(indices.as_slice());
+                    }
+                }
+            };
+
+            visit_bucket(norm_str);
+            if !host_is_ip {
+                for (index, byte) in norm_str.bytes().enumerate() {
+                    if byte == b'.' && index + 1 < norm_str.len() {
+                        visit_bucket(&norm_str[index + 1..]);
+                    }
+                }
+            }
+        }
+
+        // Zero candidate rules matched this host and there are no fallback rules —
+        // skip URL construction and return immediately.
+        let candidates: &[usize] = if let Some(ref mut vec) = merged_indices {
+            vec.sort_unstable();
+            vec.dedup();
+            vec.as_slice()
+        } else if let Some(slice) = single_slice {
+            slice
+        } else {
+            return Vec::new();
+        };
 
         // Whistle URL normalization: ensure trailing / after bare hostname
         let normalized_path = if path.is_empty() { "/" } else { path };
-        let default_port = match protocol {
+        let path_no_frag = normalized_path
+            .split_once('#')
+            .map(|(before, _)| before)
+            .unwrap_or(normalized_path);
+        let (path_only, query_only) = match path_no_frag.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path_no_frag, None),
+        };
+
+        let proto_cow: Cow<'_, str> = if protocol.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(protocol.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(protocol)
+        };
+        let default_port = match proto_cow.as_ref() {
             "https" | "wss" => 443,
             _ => 80,
         };
-        let authority_host = if host.contains(':') && host.parse::<std::net::IpAddr>().is_ok() {
-            format!("[{host}]")
+        let url_host: Cow<'_, str> = if host_is_ip && norm_str.contains(':') {
+            Cow::Owned(format!("[{norm_str}]"))
         } else {
-            host.to_string()
+            Cow::Borrowed(norm_str)
         };
-        let authority = if port == default_port {
-            authority_host
+        let authority: Cow<'_, str> = if port == default_port {
+            Cow::Borrowed(url_host.as_ref())
         } else {
-            format!("{authority_host}:{port}")
-        };
-        let url = format!("{}://{}{}", protocol, authority, normalized_path);
-
-        // Strip port from host for domain matching (whistle isDomain behavior)
-        let host_no_port = if host.parse::<std::net::IpAddr>().is_ok() {
-            host
-        } else if let Some(colon_idx) = host.rfind(':') {
-            let maybe_port = &host[colon_idx + 1..];
-            if maybe_port.chars().all(|c| c.is_ascii_digit()) {
-                &host[..colon_idx]
-            } else {
-                host
-            }
-        } else {
-            host
+            Cow::Owned(format!("{url_host}:{port}"))
         };
 
-        tracing::debug!(
-            "RuleEngine::match_request - url: {}, total_rules: {}",
+        let mut url = String::with_capacity(
+            proto_cow.len() + 3 + authority.len() + normalized_path.len(),
+        );
+        url.push_str(&proto_cow);
+        url.push_str("://");
+        url.push_str(&authority);
+        url.push_str(normalized_path);
+
+        tracing::trace!(
+            "RuleEngine::match_request - url: {}, candidates: {}/{}",
             url,
+            candidates.len(),
             compiled.rules.len()
         );
 
-        let mut candidate_indices = compiled.fallback.clone();
-        for candidate_host in host_candidate_keys(host_no_port) {
-            if let Some(indices) = compiled.host_index.get(&candidate_host) {
-                candidate_indices.extend_from_slice(indices);
+        let target = MatchTarget {
+            url: &url,
+            scheme: &proto_cow,
+            authority: &authority,
+            host: &url_host,
+            port,
+            path: path_only,
+            query: query_only,
+            path_and_query: path_no_frag,
+        };
+
+        let mut matched_rules = Vec::new();
+        for &cr_idx in candidates {
+            let cr = &compiled.rules[cr_idx];
+
+            // Check pattern match and get remaining path
+            let match_result = cr.rule.pattern.match_with_target(&target);
+            let host_match = if !match_result.matched {
+                // Try host-only match (bare normalized host and authority with port)
+                cr.rule.pattern.matches_host(norm_str)
+                    || (authority.as_ref() != norm_str && cr.rule.pattern.matches_host(&authority))
+            } else {
+                false
+            };
+
+            let mut matched = match_result.matched || host_match;
+
+            // Apply negation (whistle ! prefix)
+            if cr.rule.negated {
+                matched = !matched;
             }
+
+            if !matched {
+                continue;
+            }
+
+            // Check filter conditions if present
+            if let Some(filters) = &cr.rule.filters {
+                if !filters
+                    .matches_request(method, protocol, port, headers, &url, client_ip, None)
+                {
+                    continue;
+                }
+            }
+
+            tracing::trace!(
+                "Rule MATCHED - pattern: {:?}, remaining_path: {}",
+                cr.rule.pattern,
+                match_result.remaining_path
+            );
+
+            let remaining_path = if match_result.matched {
+                match_result.remaining_path
+            } else {
+                normalized_path.to_string()
+            };
+
+            matched_rules.push(MatchedRule {
+                rule: Arc::clone(&cr.rule),
+                remaining_path,
+                inline_values: Arc::clone(&cr.inline_values),
+            });
         }
-        candidate_indices.sort_unstable();
-        candidate_indices.dedup();
 
-        candidate_indices
-            .into_iter()
-            .filter_map(|cr| {
-                let cr = &compiled.rules[cr];
-                if !cr.group_enabled || !cr.rule.enabled {
-                    return None;
-                }
-
-                // Check pattern match and get remaining path
-                let match_result = cr.rule.pattern.match_with_remainder(&url, port);
-                let host_match = if !match_result.matched {
-                    // Try host-only match (also try without port)
-                    cr.rule.pattern.matches_host(host_no_port)
-                        || (host != host_no_port && cr.rule.pattern.matches_host(host))
-                } else {
-                    false
-                };
-
-                let mut matched = match_result.matched || host_match;
-
-                // Apply negation (whistle ! prefix)
-                if cr.rule.negated {
-                    matched = !matched;
-                }
-
-                if !matched {
-                    return None;
-                }
-
-                // Check filter conditions if present
-                if let Some(filters) = &cr.rule.filters {
-                    if !filters
-                        .matches_request(method, protocol, port, headers, &url, client_ip, None)
-                    {
-                        return None;
-                    }
-                }
-
-                tracing::debug!(
-                    "Rule MATCHED - pattern: {:?}, remaining_path: {}",
-                    cr.rule.pattern,
-                    match_result.remaining_path
-                );
-
-                let remaining_path = if match_result.matched {
-                    match_result.remaining_path
-                } else {
-                    normalized_path.to_string()
-                };
-
-                Some(MatchedRule {
-                    rule: Arc::clone(&cr.rule),
-                    remaining_path,
-                    inline_values: Arc::clone(&cr.inline_values),
-                })
-            })
-            .collect()
+        matched_rules
     }
 
     /// Check if any enabled rule has a debug action
     pub fn has_active_debug_rules(&self) -> bool {
-        let compiled = self.compiled_rules.read();
-        compiled.rules.iter().any(|cr| {
-            cr.group_enabled
-                && cr.rule.enabled
-                && cr
-                    .rule
-                    .actions
-                    .iter()
-                    .any(|a| matches!(a, RuleAction::Debug { .. }))
-        })
+        if !self.has_active_rules.load(Ordering::Acquire) {
+            return false;
+        }
+        self.compiled_rules.read().has_debug_rules
     }
 }
 
@@ -301,47 +392,46 @@ fn indexed_pattern_host(pattern: &super::types::Pattern) -> Option<String> {
     use super::types::Pattern;
 
     match pattern {
-        Pattern::Domain(host) => Some(normalize_index_host(host)),
+        Pattern::Domain(host) => Some(normalize_index_host_cow(host).into_owned()),
         Pattern::Url { host, .. } | Pattern::NoSchema { host, .. }
             if !host.contains(['*', '?']) =>
         {
-            Some(normalize_index_host(host))
+            Some(normalize_index_host_cow(host).into_owned())
         }
         Pattern::Exact(url) => {
             let parsed = url::Url::parse(url).ok()?;
-            Some(normalize_index_host(parsed.host_str()?))
+            Some(normalize_index_host_cow(parsed.host_str()?).into_owned())
         }
         _ => None,
     }
 }
 
-fn normalize_index_host(host: &str) -> String {
-    if let Some(rest) = host.strip_prefix('[') {
-        if let Some((host, _)) = rest.split_once(']') {
-            return host.to_ascii_lowercase();
+fn normalize_index_host_cow(host: &str) -> Cow<'_, str> {
+    let stripped = if let Some(rest) = host.strip_prefix('[') {
+        if let Some((inner, _)) = rest.split_once(']') {
+            inner
+        } else {
+            host
         }
-    }
-    if let Some((host, port)) = host.rsplit_once(':') {
-        if port.chars().all(|character| character.is_ascii_digit()) {
-            return host.to_ascii_lowercase();
+    } else if let Some((h, port)) = host.rsplit_once(':') {
+        // Only strip `:port` when there is a single colon (`hostname:port` or
+        // `ipv4:port`). Unbracketed IPv6 literals (`::1`, `2001:db8::1`) have
+        // multiple colons and must not lose their final hextet.
+        if !h.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+            h
+        } else {
+            host
         }
-    }
-    host.trim_end_matches('.').to_ascii_lowercase()
-}
+    } else {
+        host
+    };
+    let stripped = stripped.trim_end_matches('.');
 
-fn host_candidate_keys(host: &str) -> Vec<String> {
-    let host = normalize_index_host(host);
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return vec![host];
+    if stripped.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(stripped.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(stripped)
     }
-
-    let mut candidates = vec![host.clone()];
-    for (index, character) in host.char_indices() {
-        if character == '.' && index + 1 < host.len() {
-            candidates.push(host[index + 1..].to_string());
-        }
-    }
-    candidates
 }
 
 impl Default for RuleEngine {
@@ -800,5 +890,91 @@ https://v.qq.com/assets/ http://localhost:8080/assets/"#;
             &headers,
         );
         assert!(!matches.is_empty(), "Should match the assets rule");
+    }
+
+    #[test]
+    fn test_toggle_group_updates_active_fast_path() {
+        let engine = RuleEngine::new();
+        let rule = make_rule(
+            Pattern::Domain("example.com".to_string()),
+            vec![RuleAction::StatusCode { code: 200 }],
+        );
+        engine.upsert_group(create_test_group("g1", vec![rule]));
+        assert_eq!(
+            engine
+                .match_request("GET", "example.com", "/", "https", 443, &HashMap::new())
+                .len(),
+            1
+        );
+
+        assert!(engine.toggle_group("g1", false));
+        assert!(engine
+            .match_request("GET", "example.com", "/", "https", 443, &HashMap::new())
+            .is_empty());
+
+        assert!(engine.toggle_group("g1", true));
+        assert_eq!(
+            engine
+                .match_request("GET", "example.com", "/", "https", 443, &HashMap::new())
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_ipv6_and_uppercase_host_matching() {
+        use crate::rules::parser::parse_rules;
+
+        let engine = RuleEngine::new();
+        let rules = parse_rules(
+            "https://[::1]:8443/api statusCode://200\n\
+             example.com statusCode://201\n\
+             $https://exact.example.com/item statusCode://202",
+        )
+        .unwrap();
+        engine.upsert_group(create_test_group("edge-hosts", rules));
+
+        // Unbracketed IPv6 (`::1`, as passed by tunnel/http2 extract_authority_host)
+        assert_eq!(
+            engine
+                .match_request("GET", "::1", "/api/v1", "https", 8443, &HashMap::new())
+                .len(),
+            1
+        );
+        // Bracketed IPv6 (`[::1]`, as returned by http::Uri::host)
+        assert_eq!(
+            engine
+                .match_request("GET", "[::1]", "/api/v1", "https", 8443, &HashMap::new())
+                .len(),
+            1
+        );
+        // Mixed-case Host header + trailing FQDN dot
+        assert_eq!(
+            engine
+                .match_request(
+                    "GET",
+                    "Sub.Example.COM.",
+                    "/hello",
+                    "HTTPS",
+                    443,
+                    &HashMap::new()
+                )
+                .len(),
+            1
+        );
+        // Exact match with uppercase host and fragment without query
+        // (matches both `example.com` domain rule and `$https://exact.example.com/item`)
+        let exact_matches = engine.match_request(
+            "GET",
+            "Exact.Example.COM",
+            "/item#section",
+            "https",
+            443,
+            &HashMap::new(),
+        );
+        assert_eq!(exact_matches.len(), 2);
+        assert!(exact_matches
+            .iter()
+            .any(|m| m.rule.raw_line.starts_with("$https://exact.example.com/item")));
     }
 }

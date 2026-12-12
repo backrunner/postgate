@@ -116,11 +116,29 @@ impl PostGateApi {
             .clamp(1, 10 * 1024 * 1024);
 
         let memory = async {
-            if is_request {
+            let stored = if is_request {
                 self.state.body_storage.get_request_body(&input.id).await
             } else {
                 self.state.body_storage.get_response_body(&input.id).await
+            };
+            if stored.is_some() {
+                return stored;
             }
+            // Synthesize empty CapturedBody when `capture_index` confirms a
+            // completed 0-byte request or response (0-byte bodies are omitted
+            // from `BodyStorage` to save entries).
+            if let Some(meta) = self.state.capture_index.get(&input.id) {
+                let is_known_empty = if is_request {
+                    meta.request_size == 0
+                        && (meta.response_status.is_some() || meta.error.is_some())
+                } else {
+                    meta.response_size == Some(0)
+                };
+                if is_known_empty {
+                    return Some(crate::proxy::CapturedBody::empty());
+                }
+            }
+            None
         };
 
         let (source, body, original_size, captured_truncated) = match input.source {
@@ -195,10 +213,7 @@ impl PostGateApi {
     }
 
     pub async fn clear_capture_history(&self) -> Result<()> {
-        self.state.body_storage.clear().await;
-        self.state.capture_index.clear();
-        let storage = self.state.get_captured_storage().await?;
-        storage.clear_all().await?;
+        self.state.clear_captured_all().await?;
         Ok(())
     }
 }

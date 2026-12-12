@@ -27,17 +27,22 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Install the default CryptoProvider for rustls (ring)
-    // This must be done before any TLS operations
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
+    // Install the default CryptoProvider for rustls (aws-lc-rs for hardware
+    // acceleration and post-quantum key exchange).
+    // This must be done before any TLS operations.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-    // Initialize logging
+    // Initialize logging — default to `info` in release builds so per-request
+    // `debug!` logs don't contend on the global stdout formatting lock.
+    #[cfg(debug_assertions)]
+    let default_log_filter = "postgate=debug,tower_http=debug";
+    #[cfg(not(debug_assertions))]
+    let default_log_filter = "postgate=info,tower_http=info";
+
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "postgate=debug,tower_http=debug".into()),
+                .unwrap_or_else(|_| default_log_filter.into()),
         )
         .with(tracing_subscriber::fmt::layer())
         .init();

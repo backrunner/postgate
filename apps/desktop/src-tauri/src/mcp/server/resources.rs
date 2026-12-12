@@ -3,8 +3,8 @@ use super::PostGateMcpServer;
 use crate::api::CaptureSearchInput;
 use rmcp::{
     model::{
-        ListResourcesResult, ReadResourceRequestParams, ReadResourceResult, ResourceContents,
-        ServerCapabilities, ServerInfo,
+        Implementation, ListResourcesResult, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, ResourceContents, ServerCapabilities, ServerConfig,
     },
     service::RequestContext,
     tool_handler, ErrorData, RoleServer, ServerHandler,
@@ -12,13 +12,14 @@ use rmcp::{
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for PostGateMcpServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
                 .enable_resources()
                 .build(),
         )
+        .with_server_info(Implementation::new("postgate", env!("CARGO_PKG_VERSION")))
         .with_instructions(
             "PostGate MCP exposes local proxy control, rules, captures, replay, and debug data.",
         )
@@ -45,7 +46,7 @@ impl ServerHandler for PostGateMcpServer {
         &self,
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ReadResourceResult, ErrorData> {
+    ) -> Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri;
         let value = match uri.as_str() {
             "postgate://proxy/status" => to_value(self.api.proxy_status().await),
@@ -83,6 +84,7 @@ impl ServerHandler for PostGateMcpServer {
         Ok(ReadResourceResult::new(vec![ResourceContents::text(
             text, uri,
         )
-        .with_mime_type("application/json")]))
+        .with_mime_type("application/json")])
+        .into())
     }
 }

@@ -110,16 +110,57 @@ function installProxyListeners(): Promise<void> {
       // We read the store lazily inside each handler via `.getState()` so
       // we don't need to capture actions/state refs up front. That keeps
       // the install path completely decoupled from React's render cycle.
-      unlisteners.push(
-        await listen<RequestEvent>("proxy:request", (event) => {
-          const { isPaused, queueRequest, queueUpdate } =
-            useCaptureStore.getState();
-          if (isPaused) return;
+      const handleRequestEvent = (payload: RequestEvent) => {
+        const { isPaused, queueRequest, queueUpdate } =
+          useCaptureStore.getState();
+        if (isPaused) return;
 
-          const { id, eventType, data } = event.payload;
+        const { id, eventType, data } = payload;
 
-          if (eventType === "started") {
-            const request: CapturedRequest = {
+        if (eventType === "started") {
+          const request: CapturedRequest = {
+            id: data.id,
+            timestamp: data.timestamp,
+            method: data.method,
+            url: data.url,
+            host: data.host,
+            path: data.path,
+            requestHeaders: data.requestHeaders || {},
+            requestBody: null,
+            responseStatus: null,
+            responseHeaders: null,
+            responseBody: null,
+            durationMs: null,
+            matchedRules: data.matchedRules || [],
+            protocol: mapProtocol(data.protocol),
+            tlsInfo: data.tlsVersion
+              ? { version: data.tlsVersion, cipher: "", serverName: data.host }
+              : null,
+            contentType: data.contentType || null,
+            requestSize: data.requestSize,
+            responseSize: null,
+            remoteAddr: data.remoteAddr || null,
+          };
+          queueRequest(request);
+        } else if (
+          eventType === "completed" ||
+          eventType === "response_received"
+        ) {
+          queueUpdate(id, {
+            responseStatus: data.responseStatus,
+            responseHeaders: data.responseHeaders,
+            durationMs: data.durationMs,
+            matchedRules: data.matchedRules || [],
+            contentType: data.contentType,
+            responseSize: data.responseSize,
+          });
+        } else if (eventType === "error") {
+          const storeState = useCaptureStore.getState();
+          const existsInStore =
+            storeState.requestMap.has(id) ||
+            storeState._pendingRequests.some((r) => r.id === id);
+          if (!existsInStore) {
+            queueRequest({
               id: data.id,
               timestamp: data.timestamp,
               method: data.method,
@@ -128,10 +169,10 @@ function installProxyListeners(): Promise<void> {
               path: data.path,
               requestHeaders: data.requestHeaders || {},
               requestBody: null,
-              responseStatus: null,
-              responseHeaders: null,
+              responseStatus: data.responseStatus ?? 502,
+              responseHeaders: data.responseHeaders ?? null,
               responseBody: null,
-              durationMs: null,
+              durationMs: data.durationMs ?? 0,
               matchedRules: data.matchedRules || [],
               protocol: mapProtocol(data.protocol),
               tlsInfo: data.tlsVersion
@@ -139,26 +180,33 @@ function installProxyListeners(): Promise<void> {
                 : null,
               contentType: data.contentType || null,
               requestSize: data.requestSize,
-              responseSize: null,
+              responseSize: data.responseSize ?? null,
               remoteAddr: data.remoteAddr || null,
-            };
-            queueRequest(request);
-          } else if (
-            eventType === "completed" ||
-            eventType === "response_received"
-          ) {
-            queueUpdate(id, {
-              responseStatus: data.responseStatus,
-              responseHeaders: data.responseHeaders,
-              durationMs: data.durationMs,
-              matchedRules: data.matchedRules || [],
-              contentType: data.contentType,
-              responseSize: data.responseSize,
             });
-          } else if (eventType === "error") {
+          } else {
             queueUpdate(id, {
+              responseStatus: data.responseStatus ?? 502,
+              ...(data.responseHeaders ? { responseHeaders: data.responseHeaders } : {}),
               durationMs: data.durationMs,
+              ...(data.matchedRules?.length ? { matchedRules: data.matchedRules } : {}),
+              ...(data.contentType ? { contentType: data.contentType } : {}),
+              ...(data.responseSize != null ? { responseSize: data.responseSize } : {}),
             });
+          }
+        }
+      };
+
+      unlisteners.push(
+        await listen<RequestEvent>("proxy:request", (event) => {
+          handleRequestEvent(event.payload);
+        })
+      );
+
+      unlisteners.push(
+        await listen<RequestEvent[]>("proxy:request-batch", (event) => {
+          if (useCaptureStore.getState().isPaused) return;
+          for (const item of event.payload) {
+            handleRequestEvent(item);
           }
         })
       );

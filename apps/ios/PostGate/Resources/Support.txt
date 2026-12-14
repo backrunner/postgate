@@ -1,0 +1,14 @@
+Try an offline request
+Open Rules and create a group. Add a wildcard rule for https://example.test/* and keep the Mock Status action at 200. In Replay, enter https://example.test/demo and tap Send. The response shows 200 and Mock. Open Capture for details.
+
+Inspect an archive
+Choose Try Example Requests in an empty Capture list to explore sample requests, or Import HAR File to open an archive up to 16 MB. Search by URL, method or status. Open a row to inspect headers and bodies. Export as HAR saves one transaction to Files. Check for sensitive data before sharing. Edit in Replay creates a draft. Check the destination and content before sending.
+
+Manage requests
+In Replay, choose More (…) › Save to Collection to keep a request, and tap Collections to reopen one. Custom headers, URLs and bodies may include secrets. Turn off Save Replay History for temporary tests. Use Erase Workspace in Settings to clear stored work.
+
+Troubleshooting
+Replay uses system TLS trust and stops at redirects. Use HTTPS with a valid certificate. For local servers, check the address and Local Network permission in iOS Settings. The first enabled matching rule wins. Disable rules to test the original request. Replay accepts text bodies up to 1 MB and captures responses up to 4 MB.
+
+Contact support
+PostGate requires iOS or iPadOS 17 or later. Include the app version, OS version and steps using sample data in a GitHub issue. Issues are public. Remove personal data and credentials. Never attach private HAR files.

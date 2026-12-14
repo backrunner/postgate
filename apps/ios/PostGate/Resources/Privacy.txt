@@ -1,0 +1,14 @@
+PostGate for iPhone and iPad
+Effective December 14, 2026. PostGate is an HTTP development tool. It works without an account. The app has no ads, analytics, tracking or cloud sync. PostGate does not send your workspace to its developer, collect data for advertising or sell your information.
+
+Requests you send
+When you tap Send or Forward, Replay contacts the server you choose unless a local rule supplies the response or pauses the request. The server can see your IP address and the URL, headers and body sent to it. Check the destination and its privacy practices. Use HTTPS and test data. Local network access is optional and lets you reach development servers on your network. You can revoke it in iOS Settings.
+
+Files and local storage
+PostGate reads only the HAR archives and mock files you select. Importing a HAR saves history without sending any requests. File rules keep a local copy. By default Replay saves requests, responses, timestamps and timing in Capture. PostGate masks common credential headers in history and omits them from saved requests. URLs, bodies, rule values and other headers can still contain secrets. A HAR export includes the selected URL, headers and bodies. You choose where to save it. Erasing the workspace leaves exported files in place. The workspace database uses iOS file protection and is excluded from backups.
+
+Your controls
+Turn off Save Replay History in Settings to stop recording new sends. Clear Request in Replay removes the current draft and response. Clear History deletes all captured requests, including imported records. Collections and rules remain until you delete them. Erase Workspace clears history, rules, file copies, collections and the current draft. Your original files, appearance preferences and data already sent to servers are unaffected.
+
+Contact
+For help or privacy questions, open PostGate Support below. GitHub operates the external issue tracker under its own privacy policy. Issues are public. Never post private data, request logs or credentials.

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Privacy Policy · PostGate for iOS</title>
+<style>
+body { margin: auto; max-width: 42rem; padding: 2rem 1.25rem 4rem; font: 1rem/1.6 system-ui,sans-serif; color: #27272a; background: #fafafa; }
+header,footer { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+header { border-bottom: 1px solid #8886; padding-bottom: 1rem; }
+h1 { font-size: clamp(2rem, 6vw, 2.6rem); margin-bottom: 0; letter-spacing: -.03em; }
+h2 { font-size: 1.15rem; margin: 1.75rem 0 .25rem; }
+p { margin: 0; overflow-wrap: anywhere; }
+a { color: inherit; text-underline-offset: .2em; padding: .6rem 0; }
+footer { margin-top: 1.5rem; }
+@media (prefers-color-scheme: dark) { body { background: #18181b; color: #f4f4f5; } }
+</style>
+</head>
+<body>
+<header><strong><a href="/">PostGate</a> for iOS</strong><a href="/ios/support">Help &amp; Support</a></header>
+<main>
+<h1>Privacy Policy</h1>
+<h2>PostGate for iPhone and iPad</h2>
+<p>Effective December 14, 2026. PostGate is an HTTP development tool. It works without an account. The app has no ads, analytics, tracking or cloud sync. PostGate does not send your workspace to its developer, collect data for advertising or sell your information.</p>
+<h2>Requests you send</h2>
+<p>When you tap Send or Forward, Replay contacts the server you choose unless a local rule supplies the response or pauses the request. The server can see your IP address and the URL, headers and body sent to it. Check the destination and its privacy practices. Use HTTPS and test data. Local network access is optional and lets you reach development servers on your network. You can revoke it in iOS Settings.</p>
+<h2>Files and local storage</h2>
+<p>PostGate reads only the HAR archives and mock files you select. Importing a HAR saves history without sending any requests. File rules keep a local copy. By default Replay saves requests, responses, timestamps and timing in Capture. PostGate masks common credential headers in history and omits them from saved requests. URLs, bodies, rule values and other headers can still contain secrets. A HAR export includes the selected URL, headers and bodies. You choose where to save it. Erasing the workspace leaves exported files in place. The workspace database uses iOS file protection and is excluded from backups.</p>
+<h2>Your controls</h2>
+<p>Turn off Save Replay History in Settings to stop recording new sends. Clear Request in Replay removes the current draft and response. Clear History deletes all captured requests, including imported records. Collections and rules remain until you delete them. Erase Workspace clears history, rules, file copies, collections and the current draft. Your original files, appearance preferences and data already sent to servers are unaffected.</p>
+<h2>Contact</h2>
+<p>For help or privacy questions, open PostGate Support below. GitHub operates the external issue tracker under its own privacy policy. Issues are public. Never post private data, request logs or credentials.</p>
+</main>
+<footer><a href="https://github.com/backrunner/postgate/issues" rel="noreferrer">PostGate Support on GitHub ↗</a></footer>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "@postgate/ios",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "build:core": "cd PostGateCore && ./build-xcframework.sh",
+    "generate": "tuist generate --no-open",
+    "clean": "tuist clean && rm -rf PostGateCore/target PostGateCore/build/PostGateCore.xcframework",
+    "open": "open PostGate.xcworkspace"
+  },
+  "devDependencies": {},
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

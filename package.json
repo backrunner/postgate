@@ -6,8 +6,11 @@
   "scripts": {
     "dev": "turbo dev --filter=@postgate/shared --filter=@postgate/plugin-sdk --filter=@postgate/inject-client",
     "dev:desktop": "pnpm dev & pnpm --filter @postgate/desktop tauri:dev",
+    "dev:ios": "pnpm ios:build && pnpm ios:generate && pnpm --filter @postgate/ios run open",
     "tauri:dev": "pnpm run build:packages && pnpm --filter @postgate/desktop tauri:dev",
     "tauri:build": "pnpm run build:packages && pnpm --filter @postgate/desktop tauri:build",
+    "ios:build": "pnpm --filter @postgate/ios build:core",
+    "ios:generate": "pnpm --filter @postgate/ios generate",
     "build": "turbo build",
     "build:packages": "turbo build --filter=@postgate/shared --filter=@postgate/plugin-sdk --filter=@postgate/inject-client",
     "lint": "turbo lint",

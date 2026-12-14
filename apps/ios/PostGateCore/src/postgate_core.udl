@@ -1,0 +1,83 @@
+namespace postgate_core {
+  // Certificate management
+  CACertificate generate_certificate(string common_name);
+
+  // Rule engine
+  RuleMatch? match_rule(sequence<Rule> rules, string url, string method);
+
+  // Proxy logic
+  ProxyRequest parse_request(bytes data);
+  bytes apply_rule_action(ProxyRequest request, RuleAction action);
+};
+
+dictionary CACertificate {
+  string certificate_pem;
+  string private_key_pem;
+  string common_name;
+  i64 expires_at; // Unix timestamp
+};
+
+dictionary Rule {
+  string id;
+  string pattern;
+  PatternType pattern_type;
+  RuleAction action;
+  sequence<RuleFilter> filters;
+  boolean is_enabled;
+};
+
+enum PatternType {
+  "Exact",
+  "Wildcard",
+  "Regex",
+  "PathPrefix",
+  "Domain",
+  "Url",
+};
+
+[Enum]
+interface RuleAction {
+  Host(string value);
+  Redirect(string value);
+  StatusCode(u16 code);
+  Headers(record<string, string> headers);
+  Body(string content);
+  File(string path);
+  Delay(f64 seconds);
+  Speed(u32 kbps);
+  Cors();
+  Intercept();
+};
+
+dictionary RuleFilter {
+  FilterType filter_type;
+  string value;
+};
+
+enum FilterType {
+  "Method",
+  "Protocol",
+  "Port",
+  "ContentType",
+};
+
+dictionary RuleMatch {
+  string rule_id;
+  RuleAction action;
+};
+
+dictionary ProxyRequest {
+  string method;
+  string url;
+  string protocol_version;
+  record<string, string> headers;
+  bytes? body;
+};
+
+[Error]
+enum ProxyError {
+  "InvalidRequest",
+  "RuleEvaluationFailed",
+  "CertificateGenerationFailed",
+  "NetworkError",
+};

@@ -1,0 +1,4 @@
+module PostGateCore {
+    header "postgate_core.h"
+    export *
+}

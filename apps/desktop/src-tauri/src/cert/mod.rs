@@ -1,5 +1,6 @@
 mod ca;
 mod store;
 
-pub use ca::CertificateAuthority;
+#[allow(unused_imports)]
+pub use ca::{CertificateAuthority, CertifiedKey};
 pub use store::CertStore;

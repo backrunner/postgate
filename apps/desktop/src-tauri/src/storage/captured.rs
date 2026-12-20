@@ -79,7 +79,7 @@ impl CapturedRequestStorage {
                 path = excluded.path,
                 protocol = excluded.protocol,
                 request_headers = COALESCE(excluded.request_headers, captured_requests.request_headers),
-                request_size = excluded.request_size,
+                request_size = CASE WHEN excluded.request_size > 0 THEN excluded.request_size ELSE captured_requests.request_size END,
                 response_status = excluded.response_status,
                 response_headers = excluded.response_headers,
                 response_size = excluded.response_size,
@@ -154,7 +154,7 @@ impl CapturedRequestStorage {
                 path = excluded.path,
                 protocol = excluded.protocol,
                 request_headers = COALESCE(excluded.request_headers, captured_requests.request_headers),
-                request_size = excluded.request_size,
+                request_size = CASE WHEN excluded.request_size > 0 THEN excluded.request_size ELSE captured_requests.request_size END,
                 response_status = excluded.response_status,
                 response_headers = excluded.response_headers,
                 response_size = excluded.response_size,
@@ -247,6 +247,56 @@ impl CapturedRequestStorage {
         tx.commit().await.map_err(|e| {
             PostGateError::Storage(format!("Failed to commit captured request batch: {}", e))
         })?;
+
+        Ok(())
+    }
+
+    /// Save a batch of captured bodies efficiently: all inline (<64 KiB) bodies
+    /// commit inside a single SQLite transaction instead of N individual
+    /// auto-commit WAL transactions, and large bodies write to disk before
+    /// updating their path columns in one transaction.
+    pub async fn save_bodies_batch(&self, bodies: &[(String, Bytes, bool)]) -> Result<()> {
+        if bodies.is_empty() {
+            return Ok(());
+        }
+
+        let mut inline_jobs: Vec<(&str, &[u8], bool)> = Vec::new();
+        let mut large_jobs: Vec<(&str, &Bytes, bool)> = Vec::new();
+        for (req_id, bytes, is_request) in bodies {
+            if bytes.len() < INLINE_BODY_THRESHOLD {
+                inline_jobs.push((req_id.as_str(), bytes.as_ref(), *is_request));
+            } else {
+                large_jobs.push((req_id.as_str(), bytes, *is_request));
+            }
+        }
+
+        if !inline_jobs.is_empty() {
+            let mut tx = self.pool.begin().await.map_err(|e| {
+                PostGateError::Storage(format!("Failed to begin inline body batch tx: {}", e))
+            })?;
+            for (req_id, data, is_request) in inline_jobs {
+                let query = if is_request {
+                    "UPDATE captured_requests SET request_body_inline = ? WHERE id = ?"
+                } else {
+                    "UPDATE captured_requests SET response_body_inline = ? WHERE id = ?"
+                };
+                sqlx::query(query)
+                    .bind(data)
+                    .bind(req_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| {
+                        PostGateError::Storage(format!("Failed to save inline body batch: {}", e))
+                    })?;
+            }
+            tx.commit().await.map_err(|e| {
+                PostGateError::Storage(format!("Failed to commit inline body batch tx: {}", e))
+            })?;
+        }
+
+        for (req_id, bytes, is_request) in large_jobs {
+            self.save_body(req_id, bytes, is_request).await?;
+        }
 
         Ok(())
     }
@@ -353,7 +403,9 @@ impl CapturedRequestStorage {
         page: i32,
         page_size: i32,
     ) -> Result<PaginatedResult<StoredCapturedRequest>> {
-        let offset = (page - 1) * page_size;
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 500);
+        let offset = i64::from(page - 1) * i64::from(page_size);
 
         // Get total count
         let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM captured_requests")
@@ -386,7 +438,7 @@ impl CapturedRequestStorage {
             total: total.0,
             page,
             page_size,
-            has_more: (offset + page_size) < total.0 as i32,
+            has_more: (offset + i64::from(page_size)) < total.0,
         })
     }
 

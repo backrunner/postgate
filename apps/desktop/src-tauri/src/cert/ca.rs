@@ -230,17 +230,26 @@ impl CertificateAuthority {
         // Save certificate PEM
         std::fs::write(&cert_path, &self.ca_cert_pem)?;
 
-        // Save private key PEM
+        // Save private key PEM with 0600 permissions from file creation so the
+        // private key is never world-readable on disk even transiently.
         let key_pem = self.ca_key_pair.serialize_pem();
-        std::fs::write(&key_path, key_pem)?;
-
-        // Set restrictive permissions on key file (Unix only)
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&key_path)?.permissions();
-            perms.set_mode(0o600);
-            std::fs::set_permissions(&key_path, perms)?;
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&key_path)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file.write_all(key_pem.as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&key_path, key_pem)?;
         }
 
         tracing::info!("Saved CA certificate and key to {:?}", data_dir);
@@ -329,39 +338,48 @@ impl CertificateAuthority {
         params.not_before = now - Duration::minutes(5);
         params.not_after = now + Duration::days(HOST_CERT_VALIDITY_DAYS);
 
-        // Set Subject Alternative Names (IPv4, IPv6, or DNS name)
-        let san = if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
-            SanType::IpAddress(ip)
+        // Set Subject Alternative Names (IPv4, IPv6, or DNS name; include
+        // loopback IPs on `localhost` so IP-targeted loopback handshakes verify).
+        let mut sans = Vec::with_capacity(3);
+        if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+            sans.push(SanType::IpAddress(ip));
         } else {
-            SanType::DnsName(bare_host.try_into().map_err(|e| {
+            sans.push(SanType::DnsName(bare_host.try_into().map_err(|e| {
                 PostGateError::Certificate(format!("Invalid DNS name '{}': {}", bare_host, e))
-            })?)
-        };
-        params.subject_alt_names = vec![san];
+            })?));
+            if bare_host.eq_ignore_ascii_case("localhost") {
+                sans.push(SanType::IpAddress(std::net::IpAddr::V4(
+                    std::net::Ipv4Addr::LOCALHOST,
+                )));
+                sans.push(SanType::IpAddress(std::net::IpAddr::V6(
+                    std::net::Ipv6Addr::LOCALHOST,
+                )));
+            }
+        }
+        params.subject_alt_names = sans;
 
         // Set extended key usage for server auth
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
-        // Set key usage
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
+        // Set key usage: ECDSA P-256 leaf keys MUST assert DigitalSignature
+        // without KeyEncipherment (RFC 5480 §3).
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
 
         // Sign with CA using the Issuer and shared leaf keypair (rcgen 0.14+)
         let cert = params
             .signed_by(self.leaf_key_pair.as_ref(), &self.ca_issuer)
             .map_err(|e| PostGateError::Certificate(format!("Failed to sign host cert: {}", e)))?;
 
-        // Convert to rustls types
+        // Convert to rustls types. Omit the root CA from the server's TLS
+        // Certificate chain per RFC 8446 §4.4.2 (clients already possess the
+        // trusted Root CA), saving ~700-900 bytes on every full TLS handshake.
         let cert_der = CertificateDer::from(cert.der().to_vec());
-        let ca_cert_der = CertificateDer::from(self.ca_cert_der.clone());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             self.leaf_key_der.as_ref().clone(),
         ));
 
         Ok(CertifiedKey {
-            cert_chain: vec![cert_der, ca_cert_der],
+            cert_chain: vec![cert_der],
             key: key_der,
         })
     }

@@ -13,7 +13,7 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::AnyThread;
 use objc2_cloud_kit::{
     CKAsset, CKContainer, CKDatabase, CKErrorCode, CKErrorRetryAfterKey, CKFetchRecordsOperation,
-    CKRecord, CKRecordID, CKRecordValue,
+    CKPartialErrorsByItemIDKey, CKRecord, CKRecordID, CKRecordValue,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSNumber, NSString, NSURL};
 use std::ffi::{c_void, CString};
@@ -205,19 +205,35 @@ where
         .map_err(NativeError::into_postgate)
 }
 
+fn catch_objc<T, F>(context: &str, f: F) -> std::result::Result<T, NativeError>
+where
+    F: FnOnce() -> T,
+{
+    objc2::exception::catch(std::panic::AssertUnwindSafe(f)).map_err(|exception| {
+        let message = exception
+            .map(|exception| exception.to_string())
+            .unwrap_or_else(|| "unknown Objective-C exception".into());
+        NativeError::Bridge(format!("{context}: {message}"))
+    })
+}
+
 #[allow(deprecated)]
 fn fetch_change_tag_once() -> std::result::Result<Option<String>, NativeError> {
     autoreleasepool(|_| {
         let database = private_database()?;
-        let record_id = record_id();
-        let record_ids = NSArray::from_retained_slice(&[record_id]);
-        let desired_keys: Retained<NSArray<NSString>> = NSArray::from_retained_slice(&[]);
-        let operation = unsafe {
-            CKFetchRecordsOperation::initWithRecordIDs(
-                CKFetchRecordsOperation::alloc(),
-                &record_ids,
-            )
-        };
+        let (operation, record_ids, desired_keys) = catch_objc("CloudKit fetch setup failed", || {
+            let record_id = record_id();
+            let record_ids = NSArray::from_retained_slice(&[record_id]);
+            let desired_keys: Retained<NSArray<NSString>> = NSArray::from_retained_slice(&[]);
+            let operation = unsafe {
+                CKFetchRecordsOperation::initWithRecordIDs(
+                    CKFetchRecordsOperation::alloc(),
+                    &record_ids,
+                )
+            };
+            (operation, record_ids, desired_keys)
+        })?;
+        let _ = record_ids;
         let (sender, receiver) = mpsc::channel();
         let per_record_sender = sender.clone();
         let record_callback_seen = Arc::new(AtomicBool::new(false));
@@ -225,44 +241,49 @@ fn fetch_change_tag_once() -> std::result::Result<Option<String>, NativeError> {
         let completion = RcBlock::new(
             move |record: *mut CKRecord, _record_id: *mut CKRecordID, error: *mut NSError| {
                 per_record_callback_seen.store(true, Ordering::Release);
-                let result = match native_error(error) {
-                    Some(error) if error.is_unknown_item() => Ok(None),
-                    Some(error) => Err(error),
-                    None if record.is_null() => Err(NativeError::Bridge(
-                        "CloudKit returned an empty record".into(),
-                    )),
-                    None => unsafe { record.as_ref() }
-                        .and_then(|record| unsafe { record.recordChangeTag() })
-                        .map(|value| Some(value.to_string()))
-                        .ok_or_else(|| {
-                            NativeError::Bridge(
-                                "CloudKit profile metadata has no change tag".into(),
-                            )
-                        }),
-                };
+                let result = catch_objc("CloudKit record callback exception", || {
+                    match native_error(error) {
+                        Some(error) if error.is_unknown_item() => Ok(None),
+                        Some(error) => Err(error),
+                        None if record.is_null() => Err(NativeError::Bridge(
+                            "CloudKit returned an empty record".into(),
+                        )),
+                        None => unsafe { record.as_ref() }
+                            .and_then(|record| unsafe { record.recordChangeTag() })
+                            .map(|value| Some(value.to_string()))
+                            .ok_or_else(|| {
+                                NativeError::Bridge(
+                                    "CloudKit profile metadata has no change tag".into(),
+                                )
+                            }),
+                    }
+                })
+                .and_then(|inner| inner);
                 let _ = per_record_sender.send(result);
             },
         );
         let operation_completion = RcBlock::new(
             move |_records: *mut NSDictionary<CKRecordID, CKRecord>, error: *mut NSError| {
                 if !record_callback_seen.load(Ordering::Acquire) {
-                    let result = Err(native_error(error).unwrap_or_else(|| {
-                        NativeError::Bridge(
-                            "CloudKit fetch completed without returning the requested record"
-                                .into(),
-                        )
-                    }));
+                    let result = catch_objc("CloudKit completion exception", || {
+                        match native_error(error) {
+                            Some(err) if err.is_unknown_item() => Ok(None),
+                            Some(err) => Err(err),
+                            None => Ok(None),
+                        }
+                    })
+                    .and_then(|inner| inner);
                     let _ = sender.send(result);
                 }
             },
         );
 
-        unsafe {
+        catch_objc("CloudKit addOperation failed", || unsafe {
             operation.setDesiredKeys(Some(&desired_keys));
             operation.setPerRecordCompletionBlock(Some(&completion));
             operation.setFetchRecordsCompletionBlock(Some(&operation_completion));
             database.addOperation(&operation);
-        }
+        })?;
         receive_fetch_result(&operation, receiver, METADATA_TIMEOUT)
     })
 }
@@ -271,16 +292,20 @@ fn fetch_change_tag_once() -> std::result::Result<Option<String>, NativeError> {
 fn fetch_profile_once() -> std::result::Result<Option<RemoteProfile>, NativeError> {
     autoreleasepool(|_| {
         let database = private_database()?;
-        let record_id = record_id();
-        let record_ids = NSArray::from_retained_slice(&[record_id]);
-        let payload_key = NSString::from_str(PAYLOAD_FIELD);
-        let desired_keys = NSArray::from_retained_slice(&[payload_key]);
-        let operation = unsafe {
-            CKFetchRecordsOperation::initWithRecordIDs(
-                CKFetchRecordsOperation::alloc(),
-                &record_ids,
-            )
-        };
+        let (operation, record_ids, desired_keys) = catch_objc("CloudKit fetch setup failed", || {
+            let record_id = record_id();
+            let record_ids = NSArray::from_retained_slice(&[record_id]);
+            let payload_key = NSString::from_str(PAYLOAD_FIELD);
+            let desired_keys = NSArray::from_retained_slice(&[payload_key]);
+            let operation = unsafe {
+                CKFetchRecordsOperation::initWithRecordIDs(
+                    CKFetchRecordsOperation::alloc(),
+                    &record_ids,
+                )
+            };
+            (operation, record_ids, desired_keys)
+        })?;
+        let _ = record_ids;
         let (sender, receiver) = mpsc::channel();
         let per_record_sender = sender.clone();
         let record_callback_seen = Arc::new(AtomicBool::new(false));
@@ -289,16 +314,19 @@ fn fetch_profile_once() -> std::result::Result<Option<RemoteProfile>, NativeErro
             move |record: *mut CKRecord, _record_id: *mut CKRecordID, error: *mut NSError| {
                 per_record_callback_seen.store(true, Ordering::Release);
                 autoreleasepool(|_| {
-                    let result = match native_error(error) {
-                        Some(error) if error.is_unknown_item() => Ok(None),
-                        Some(error) => Err(error),
-                        None => unsafe { record.as_ref() }
-                            .ok_or_else(|| {
-                                NativeError::Bridge("CloudKit returned an empty record".into())
-                            })
-                            .and_then(remote_profile_from_record)
-                            .map(Some),
-                    };
+                    let result = catch_objc("CloudKit profile callback exception", || {
+                        match native_error(error) {
+                            Some(error) if error.is_unknown_item() => Ok(None),
+                            Some(error) => Err(error),
+                            None => unsafe { record.as_ref() }
+                                .ok_or_else(|| {
+                                    NativeError::Bridge("CloudKit returned an empty record".into())
+                                })
+                                .and_then(remote_profile_from_record)
+                                .map(Some),
+                        }
+                    })
+                    .and_then(|inner| inner);
                     let _ = per_record_sender.send(result);
                 });
             },
@@ -306,23 +334,25 @@ fn fetch_profile_once() -> std::result::Result<Option<RemoteProfile>, NativeErro
         let operation_completion = RcBlock::new(
             move |_records: *mut NSDictionary<CKRecordID, CKRecord>, error: *mut NSError| {
                 if !record_callback_seen.load(Ordering::Acquire) {
-                    let result = Err(native_error(error).unwrap_or_else(|| {
-                        NativeError::Bridge(
-                            "CloudKit fetch completed without returning the requested record"
-                                .into(),
-                        )
-                    }));
+                    let result = catch_objc("CloudKit completion exception", || {
+                        match native_error(error) {
+                            Some(err) if err.is_unknown_item() => Ok(None),
+                            Some(err) => Err(err),
+                            None => Ok(None),
+                        }
+                    })
+                    .and_then(|inner| inner);
                     let _ = sender.send(result);
                 }
             },
         );
 
-        unsafe {
+        catch_objc("CloudKit addOperation failed", || unsafe {
             operation.setDesiredKeys(Some(&desired_keys));
             operation.setPerRecordCompletionBlock(Some(&completion));
             operation.setFetchRecordsCompletionBlock(Some(&operation_completion));
             database.addOperation(&operation);
-        }
+        })?;
         receive_fetch_result(&operation, receiver, TRANSFER_TIMEOUT)
     })
 }
@@ -399,68 +429,83 @@ fn push_once(
     autoreleasepool(|_| {
         let database = private_database()?;
         let callback_database = database.clone();
-        let record_id = record_id();
-        let callback_record_id = record_id.clone();
-        let record_ids = NSArray::from_retained_slice(&[record_id]);
-        let desired_keys: Retained<NSArray<NSString>> = NSArray::from_retained_slice(&[]);
-        let operation = unsafe {
-            CKFetchRecordsOperation::initWithRecordIDs(
-                CKFetchRecordsOperation::alloc(),
-                &record_ids,
-            )
-        };
+        let op_database = database.clone();
+        let (operation, callback_record_id, desired_keys) =
+            catch_objc("CloudKit push setup failed", || {
+                let record_id = record_id();
+                let callback_record_id = record_id.clone();
+                let record_ids = NSArray::from_retained_slice(&[record_id]);
+                let desired_keys: Retained<NSArray<NSString>> = NSArray::from_retained_slice(&[]);
+                let operation = unsafe {
+                    CKFetchRecordsOperation::initWithRecordIDs(
+                        CKFetchRecordsOperation::alloc(),
+                        &record_ids,
+                    )
+                };
+                (operation, callback_record_id, desired_keys)
+            })?;
+        let op_record_id = callback_record_id.clone();
         let (sender, receiver) = mpsc::channel();
         let save_started = Arc::new(AtomicBool::new(false));
         let callback_save_started = save_started.clone();
+        let op_save_started = save_started.clone();
+        let op_asset_path = asset_path.clone();
         let per_record_sender = sender.clone();
         let record_callback_seen = Arc::new(AtomicBool::new(false));
         let per_record_callback_seen = record_callback_seen.clone();
         let completion = RcBlock::new(
             move |record: *mut CKRecord, _record_id: *mut CKRecordID, error: *mut NSError| {
                 per_record_callback_seen.store(true, Ordering::Release);
-                autoreleasepool(|_| match native_error(error) {
-                    Some(error) if error.is_unknown_item() => {
-                        let record = unsafe {
-                            CKRecord::initWithRecordType_recordID(
-                                CKRecord::alloc(),
-                                &NSString::from_str(RECORD_TYPE),
-                                &callback_record_id,
-                            )
-                        };
-                        callback_save_started.store(true, Ordering::Release);
-                        save_record(
-                            &callback_database,
-                            &record,
-                            asset_path.clone(),
-                            per_record_sender.clone(),
-                        );
-                    }
-                    Some(error) => {
-                        let _ = per_record_sender.send(Err(error));
-                    }
-                    None => {
-                        let Some(record) = (unsafe { record.as_ref() }) else {
-                            let _ = per_record_sender.send(Err(NativeError::Bridge(
-                                "CloudKit returned an empty record".into(),
-                            )));
-                            return;
-                        };
-                        let remote_change_tag =
-                            unsafe { record.recordChangeTag() }.map(|value| value.to_string());
-                        if remote_change_tag.as_deref() != expected_change_tag.as_deref() {
-                            let _ = per_record_sender.send(Err(NativeError::Conflict(
-                                "A newer CloudKit profile exists; pull it before pushing local changes"
-                                    .into(),
-                            )));
-                            return;
+                autoreleasepool(|_| {
+                    let caught = catch_objc("CloudKit preflight callback exception", || {
+                        match native_error(error) {
+                            Some(error) if error.is_unknown_item() => {
+                                let record = unsafe {
+                                    CKRecord::initWithRecordType_recordID(
+                                        CKRecord::alloc(),
+                                        &NSString::from_str(RECORD_TYPE),
+                                        &callback_record_id,
+                                    )
+                                };
+                                callback_save_started.store(true, Ordering::Release);
+                                save_record(
+                                    &callback_database,
+                                    &record,
+                                    asset_path.clone(),
+                                    per_record_sender.clone(),
+                                );
+                            }
+                            Some(error) => {
+                                let _ = per_record_sender.send(Err(error));
+                            }
+                            None => {
+                                let Some(record) = (unsafe { record.as_ref() }) else {
+                                    let _ = per_record_sender.send(Err(NativeError::Bridge(
+                                        "CloudKit returned an empty record".into(),
+                                    )));
+                                    return;
+                                };
+                                let remote_change_tag = unsafe { record.recordChangeTag() }
+                                    .map(|value| value.to_string());
+                                if remote_change_tag.as_deref() != expected_change_tag.as_deref() {
+                                    let _ = per_record_sender.send(Err(NativeError::Conflict(
+                                        "A newer CloudKit profile exists; pull it before pushing local changes"
+                                            .into(),
+                                    )));
+                                    return;
+                                }
+                                callback_save_started.store(true, Ordering::Release);
+                                save_record(
+                                    &callback_database,
+                                    record,
+                                    asset_path.clone(),
+                                    per_record_sender.clone(),
+                                );
+                            }
                         }
-                        callback_save_started.store(true, Ordering::Release);
-                        save_record(
-                            &callback_database,
-                            record,
-                            asset_path.clone(),
-                            per_record_sender.clone(),
-                        );
+                    });
+                    if let Err(err) = caught {
+                        let _ = per_record_sender.send(Err(err));
                     }
                 });
             },
@@ -468,28 +513,65 @@ fn push_once(
         let operation_completion = RcBlock::new(
             move |_records: *mut NSDictionary<CKRecordID, CKRecord>, error: *mut NSError| {
                 if !record_callback_seen.load(Ordering::Acquire) {
-                    let result = Err(native_error(error).unwrap_or_else(|| {
-                        NativeError::Bridge(
-                            "CloudKit preflight completed without returning the requested record"
-                                .into(),
-                        )
-                    }));
-                    let _ = sender.send(result);
+                    autoreleasepool(|_| {
+                        let caught = catch_objc("CloudKit preflight completion exception", || {
+                            match native_error(error) {
+                                Some(err) if err.is_unknown_item() => {
+                                    let record = unsafe {
+                                        CKRecord::initWithRecordType_recordID(
+                                            CKRecord::alloc(),
+                                            &NSString::from_str(RECORD_TYPE),
+                                            &op_record_id,
+                                        )
+                                    };
+                                    op_save_started.store(true, Ordering::Release);
+                                    save_record(
+                                        &op_database,
+                                        &record,
+                                        op_asset_path.clone(),
+                                        sender.clone(),
+                                    );
+                                }
+                                Some(err) => {
+                                    let _ = sender.send(Err(err));
+                                }
+                                None => {
+                                    let record = unsafe {
+                                        CKRecord::initWithRecordType_recordID(
+                                            CKRecord::alloc(),
+                                            &NSString::from_str(RECORD_TYPE),
+                                            &op_record_id,
+                                        )
+                                    };
+                                    op_save_started.store(true, Ordering::Release);
+                                    save_record(
+                                        &op_database,
+                                        &record,
+                                        op_asset_path.clone(),
+                                        sender.clone(),
+                                    );
+                                }
+                            }
+                        });
+                        if let Err(err) = caught {
+                            let _ = sender.send(Err(err));
+                        }
+                    });
                 }
             },
         );
 
-        unsafe {
+        catch_objc("CloudKit addOperation failed", || unsafe {
             operation.setDesiredKeys(Some(&desired_keys));
             operation.setPerRecordCompletionBlock(Some(&completion));
             operation.setFetchRecordsCompletionBlock(Some(&operation_completion));
             database.addOperation(&operation);
-        }
+        })?;
 
         match receiver.recv_timeout(TRANSFER_TIMEOUT) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                operation.cancel();
+                let _ = catch_objc("CloudKit cancel failed", || operation.cancel());
                 if save_started.load(Ordering::Acquire) {
                     Err(NativeError::Write(Box::new(NativeError::Timeout)))
                 } else {
@@ -509,34 +591,48 @@ fn save_record(
     asset_path: Arc<tempfile::TempPath>,
     sender: mpsc::Sender<std::result::Result<String, NativeError>>,
 ) {
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&asset_path.to_string_lossy()));
-    let asset = unsafe { CKAsset::initWithFileURL(CKAsset::alloc(), &url) };
-    let value = ProtocolObject::<dyn CKRecordValue>::from_ref(&*asset);
-    unsafe {
-        record.setObject_forKey(Some(value), &NSString::from_str(PAYLOAD_FIELD));
+    let setup = catch_objc("CloudKit asset preparation failed", || {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&asset_path.to_string_lossy()));
+        let asset = unsafe { CKAsset::initWithFileURL(CKAsset::alloc(), &url) };
+        let value = ProtocolObject::<dyn CKRecordValue>::from_ref(&*asset);
+        unsafe {
+            record.setObject_forKey(Some(value), &NSString::from_str(PAYLOAD_FIELD));
+        }
+    });
+    if let Err(err) = setup {
+        let _ = sender.send(Err(err));
+        return;
     }
 
+    let callback_sender = sender.clone();
     let completion = RcBlock::new(move |saved: *mut CKRecord, error: *mut NSError| {
         autoreleasepool(|_| {
             let _keep_asset_alive = &asset_path;
-            let result = match native_error(error) {
-                Some(error) if error.is_server_record_changed() => Err(NativeError::Conflict(
-                    "The CloudKit profile changed while uploading; pull it and retry".into(),
-                )),
-                Some(error) => Err(NativeError::Write(Box::new(error))),
-                None => unsafe { saved.as_ref() }
-                    .and_then(|record| unsafe { record.recordChangeTag() })
-                    .map(|tag| tag.to_string())
-                    .ok_or_else(|| {
-                        NativeError::Bridge("CloudKit saved a record without a change tag".into())
-                    }),
-            };
-            let _ = sender.send(result);
+            let result = catch_objc("CloudKit save callback exception", || {
+                match native_error(error) {
+                    Some(error) if error.is_server_record_changed() => Err(NativeError::Conflict(
+                        "The CloudKit profile changed while uploading; pull it and retry".into(),
+                    )),
+                    Some(error) => Err(NativeError::Write(Box::new(error))),
+                    None => unsafe { saved.as_ref() }
+                        .and_then(|record| unsafe { record.recordChangeTag() })
+                        .map(|tag| tag.to_string())
+                        .ok_or_else(|| {
+                            NativeError::Bridge(
+                                "CloudKit saved a record without a change tag".into(),
+                            )
+                        }),
+                }
+            })
+            .and_then(|inner| inner);
+            let _ = callback_sender.send(result);
         });
     });
 
-    unsafe {
+    if let Err(err) = catch_objc("CloudKit saveRecord failed", || unsafe {
         database.saveRecord_completionHandler(record, &completion);
+    }) {
+        let _ = sender.send(Err(err));
     }
 }
 
@@ -640,15 +736,41 @@ fn record_id() -> Retained<CKRecordID> {
 
 fn native_error(error: *mut NSError) -> Option<NativeError> {
     let error = unsafe { error.as_ref() }?;
-    let retry_after = error
-        .userInfo()
+    let domain = error.domain().to_string();
+    let mut code = error.code();
+    let user_info = error.userInfo();
+
+    // When `CKFetchRecordsOperation` looks up a record that has never been
+    // created yet, CloudKit often surfaces an outer `CKErrorPartialFailure`
+    // whose `CKPartialErrorsByItemIDKey` dictionary contains `UnknownItem` or
+    // `ZoneNotFound`. Collapse that into `UnknownItem` so initial sync succeeds.
+    if domain == "CKErrorDomain" && code == CKErrorCode::PartialFailure.0 {
+        if let Some(partial_any) = user_info.objectForKey(unsafe { CKPartialErrorsByItemIDKey }) {
+            if let Some(partial_dict) = partial_any.downcast_ref::<NSDictionary<AnyObject, AnyObject>>() {
+                let values = partial_dict.allValues();
+                let all_missing = !values.is_empty()
+                    && values.iter().all(|item| {
+                        item.downcast_ref::<NSError>().is_some_and(|inner| {
+                            inner.domain().to_string() == "CKErrorDomain"
+                                && (inner.code() == CKErrorCode::UnknownItem.0
+                                    || inner.code() == CKErrorCode::ZoneNotFound.0)
+                        })
+                    });
+                if all_missing {
+                    code = CKErrorCode::UnknownItem.0;
+                }
+            }
+        }
+    }
+
+    let retry_after = user_info
         .objectForKey(unsafe { CKErrorRetryAfterKey })
         .and_then(|value| value.downcast_ref::<NSNumber>().map(NSNumber::doubleValue))
         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
         .map(Duration::from_secs_f64);
     Some(NativeError::CloudKit {
-        domain: error.domain().to_string(),
-        code: error.code(),
+        domain,
+        code,
         message: error.localizedDescription().to_string(),
         retry_after,
     })
@@ -685,6 +807,7 @@ impl NativeError {
 
     fn is_unknown_item(&self) -> bool {
         self.has_cloudkit_code(CKErrorCode::UnknownItem)
+            || self.has_cloudkit_code(CKErrorCode::ZoneNotFound)
     }
 
     fn is_server_record_changed(&self) -> bool {

@@ -51,24 +51,20 @@ impl CertStore {
     /// Install CA certificate to system trust store (platform-specific)
     #[cfg(target_os = "macos")]
     pub fn install_to_system(&self, pem: &str) -> Result<()> {
+        use std::io::Write;
         use std::process::Command;
 
-        // Save cert to temp file
-        let temp_path = std::env::temp_dir().join("postgate-ca.crt");
-        std::fs::write(&temp_path, pem)?;
-
-        let temp_path_str = temp_path.to_str().unwrap();
+        // Create an unpredictable exclusive temp file (0600) instead of a fixed
+        // `/tmp/postgate-ca.crt` path to prevent symlink/TOCTOU replacement while
+        // the macOS authorization prompt is waiting for user credentials.
+        let mut temp_file = tempfile::Builder::new()
+            .prefix("postgate-ca-")
+            .suffix(".crt")
+            .tempfile()?;
+        temp_file.write_all(pem.as_bytes())?;
+        temp_file.flush()?;
 
         // Run `security add-trusted-cert` directly as the current user.
-        //
-        // Since macOS 11 the `security` tool itself requests administrator
-        // authorization (via SecTrustSettingsSetTrustSettings) and presents the
-        // native password dialog — but only when it runs inside the user's GUI
-        // session. Wrapping it in osascript's `with administrator privileges`
-        // executes it as root outside that session, so the dialog can never
-        // appear and the call fails with "The authorization was denied since
-        // no user interaction was possible". Invoking it directly lets the
-        // system show its own authorization prompt.
         let output = Command::new("security")
             .args([
                 "add-trusted-cert",
@@ -77,12 +73,9 @@ impl CertStore {
                 "trustRoot",
                 "-k",
                 "/Library/Keychains/System.keychain",
-                temp_path_str,
             ])
+            .arg(temp_file.path())
             .output()?;
-
-        // Clean up temp file
-        let _ = std::fs::remove_file(&temp_path);
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -113,19 +106,21 @@ impl CertStore {
 
     #[cfg(target_os = "windows")]
     pub fn install_to_system(&self, pem: &str) -> Result<()> {
+        use std::io::Write;
         use std::process::Command;
 
-        // Save cert to temp file
-        let temp_path = std::env::temp_dir().join("postgate-ca.crt");
-        std::fs::write(&temp_path, pem)?;
+        let mut temp_file = tempfile::Builder::new()
+            .prefix("postgate-ca-")
+            .suffix(".crt")
+            .tempfile()?;
+        temp_file.write_all(pem.as_bytes())?;
+        temp_file.flush()?;
 
-        // Use certutil to add to root store
+        // Use certutil to add to root store (passing OsStr path directly)
         let output = Command::new("certutil")
-            .args(["-addstore", "-user", "ROOT", temp_path.to_str().unwrap()])
+            .args(["-addstore", "-user", "ROOT"])
+            .arg(temp_file.path())
             .output()?;
-
-        // Clean up temp file
-        let _ = std::fs::remove_file(&temp_path);
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -252,8 +247,19 @@ fn is_installed_platform(pem: &str, _data_dir: &std::path::Path) -> Result<bool>
 }
 
 #[cfg(target_os = "windows")]
-fn is_installed_platform(_pem: &str, _data_dir: &std::path::Path) -> Result<bool> {
+fn is_installed_platform(pem: &str, _data_dir: &std::path::Path) -> Result<bool> {
     use std::process::Command;
+
+    let pem_parsed = pem::parse(pem)
+        .map_err(|e| PostGateError::Certificate(format!("Failed to parse CA PEM: {}", e)))?;
+    let (_, x509) = x509_parser::parse_x509_certificate(pem_parsed.contents())
+        .map_err(|e| PostGateError::Certificate(format!("Failed to parse CA X509: {}", e)))?;
+
+    let mut serial_bytes = x509.raw_serial();
+    while serial_bytes.len() > 1 && serial_bytes[0] == 0 {
+        serial_bytes = &serial_bytes[1..];
+    }
+    let expected_serial_hex: String = serial_bytes.iter().map(|b| format!("{:02x}", b)).collect();
 
     let output = Command::new("certutil")
         .args(["-user", "-store", "ROOT", "PostGate Root CA"])
@@ -264,7 +270,8 @@ fn is_installed_platform(_pem: &str, _data_dir: &std::path::Path) -> Result<bool
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.contains("PostGate Root CA"))
+    let compact = stdout.to_ascii_lowercase().replace([' ', ':'], "");
+    Ok(!expected_serial_hex.is_empty() && compact.contains(&expected_serial_hex))
 }
 
 #[cfg(target_os = "linux")]

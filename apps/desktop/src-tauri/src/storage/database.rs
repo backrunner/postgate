@@ -27,7 +27,8 @@ impl Database {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5))
             .pragma("temp_store", "MEMORY")
-            .pragma("cache_size", "-16384");
+            .pragma("cache_size", "-16384")
+            .pragma("mmap_size", "67108864");
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
@@ -498,31 +499,38 @@ impl Database {
         Ok(())
     }
 
-    /// Delete collection and all children recursively
-    pub fn delete_collection_recursive<'a>(
-        &'a self,
-        id: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            // Get all child collections
+    /// Delete collection and all descendants iteratively (cycle-safe)
+    pub async fn delete_collection_recursive(&self, id: &str) -> Result<()> {
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(id.to_string());
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(id.to_string());
+        let mut descendants = Vec::new();
+
+        while let Some(current_id) = queue.pop_front() {
             let children =
                 sqlx::query_scalar::<_, String>("SELECT id FROM collections WHERE parent_id = ?")
-                    .bind(id)
+                    .bind(&current_id)
                     .fetch_all(&self.pool)
                     .await
                     .map_err(|e| {
                         PostGateError::Storage(format!("Failed to fetch child collections: {}", e))
                     })?;
 
-            // Recursively delete children
             for child_id in children {
-                self.delete_requests_in_collection(&child_id).await?;
-                self.delete_collection_recursive(&child_id).await?;
-                self.delete_collection(&child_id).await?;
+                if visited.insert(child_id.clone()) {
+                    descendants.push(child_id.clone());
+                    queue.push_back(child_id);
+                }
             }
+        }
 
-            Ok(())
-        })
+        for desc_id in descendants.into_iter().rev() {
+            self.delete_requests_in_collection(&desc_id).await?;
+            self.delete_collection(&desc_id).await?;
+        }
+
+        Ok(())
     }
 
     /// Delete all requests in a collection

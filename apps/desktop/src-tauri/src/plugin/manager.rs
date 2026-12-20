@@ -287,6 +287,16 @@ impl PluginManager {
         Ok(())
     }
 
+    /// Clone a lock-free call handle for a loaded plugin so proxy handlers
+    /// never hold `plugin_manager` or `runtimes` locks across `.await` points.
+    pub async fn call_handle(&self, plugin_id: &str) -> Result<crate::plugin::runtime::PluginCallHandle> {
+        let runtimes = self.runtimes.read().await;
+        runtimes
+            .get(plugin_id)
+            .and_then(|rt| rt.call_handle())
+            .ok_or_else(|| PostGateError::Plugin(format!("Plugin not loaded: {}", plugin_id)))
+    }
+
     /// Handle a request through a plugin
     pub async fn handle_request(
         &self,
@@ -294,13 +304,8 @@ impl PluginManager {
         request: PluginRequest,
         context: PluginRequestContext,
     ) -> Result<Option<PluginResponse>> {
-        let runtimes = self.runtimes.read().await;
-
-        let runtime = runtimes
-            .get(plugin_id)
-            .ok_or_else(|| PostGateError::Plugin(format!("Plugin not loaded: {}", plugin_id)))?;
-
-        runtime.handle_request(request, context).await
+        let handle = self.call_handle(plugin_id).await?;
+        handle.handle_request(request, context).await
     }
 
     /// Handle response modification through a plugin
@@ -311,13 +316,8 @@ impl PluginManager {
         response: PluginResponse,
         context: PluginRequestContext,
     ) -> Result<PluginResponse> {
-        let runtimes = self.runtimes.read().await;
-
-        let runtime = runtimes
-            .get(plugin_id)
-            .ok_or_else(|| PostGateError::Plugin(format!("Plugin not loaded: {}", plugin_id)))?;
-
-        runtime.handle_response(request, response, context).await
+        let handle = self.call_handle(plugin_id).await?;
+        handle.handle_response(request, response, context).await
     }
 
     /// Get all registered panels

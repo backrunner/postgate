@@ -56,6 +56,7 @@ pub struct PluginRequest {
     /// Request body (base64 encoded if binary)
     pub body: Option<String>,
     /// Whether body is base64 encoded
+    #[serde(default, rename = "bodyBase64", alias = "body_base64")]
     pub body_base64: bool,
     /// Timestamp when request was received
     pub timestamp: i64,
@@ -71,6 +72,7 @@ pub struct PluginResponse {
     /// Response body (base64 encoded if binary)
     pub body: Option<String>,
     /// Whether body is base64 encoded
+    #[serde(default, rename = "bodyBase64", alias = "body_base64")]
     pub body_base64: bool,
 }
 

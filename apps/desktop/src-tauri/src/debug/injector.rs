@@ -32,6 +32,19 @@ impl ScriptInjector {
   const POSTGATE_DEBUG_PORT = {port};
   const WS_URL = 'ws://127.0.0.1:' + POSTGATE_DEBUG_PORT;
 
+  // Capture un-hijacked console references up front so internal [PostGate]
+  // diagnostics never recurse into our console wrapper or pollute page logs.
+  var originalConsole = {{}};
+  var consoleMethods = ['log', 'info', 'warn', 'error', 'debug', 'trace', 'clear'];
+  consoleMethods.forEach(function(m) {{
+    originalConsole[m] = typeof console[m] === 'function' ? console[m].bind(console) : function() {{}};
+  }});
+  function pgLog(level) {{
+    var fn = originalConsole[level] || originalConsole.log;
+    var args = Array.prototype.slice.call(arguments, 1);
+    try {{ fn.apply(console, args); }} catch (_) {{}}
+  }}
+
   let ws = null;
   let sessionId = null;
   let chobitsu = null;
@@ -99,10 +112,10 @@ impl ScriptInjector {
         }});
       }});
 
-      console.log('[PostGate] Chobitsu CDP initialized');
+      pgLog('log', '[PostGate] Chobitsu CDP initialized');
       return true;
     }} catch (err) {{
-      console.error('[PostGate] Failed to initialize Chobitsu:', err);
+      pgLog('error', '[PostGate] Failed to initialize Chobitsu:', err);
       return false;
     }}
   }}
@@ -119,7 +132,7 @@ impl ScriptInjector {
       try {{
         (0, eval)(source + '\n//# sourceURL=postgate://chobitsu.js');
       }} catch (err) {{
-        console.warn('[PostGate] Failed to evaluate bundled Chobitsu:', err);
+        pgLog('warn', '[PostGate] Failed to evaluate bundled Chobitsu:', err);
       }}
     }}
 
@@ -145,7 +158,7 @@ impl ScriptInjector {
         reconnectAttempts = 0;
         bootstrapStarted = false;
         helloSent = false;
-        console.log('[PostGate] Connected to debug server');
+        pgLog('log', '[PostGate] Connected to debug server');
 
         if (window.chobitsu) {{
           void bootstrapChobitsu();
@@ -161,7 +174,7 @@ impl ScriptInjector {
         sessionId = null;
         if (bootstrapTimer) clearTimeout(bootstrapTimer);
         bootstrapTimer = null;
-        console.log('[PostGate] Disconnected from debug server');
+        pgLog('log', '[PostGate] Disconnected from debug server');
         
         if (reconnectAttempts < MAX_RECONNECT) {{
           reconnectAttempts++;
@@ -171,7 +184,7 @@ impl ScriptInjector {
       }};
 
       ws.onerror = function(err) {{
-        console.error('[PostGate] WebSocket error:', err);
+        pgLog('error', '[PostGate] WebSocket error:', err);
         ws = null;
       }};
 
@@ -180,11 +193,11 @@ impl ScriptInjector {
           const msg = JSON.parse(event.data);
           handleServerMessage(msg);
         }} catch (e) {{
-          console.error('[PostGate] Failed to parse message:', e);
+          pgLog('error', '[PostGate] Failed to parse message:', e);
         }}
       }};
     }} catch (e) {{
-      console.error('[PostGate] Failed to connect:', e);
+      pgLog('error', '[PostGate] Failed to connect:', e);
     }}
   }}
 
@@ -207,7 +220,7 @@ impl ScriptInjector {
 
       case 'welcome':
         sessionId = msg.session_id;
-        console.log('[PostGate] Session established:', sessionId);
+        pgLog('log', '[PostGate] Session established:', sessionId);
         flushMessageQueue();
         break;
 
@@ -240,7 +253,7 @@ impl ScriptInjector {
         break;
 
       default:
-        console.log('[PostGate] Unknown message type:', msg.type);
+        pgLog('log', '[PostGate] Unknown message type:', msg.type);
     }}
   }}
 
@@ -259,30 +272,38 @@ impl ScriptInjector {
     if (t === 'string') return {{ type: 'string', value: value.length > 10000 ? value.slice(0, 10000) + '...' : value }};
     if (t === 'function') return {{ type: 'function', value: value.name || 'anonymous' }};
     if (t === 'symbol') return {{ type: 'symbol', value: value.toString() }};
+    if (t === 'bigint') return {{ type: 'bigint', value: value.toString() }};
 
     if (t === 'object') {{
-      if (seen.has(value)) return {{ type: 'circular' }};
-      seen.add(value);
-
       if (value instanceof Error) {{
         return {{ type: 'error', value: {{ name: value.name, message: value.message, stack: value.stack }} }};
       }}
-      if (value instanceof Date) return {{ type: 'date', value: value.toISOString() }};
+      if (value instanceof Date) {{
+        var ts = value.getTime();
+        return {{ type: 'date', value: Number.isNaN(ts) ? 'Invalid Date' : value.toISOString() }};
+      }}
       if (value instanceof RegExp) return {{ type: 'regexp', value: value.toString() }};
-      if (value instanceof Element) {{
+      if (typeof Element !== 'undefined' && value instanceof Element) {{
         return {{ type: 'element', value: {{ tag: value.tagName.toLowerCase(), id: value.id || null, classes: Array.from(value.classList) }} }};
       }}
-      if (Array.isArray(value)) {{
-        return {{ type: 'array', value: value.slice(0, 100).map(function(v) {{ return serialize(v, depth + 1, seen); }}) }};
-      }}
 
-      var obj = {{}};
-      var keys = Object.keys(value).slice(0, 50);
-      for (var i = 0; i < keys.length; i++) {{
-        try {{ obj[keys[i]] = serialize(value[keys[i]], depth + 1, seen); }}
-        catch (e) {{ obj[keys[i]] = {{ type: 'error', value: {{ message: 'Failed to serialize' }} }}; }}
+      if (seen.has(value)) return {{ type: 'circular' }};
+      seen.add(value);
+      try {{
+        if (Array.isArray(value)) {{
+          return {{ type: 'array', value: value.slice(0, 100).map(function(v) {{ return serialize(v, depth + 1, seen); }}) }};
+        }}
+
+        var obj = {{}};
+        var keys = Object.keys(value).slice(0, 50);
+        for (var i = 0; i < keys.length; i++) {{
+          try {{ obj[keys[i]] = serialize(value[keys[i]], depth + 1, seen); }}
+          catch (e) {{ obj[keys[i]] = {{ type: 'error', value: {{ name: 'Error', message: 'Failed to serialize' }} }}; }}
+        }}
+        return {{ type: 'object', value: obj }};
+      }} finally {{
+        seen.delete(value);
       }}
-      return {{ type: 'object', value: obj }};
     }}
 
 	    return {{ type: 'unknown', value: String(value) }};
@@ -463,22 +484,23 @@ impl ScriptInjector {
 	    }}
 	  }}
 
-	  // Capture console for fallback/legacy support
-	  var originalConsole = {{}};
-	  var consoleMethods = ['log', 'info', 'warn', 'error', 'debug', 'trace', 'clear'];
-
+	  // Capture console for fallback/legacy support (never throw into host page!)
   consoleMethods.forEach(function(method) {{
-    originalConsole[method] = console[method];
     console[method] = function() {{
       var args = Array.prototype.slice.call(arguments);
       originalConsole[method].apply(console, args);
-      send({{
-        type: 'console',
-        level: method,
-        args: args.map(function(arg) {{ return serialize(arg); }}),
-        timestamp: Date.now(),
-        stack: method === 'trace' ? new Error().stack : null
-      }});
+      try {{
+        send({{
+          type: 'console',
+          level: method,
+          args: args.map(function(arg) {{
+            try {{ return serialize(arg); }}
+            catch (_) {{ return {{ type: 'unknown', value: '[Unserializable]' }}; }}
+          }}),
+          timestamp: Date.now(),
+          stack: method === 'trace' ? new Error().stack : null
+        }});
+      }} catch (_) {{}}
     }};
   }});
 
@@ -520,7 +542,7 @@ impl ScriptInjector {
   // Start connection
   connect();
 
-  console.log('[PostGate] Debug injection initialized (CDP enabled)');
+  pgLog('log', '[PostGate] Debug injection initialized (CDP enabled)');
 }})();
 </script>"#,
             port = self.debug_port

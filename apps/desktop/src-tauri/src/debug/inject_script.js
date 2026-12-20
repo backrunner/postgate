@@ -12,6 +12,16 @@
   const POSTGATE_DEBUG_PORT = __DEBUG_PORT__;
   const WS_URL = 'ws://127.0.0.1:' + POSTGATE_DEBUG_PORT;
 
+  const originalConsole = {};
+  const consoleMethods = ['log', 'info', 'warn', 'error', 'debug', 'trace', 'clear'];
+  consoleMethods.forEach((m) => {
+    originalConsole[m] = typeof console[m] === 'function' ? console[m].bind(console) : () => {};
+  });
+  function pgLog(level, ...args) {
+    const fn = originalConsole[level] || originalConsole.log;
+    try { fn(...args); } catch (_) {}
+  }
+
   let ws = null;
   let sessionId = null;
   let chobitsu = null;
@@ -78,10 +88,10 @@
         });
       });
 
-      console.log('[PostGate] Chobitsu CDP initialized');
+      pgLog('log', '[PostGate] Chobitsu CDP initialized');
       return true;
     } catch (err) {
-      console.error('[PostGate] Failed to initialize Chobitsu:', err);
+      pgLog('error', '[PostGate] Failed to initialize Chobitsu:', err);
       return false;
     }
   }
@@ -98,7 +108,7 @@
       try {
         (0, eval)(source + '\n//# sourceURL=postgate://chobitsu.js');
       } catch (err) {
-        console.warn('[PostGate] Failed to evaluate bundled Chobitsu:', err);
+        pgLog('warn', '[PostGate] Failed to evaluate bundled Chobitsu:', err);
       }
     }
 
@@ -124,7 +134,7 @@
         reconnectAttempts = 0;
         bootstrapStarted = false;
         helloSent = false;
-        console.log('[PostGate] Connected to debug server');
+        pgLog('log', '[PostGate] Connected to debug server');
 
         if (window.chobitsu) {
           void bootstrapChobitsu();
@@ -139,7 +149,7 @@
         sessionId = null;
         if (bootstrapTimer) clearTimeout(bootstrapTimer);
         bootstrapTimer = null;
-        console.log('[PostGate] Disconnected from debug server');
+        pgLog('log', '[PostGate] Disconnected from debug server');
         
         if (reconnectAttempts < MAX_RECONNECT) {
           reconnectAttempts++;
@@ -149,7 +159,7 @@
       };
 
       ws.onerror = function(err) {
-        console.error('[PostGate] WebSocket error:', err);
+        pgLog('error', '[PostGate] WebSocket error:', err);
         ws = null;
       };
 
@@ -158,11 +168,11 @@
           const msg = JSON.parse(event.data);
           handleServerMessage(msg);
         } catch (e) {
-          console.error('[PostGate] Failed to parse message:', e);
+          pgLog('error', '[PostGate] Failed to parse message:', e);
         }
       };
     } catch (e) {
-      console.error('[PostGate] Failed to connect:', e);
+      pgLog('error', '[PostGate] Failed to connect:', e);
     }
   }
 
@@ -185,7 +195,7 @@
 
       case 'welcome':
         sessionId = msg.session_id;
-        console.log('[PostGate] Session established:', sessionId);
+        pgLog('log', '[PostGate] Session established:', sessionId);
         flushMessageQueue();
         break;
 
@@ -223,11 +233,11 @@
         break;
 
       default:
-        console.log('[PostGate] Unknown message type:', msg.type);
+        pgLog('log', '[PostGate] Unknown message type:', msg.type);
     }
   }
 
-  // Serialize values for transmission (handles circular refs, DOM elements, etc.)
+  // Serialize values for transmission (handles circular refs, Invalid Date, DAGs, DOM elements)
   function serialize(value, depth = 0, seen = new WeakSet()) {
     if (depth > 10) return { type: 'truncated', value: '[Max depth exceeded]' };
 
@@ -246,9 +256,6 @@
     if (type === 'bigint') return { type: 'bigint', value: value.toString() };
 
     if (type === 'object') {
-      if (seen.has(value)) return { type: 'circular' };
-      seen.add(value);
-
       if (value instanceof Error) {
         return {
           type: 'error',
@@ -257,14 +264,15 @@
       }
 
       if (value instanceof Date) {
-        return { type: 'date', value: value.toISOString() };
+        const ts = value.getTime();
+        return { type: 'date', value: Number.isNaN(ts) ? 'Invalid Date' : value.toISOString() };
       }
 
       if (value instanceof RegExp) {
         return { type: 'regexp', value: value.toString() };
       }
 
-      if (value instanceof Element) {
+      if (typeof Element !== 'undefined' && value instanceof Element) {
         return {
           type: 'element',
           value: {
@@ -276,24 +284,30 @@
         };
       }
 
-      if (Array.isArray(value)) {
-        return {
-          type: 'array',
-          value: value.slice(0, 100).map(v => serialize(v, depth + 1, seen))
-        };
-      }
-
-      // Plain object
-      const obj = {};
-      const keys = Object.keys(value).slice(0, 50);
-      for (const key of keys) {
-        try {
-          obj[key] = serialize(value[key], depth + 1, seen);
-        } catch (e) {
-          obj[key] = { type: 'error', value: { message: 'Failed to serialize' } };
+      if (seen.has(value)) return { type: 'circular' };
+      seen.add(value);
+      try {
+        if (Array.isArray(value)) {
+          return {
+            type: 'array',
+            value: value.slice(0, 100).map(v => serialize(v, depth + 1, seen))
+          };
         }
+
+        // Plain object
+        const obj = {};
+        const keys = Object.keys(value).slice(0, 50);
+        for (const key of keys) {
+          try {
+            obj[key] = serialize(value[key], depth + 1, seen);
+          } catch (e) {
+            obj[key] = { type: 'error', value: { name: 'Error', message: 'Failed to serialize' } };
+          }
+        }
+        return { type: 'object', value: obj };
+      } finally {
+        seen.delete(value);
       }
-      return { type: 'object', value: obj };
     }
 
     return { type: 'unknown', value: String(value) };
@@ -480,24 +494,22 @@
     }
   }
 
-  // Also capture console for legacy support (in case Chobitsu fails)
-  const originalConsole = {};
-  const consoleMethods = ['log', 'info', 'warn', 'error', 'debug', 'trace', 'clear'];
-
+  // Also capture console for legacy support (never throw into host page!)
   consoleMethods.forEach(method => {
-    originalConsole[method] = console[method];
     console[method] = function(...args) {
-      // Call original
       originalConsole[method].apply(console, args);
-
-      // Send to PostGate (backup for when Chobitsu Runtime.consoleAPICalled isn't working)
-      send({
-        type: 'console',
-        level: method,
-        args: args.map(arg => serialize(arg)),
-        timestamp: Date.now(),
-        stack: method === 'trace' ? new Error().stack : null
-      });
+      try {
+        send({
+          type: 'console',
+          level: method,
+          args: args.map(arg => {
+            try { return serialize(arg); }
+            catch (_) { return { type: 'unknown', value: '[Unserializable]' }; }
+          }),
+          timestamp: Date.now(),
+          stack: method === 'trace' ? new Error().stack : null
+        });
+      } catch (_) {}
     };
   });
 
@@ -539,5 +551,5 @@
   // Start connection
   connect();
 
-  console.log('[PostGate] Debug injection initialized');
+  pgLog('log', '[PostGate] Debug injection initialized');
 })();

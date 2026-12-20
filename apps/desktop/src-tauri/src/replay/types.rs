@@ -95,6 +95,7 @@ pub enum FormDataFieldType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplayResponse {
     pub status: u16,
+    #[serde(rename = "statusText", alias = "status_text")]
     pub status_text: String,
     pub headers: HashMap<String, String>,
     pub body: Option<String>, // Base64 encoded for binary

@@ -25,6 +25,36 @@ pub async fn execute_request(request: &SavedRequest) -> Result<ReplayResponse> {
     execute_request_with_client(request, client).await
 }
 
+/// Execute a saved request routed through PostGate's local proxy (trusting
+/// PostGate's Root CA when provided) so Whistle rules apply and the traffic
+/// appears in Capture automatically.
+pub async fn execute_request_via_proxy(
+    request: &SavedRequest,
+    proxy_port: u16,
+    ca_cert_pem: Option<&str>,
+) -> Result<ReplayResponse> {
+    let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+    let proxy = reqwest::Proxy::all(&proxy_url)
+        .map_err(|e| PostGateError::Proxy(format!("Invalid local proxy URL: {e}")))?;
+
+    let mut builder = Client::builder()
+        .proxy(proxy)
+        .connect_timeout(REPLAY_CONNECT_TIMEOUT)
+        .timeout(REPLAY_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
+
+    if let Some(pem) = ca_cert_pem {
+        if let Ok(cert) = reqwest::Certificate::from_pem(pem.as_bytes()) {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+
+    let client = builder
+        .build()
+        .map_err(|e| PostGateError::Proxy(format!("Failed to build proxied replay client: {e}")))?;
+    execute_request_with_client(request, &client).await
+}
+
 fn replay_client() -> Result<&'static Client> {
     REPLAY_CLIENT
         .get_or_init(|| {
@@ -233,46 +263,73 @@ fn build_request_body(body: &RequestBody) -> Result<BuiltRequestBody> {
         }
 
         RequestBody::FormData { fields } => {
-            // Simple multipart/form-data encoding
+            // Multipart/form-data encoding with header-injection sanitization
+            let escape_disposition_param = |raw: &str| -> String {
+                let mut out = String::with_capacity(raw.len());
+                for ch in raw.chars() {
+                    match ch {
+                        '\r' | '\n' | '\0' => {}
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        _ => out.push(ch),
+                    }
+                }
+                out
+            };
+
             let boundary = format!(
                 "----PostGateBoundary{}",
-                uuid::Uuid::new_v4().to_string().replace("-", "")
+                uuid::Uuid::new_v4().to_string().replace('-', "")
             );
             let mut body = Vec::new();
 
             for field in fields.iter().filter(|f| f.enabled) {
                 body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+                let safe_name = escape_disposition_param(&field.key);
 
                 match field.field_type {
                     FormDataFieldType::Text => {
                         body.extend_from_slice(
                             format!(
                                 "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
-                                field.key
+                                safe_name
                             )
                             .as_bytes(),
                         );
                         body.extend_from_slice(field.value.as_bytes());
                     }
                     FormDataFieldType::File => {
-                        let filename = field.file_name.as_deref().unwrap_or("file");
-                        let content_type = field
+                        let safe_filename = escape_disposition_param(
+                            field.file_name.as_deref().unwrap_or("file"),
+                        );
+                        let raw_ct = field
                             .content_type
                             .as_deref()
                             .unwrap_or("application/octet-stream");
+                        if raw_ct.contains(['\r', '\n', '\0']) {
+                            return Err(PostGateError::Proxy(format!(
+                                "Invalid multipart Content-Type for field '{}'",
+                                field.key
+                            )));
+                        }
                         body.extend_from_slice(
                             format!(
                                 "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
-                                field.key, filename, content_type
-                            ).as_bytes()
+                                safe_name, safe_filename, raw_ct
+                            )
+                            .as_bytes(),
                         );
-                        // Value should be base64 encoded file content
-                        if let Ok(decoded) = base64::Engine::decode(
+                        let decoded = base64::Engine::decode(
                             &base64::engine::general_purpose::STANDARD,
-                            &field.value,
-                        ) {
-                            body.extend_from_slice(&decoded);
-                        }
+                            field.value.trim(),
+                        )
+                        .map_err(|e| {
+                            PostGateError::Proxy(format!(
+                                "Invalid base64 file payload for form-data field '{}': {}",
+                                field.key, e
+                            ))
+                        })?;
+                        body.extend_from_slice(&decoded);
                     }
                 }
                 body.extend_from_slice(b"\r\n");

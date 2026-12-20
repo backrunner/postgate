@@ -45,6 +45,80 @@ enum JsCall {
     },
 }
 
+/// Cloneable, lock-free handle to invoke a loaded plugin without holding
+/// `PluginManager` or `runtimes` `RwLock` guards across `.await` points.
+#[derive(Clone)]
+pub struct PluginCallHandle {
+    call_tx: mpsc::UnboundedSender<JsCall>,
+    isolate_slot: Arc<parking_lot::Mutex<Option<deno_core::v8::IsolateHandle>>>,
+}
+
+fn terminate_isolate(slot: &parking_lot::Mutex<Option<deno_core::v8::IsolateHandle>>) {
+    if let Some(ref handle) = *slot.lock() {
+        handle.terminate_execution();
+    }
+}
+
+impl PluginCallHandle {
+    pub async fn handle_request(
+        &self,
+        request: PluginRequest,
+        context: PluginRequestContext,
+    ) -> Result<Option<PluginResponse>> {
+        let (respond_to, respond_rx) = oneshot::channel();
+        self.call_tx
+            .send(JsCall::HandleRequest {
+                request,
+                context,
+                respond_to,
+            })
+            .map_err(|e| PostGateError::Plugin(format!("Send failed: {}", e)))?;
+
+        match tokio::time::timeout(PLUGIN_CALL_TIMEOUT, respond_rx).await {
+            Ok(res) => {
+                res.map_err(|e| PostGateError::Plugin(format!("Receive failed: {}", e)))?
+            }
+            Err(_) => {
+                terminate_isolate(&self.isolate_slot);
+                Err(PostGateError::Plugin(format!(
+                    "Plugin handleRequest timed out after {} ms",
+                    PLUGIN_CALL_TIMEOUT.as_millis()
+                )))
+            }
+        }
+    }
+
+    pub async fn handle_response(
+        &self,
+        request: PluginRequest,
+        response: PluginResponse,
+        context: PluginRequestContext,
+    ) -> Result<PluginResponse> {
+        let (respond_to, respond_rx) = oneshot::channel();
+        self.call_tx
+            .send(JsCall::HandleResponse {
+                request,
+                response,
+                context,
+                respond_to,
+            })
+            .map_err(|e| PostGateError::Plugin(format!("Send failed: {}", e)))?;
+
+        match tokio::time::timeout(PLUGIN_CALL_TIMEOUT, respond_rx).await {
+            Ok(res) => {
+                res.map_err(|e| PostGateError::Plugin(format!("Receive failed: {}", e)))?
+            }
+            Err(_) => {
+                terminate_isolate(&self.isolate_slot);
+                Err(PostGateError::Plugin(format!(
+                    "Plugin handleResponse timed out after {} ms",
+                    PLUGIN_CALL_TIMEOUT.as_millis()
+                )))
+            }
+        }
+    }
+}
+
 /// JavaScript plugin runtime using embedded Deno Core (V8)
 pub struct PluginRuntime {
     plugin_id: String,
@@ -52,6 +126,7 @@ pub struct PluginRuntime {
     loaded: bool,
     panels: Arc<DashMap<String, PluginPanel>>,
     call_tx: Option<mpsc::UnboundedSender<JsCall>>,
+    isolate_slot: Arc<parking_lot::Mutex<Option<deno_core::v8::IsolateHandle>>>,
 }
 
 impl PluginRuntime {
@@ -67,6 +142,7 @@ impl PluginRuntime {
             loaded: false,
             panels,
             call_tx: None,
+            isolate_slot: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -99,6 +175,8 @@ impl PluginRuntime {
         // Channels to communicate with the dedicated plugin thread
         let (init_tx, init_rx) = oneshot::channel();
         let (call_tx, call_rx) = mpsc::unbounded_channel();
+        let isolate_slot = Arc::new(parking_lot::Mutex::new(None));
+        let thread_isolate_slot = Arc::clone(&isolate_slot);
 
         // Spawn a dedicated OS thread to hold the JsRuntime (V8 isolate is !Send)
         std::thread::spawn(move || {
@@ -109,20 +187,25 @@ impl PluginRuntime {
                 config_json,
                 call_rx,
                 init_tx,
+                thread_isolate_slot,
             );
         });
 
-        // Wait for the thread to finish initialization
-        tokio::time::timeout(PLUGIN_INIT_TIMEOUT, init_rx)
-            .await
-            .map_err(|_| {
-                PostGateError::Plugin(format!(
+        // Wait for the thread to finish initialization (terminating V8 if hung!)
+        match tokio::time::timeout(PLUGIN_INIT_TIMEOUT, init_rx).await {
+            Ok(res) => {
+                res.map_err(|e| PostGateError::Plugin(format!("Plugin init channel closed: {}", e)))??;
+            }
+            Err(_) => {
+                terminate_isolate(&isolate_slot);
+                return Err(PostGateError::Plugin(format!(
                     "Plugin initialization timed out after {} seconds",
                     PLUGIN_INIT_TIMEOUT.as_secs()
-                ))
-            })?
-            .map_err(|e| PostGateError::Plugin(format!("Plugin init channel closed: {}", e)))??;
+                )));
+            }
+        }
 
+        self.isolate_slot = isolate_slot;
         self.call_tx = Some(call_tx);
         self.loaded = true;
 
@@ -139,6 +222,7 @@ impl PluginRuntime {
         config_json: String,
         mut call_rx: mpsc::UnboundedReceiver<JsCall>,
         init_tx: oneshot::Sender<Result<()>>,
+        isolate_slot: Arc<parking_lot::Mutex<Option<deno_core::v8::IsolateHandle>>>,
     ) {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -159,6 +243,7 @@ impl PluginRuntime {
                 extensions: vec![ops::postgate_plugin::init()],
                 ..Default::default()
             });
+            *isolate_slot.lock() = Some(runtime.v8_isolate().thread_safe_handle());
 
             // Put op state into the runtime
             runtime.op_state().borrow_mut().put(op_state);
@@ -226,20 +311,30 @@ impl PluginRuntime {
                 match call {
                     JsCall::HandleRequest { request, context, respond_to } => {
                         let result = execute_handle_request(&mut runtime, request, context).await;
+                        if result.is_err() {
+                            runtime.v8_isolate().cancel_terminate_execution();
+                        }
                         let _ = respond_to.send(result);
                     }
                     JsCall::HandleResponse { request, response, context, respond_to } => {
                         let result = execute_handle_response(&mut runtime, request, response, context).await;
+                        if result.is_err() {
+                            runtime.v8_isolate().cancel_terminate_execution();
+                        }
                         let _ = respond_to.send(result);
                     }
                     JsCall::Shutdown { respond_to } => {
                         let result = execute_on_unload(&mut runtime).await;
+                        if result.is_err() {
+                            runtime.v8_isolate().cancel_terminate_execution();
+                        }
                         let _ = respond_to.send(result);
                         break;
                     }
                 }
             }
 
+            *isolate_slot.lock() = None;
             Ok::<(), PostGateError>(())
         });
 
@@ -254,24 +349,36 @@ impl PluginRuntime {
 
     /// Stop the plugin runtime
     pub async fn stop(&mut self) -> Result<()> {
-        if let Some(ref tx) = self.call_tx {
+        let mut stop_err = None;
+        if let Some(tx) = self.call_tx.take() {
             let (respond_to, respond_rx) = oneshot::channel();
-            tx.send(JsCall::Shutdown { respond_to })
-                .map_err(|e| PostGateError::Plugin(format!("Shutdown send failed: {}", e)))?;
-            tokio::time::timeout(PLUGIN_SHUTDOWN_TIMEOUT, respond_rx)
-                .await
-                .map_err(|_| {
-                    PostGateError::Plugin(format!(
-                        "Plugin shutdown timed out after {} seconds",
-                        PLUGIN_SHUTDOWN_TIMEOUT.as_secs()
-                    ))
-                })?
-                .map_err(|e| {
-                    PostGateError::Plugin(format!("Plugin shutdown channel closed: {}", e))
-                })??;
+            if let Err(e) = tx.send(JsCall::Shutdown { respond_to }) {
+                stop_err = Some(PostGateError::Plugin(format!("Shutdown send failed: {}", e)));
+            } else {
+                drop(tx);
+                match tokio::time::timeout(PLUGIN_SHUTDOWN_TIMEOUT, respond_rx).await {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(e))) => stop_err = Some(e),
+                    Ok(Err(e)) => {
+                        stop_err = Some(PostGateError::Plugin(format!(
+                            "Plugin shutdown channel closed: {}",
+                            e
+                        )));
+                    }
+                    Err(_) => {
+                        terminate_isolate(&self.isolate_slot);
+                        stop_err = Some(PostGateError::Plugin(format!(
+                            "Plugin shutdown timed out after {} ms",
+                            PLUGIN_SHUTDOWN_TIMEOUT.as_millis()
+                        )));
+                    }
+                }
+            }
         }
-        self.call_tx = None;
         self.loaded = false;
+        if let Some(err) = stop_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -280,38 +387,28 @@ impl PluginRuntime {
         self.loaded
     }
 
+    /// Return a cloneable call handle so callers can drop manager/runtime
+    /// locks before awaiting V8 execution.
+    pub fn call_handle(&self) -> Option<PluginCallHandle> {
+        if !self.loaded {
+            return None;
+        }
+        self.call_tx.as_ref().cloned().map(|call_tx| PluginCallHandle {
+            call_tx,
+            isolate_slot: Arc::clone(&self.isolate_slot),
+        })
+    }
+
     /// Handle a request through the plugin
     pub async fn handle_request(
         &self,
         request: PluginRequest,
         context: PluginRequestContext,
     ) -> Result<Option<PluginResponse>> {
-        if !self.loaded {
-            return Err(PostGateError::Plugin("Plugin not loaded".into()));
-        }
-
-        let tx = self
-            .call_tx
-            .as_ref()
-            .ok_or_else(|| PostGateError::Plugin("Plugin thread not running".into()))?;
-
-        let (respond_to, respond_rx) = oneshot::channel();
-        tx.send(JsCall::HandleRequest {
-            request,
-            context,
-            respond_to,
-        })
-        .map_err(|e| PostGateError::Plugin(format!("Send failed: {}", e)))?;
-
-        tokio::time::timeout(PLUGIN_CALL_TIMEOUT, respond_rx)
-            .await
-            .map_err(|_| {
-                PostGateError::Plugin(format!(
-                    "Plugin handleRequest timed out after {} seconds",
-                    PLUGIN_CALL_TIMEOUT.as_secs()
-                ))
-            })?
-            .map_err(|e| PostGateError::Plugin(format!("Receive failed: {}", e)))?
+        let handle = self
+            .call_handle()
+            .ok_or_else(|| PostGateError::Plugin("Plugin not loaded".into()))?;
+        handle.handle_request(request, context).await
     }
 
     /// Handle response modification through the plugin
@@ -324,30 +421,10 @@ impl PluginRuntime {
         if !self.loaded {
             return Ok(response);
         }
-
-        let tx = self
-            .call_tx
-            .as_ref()
+        let handle = self
+            .call_handle()
             .ok_or_else(|| PostGateError::Plugin("Plugin thread not running".into()))?;
-
-        let (respond_to, respond_rx) = oneshot::channel();
-        tx.send(JsCall::HandleResponse {
-            request,
-            response,
-            context,
-            respond_to,
-        })
-        .map_err(|e| PostGateError::Plugin(format!("Send failed: {}", e)))?;
-
-        tokio::time::timeout(PLUGIN_CALL_TIMEOUT, respond_rx)
-            .await
-            .map_err(|_| {
-                PostGateError::Plugin(format!(
-                    "Plugin handleResponse timed out after {} seconds",
-                    PLUGIN_CALL_TIMEOUT.as_secs()
-                ))
-            })?
-            .map_err(|e| PostGateError::Plugin(format!("Receive failed: {}", e)))?
+        handle.handle_response(request, response, context).await
     }
 }
 
@@ -367,10 +444,21 @@ async fn execute_handle_request(
             const plugin = globalThis.__plugin;
             if (!plugin || typeof plugin.handleRequest !== 'function') return null;
             const req = {};
+            Object.defineProperty(req, 'body_base64', {{
+                get() {{ return this.bodyBase64; }},
+                set(v) {{ this.bodyBase64 = Boolean(v); }},
+                configurable: true,
+            }});
             const rawCtx = {};
             const ctx = {{ ...rawCtx, logger: PostGate.createLogger('request') }};
             const result = await plugin.handleRequest(req, ctx);
-            return result ? JSON.stringify(result) : null;
+            if (!result) return null;
+            const out = typeof result === 'object' ? {{ ...result }} : result;
+            if (out && typeof out === 'object' && 'body_base64' in out) {{
+                out.bodyBase64 = Boolean(out.body_base64);
+                delete out.body_base64;
+            }}
+            return JSON.stringify(out);
         }})()"#,
         request_json, context_json
     );
@@ -426,11 +514,27 @@ async fn execute_handle_response(
             const plugin = globalThis.__plugin;
             if (!plugin || typeof plugin.handleResponse !== 'function') return null;
             const req = {};
+            Object.defineProperty(req, 'body_base64', {{
+                get() {{ return this.bodyBase64; }},
+                set(v) {{ this.bodyBase64 = Boolean(v); }},
+                configurable: true,
+            }});
             const res = {};
+            Object.defineProperty(res, 'body_base64', {{
+                get() {{ return this.bodyBase64; }},
+                set(v) {{ this.bodyBase64 = Boolean(v); }},
+                configurable: true,
+            }});
             const rawCtx = {};
             const ctx = {{ ...rawCtx, logger: PostGate.createLogger('request') }};
             const result = await plugin.handleResponse(req, res, ctx);
-            return result ? JSON.stringify(result) : null;
+            if (!result) return null;
+            const out = typeof result === 'object' ? {{ ...result }} : result;
+            if (out && typeof out === 'object' && 'body_base64' in out) {{
+                out.bodyBase64 = Boolean(out.body_base64);
+                delete out.body_base64;
+            }}
+            return JSON.stringify(out);
         }})()"#,
         request_json, response_json, context_json
     );
@@ -531,18 +635,117 @@ fn preprocess_esm(source: &str) -> String {
         .replace_all(&result, "__esm_default.value = $1")
         .to_string();
 
-    // Remove remaining ESM imports (plugins should use PostGate globals)
-    // This handles `import ... from '...'` statements
-    result = regex::Regex::new(r#"import\s+.*?\s+from\s+['"].*?['"];?\n?"#)
+    // Remove remaining ESM imports (including multi-line `import { ... } from '...'`)
+    // Built-in @postgate/plugin-sdk helpers are exposed on `globalThis` & `PostGate`.
+    result = regex::Regex::new(r#"(?s)import\s+(?:type\s+)?[\w*{}\s,$]+\s+from\s+['"][^'"]+['"]\s*;?\n?"#)
         .unwrap()
-        .replace_all(&result, "// [import removed - use PostGate globals]\n")
+        .replace_all(&result, "// [import removed - using PostGate globals]\n")
         .to_string();
 
     // Also handle `import '...'` (side-effect imports)
-    result = regex::Regex::new(r#"import\s+['"].*?['"];?\n?"#)
+    result = regex::Regex::new(r#"import\s+['"][^'"]+['"]\s*;?\n?"#)
         .unwrap()
         .replace_all(&result, "// [import removed]\n")
         .to_string();
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preprocess_esm_strips_multiline_sdk_imports_and_rewrites_default_export() {
+        let src = r#"
+import {
+  definePlugin,
+  jsonResponse,
+  parseFormBody,
+} from '@postgate/plugin-sdk';
+
+export default definePlugin({
+  async handleRequest(req) {
+    return jsonResponse({ ok: true });
+  }
+});
+"#;
+        let out = preprocess_esm(src);
+        assert!(!out.contains("from '@postgate/plugin-sdk'"));
+        assert!(out.contains("__esm_default.value = definePlugin({"));
+    }
+
+    #[tokio::test]
+    async fn infinite_loop_plugin_terminates_isolate_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin_file = dir.path().join("index.js");
+        std::fs::write(
+            &plugin_file,
+            r#"
+import {
+  definePlugin,
+  jsonResponse,
+  parseFormBody,
+} from '@postgate/plugin-sdk';
+
+export default definePlugin({
+  async handleRequest(req) {
+    if (req.path === '/hang') {
+      while (true) {}
+    }
+    if (req.path === '/delay') {
+      await new Promise((r) => setTimeout(r, 25));
+      const form = parseFormBody('a=hello+world&b=2', false);
+      return jsonResponse({ form });
+    }
+    return null;
+  }
+});
+"#,
+        )
+        .unwrap();
+
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "CREATE TABLE plugin_storage (plugin_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (plugin_id, key))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut rt = PluginRuntime::new("test-hang".into(), plugin_file, Arc::new(DashMap::new()));
+        rt.start(HashMap::new(), pool, None).await.unwrap();
+
+        let mk_req = |path: &str| PluginRequest {
+            id: "1".into(),
+            method: "POST".into(),
+            url: format!("http://example.com{path}"),
+            host: "example.com".into(),
+            path: path.into(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: None,
+            body_base64: false,
+            timestamp: 0,
+        };
+        let ctx = PluginRequestContext {
+            rule_config: HashMap::new(),
+            matched_pattern: "example.com".into(),
+        };
+
+        // 1. Infinite loop must be terminated by IsolateHandle on timeout
+        let err = rt.handle_request(mk_req("/hang"), ctx.clone()).await;
+        assert!(err.is_err());
+
+        // 2. Isolate must recover and handle subsequent async setTimeout + URLSearchParams calls!
+        let ok = rt
+            .handle_request(mk_req("/delay"), ctx)
+            .await
+            .unwrap()
+            .expect("jsonResponse");
+        assert_eq!(ok.status, 200);
+        assert!(ok.body.unwrap().contains(r#""a":"hello world""#));
+
+        rt.stop().await.unwrap();
+    }
 }

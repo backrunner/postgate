@@ -4,13 +4,22 @@ use super::session::SessionManager;
 use super::types::*;
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{
+    accept_async, accept_hdr_async,
+    tungstenite::{
+        handshake::server::{
+            ErrorResponse as WsErrorResponse, Request as WsHandshakeRequest,
+            Response as WsHandshakeResponse,
+        },
+        Message,
+    },
+};
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -24,6 +33,7 @@ pub struct DebugServer {
     running: AtomicBool,
     page_connections: DashMap<String, mpsc::UnboundedSender<ServerMessage>>,
     cdp_buses: DashMap<String, broadcast::Sender<serde_json::Value>>,
+    next_cdp_id: AtomicU64,
     shutdown_tx: broadcast::Sender<()>,
     accept_handle: RwLock<Option<JoinHandle<()>>>,
 }
@@ -50,6 +60,44 @@ fn route_path(path: &str) -> &str {
     path.split(['?', '#']).next().unwrap_or(path)
 }
 
+fn extract_raw_http_header<'a>(raw_request: &'a str, header_name: &str) -> Option<&'a str> {
+    for line in raw_request.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case(header_name) {
+                return Some(val.trim());
+            }
+        }
+    }
+    None
+}
+
+fn is_allowed_loopback_host(host: Option<&str>, port: u16) -> bool {
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    lower == "127.0.0.1"
+        || lower == "localhost"
+        || lower == "[::1]"
+        || lower == format!("127.0.0.1:{port}")
+        || lower == format!("localhost:{port}")
+        || lower == format!("[::1]:{port}")
+}
+
+fn is_trusted_devtools_origin(origin: Option<&str>) -> bool {
+    match origin.map(str::trim) {
+        None | Some("") => true,
+        Some(orig) => {
+            let lower = orig.to_ascii_lowercase();
+            lower.starts_with("devtools://") || lower.starts_with("chrome-devtools://")
+        }
+    }
+}
+
 fn cdp_error_response(request: &serde_json::Value, message: &str) -> Option<serde_json::Value> {
     let id = request.get("id")?.clone();
     Some(serde_json::json!({
@@ -70,6 +118,7 @@ impl DebugServer {
             running: AtomicBool::new(false),
             page_connections: DashMap::new(),
             cdp_buses: DashMap::new(),
+            next_cdp_id: AtomicU64::new(1_000_000),
             shutdown_tx,
             accept_handle: RwLock::new(None),
         })
@@ -172,6 +221,23 @@ impl DebugServer {
         let port = config.port;
         drop(config);
 
+        let is_public_asset = path == "/__postgate/chobitsu.js";
+        if !is_public_asset {
+            let host_hdr = extract_raw_http_header(&request, "host");
+            let origin_hdr = extract_raw_http_header(&request, "origin");
+            if !is_allowed_loopback_host(host_hdr, port) || !is_trusted_devtools_origin(origin_hdr)
+            {
+                let body = "Forbidden: untrusted Host or Origin";
+                let response = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                return Ok(());
+            }
+        }
+
         let (status, content_type, cache_control, body) = match path {
             "/json" | "/json/list" => {
                 let sessions = self.session_manager.get_sessions();
@@ -225,12 +291,18 @@ impl DebugServer {
             ),
         };
 
+        let cors_header = if is_public_asset {
+            "Access-Control-Allow-Origin: *\r\n"
+        } else {
+            ""
+        };
         let response = format!(
-            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\n{}Connection: close\r\n\r\n{}",
             status,
             content_type,
             body.len(),
             cache_control,
+            cors_header,
             body
         );
 
@@ -358,14 +430,32 @@ impl DebugServer {
     }
 
     /// Handle a Chrome DevTools WebSocket connection for `/devtools/page/{id}`.
+    /// Enforces `Host` loopback validation and rejects web page `Origin` headers
+    /// to prevent Cross-Site WebSocket Hijacking (CSWSH) RCE via `Runtime.evaluate`.
     async fn handle_devtools_connection(
         &self,
         stream: TcpStream,
         session_id: String,
     ) -> Result<(), String> {
-        let ws_stream = accept_async(stream)
-            .await
-            .map_err(|e| format!("DevTools WebSocket handshake failed: {}", e))?;
+        let port = self.config.read().await.port;
+        let ws_stream = accept_hdr_async(
+            stream,
+            move |req: &WsHandshakeRequest,
+                  resp: WsHandshakeResponse|
+                  -> std::result::Result<WsHandshakeResponse, WsErrorResponse> {
+                let host = req.headers().get("host").and_then(|v| v.to_str().ok());
+                let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+                if !is_allowed_loopback_host(host, port) || !is_trusted_devtools_origin(origin) {
+                    let mut err_resp =
+                        WsErrorResponse::new(Some("Forbidden: untrusted Origin or Host".into()));
+                    *err_resp.status_mut() = hyper::StatusCode::FORBIDDEN;
+                    return Err(err_resp);
+                }
+                Ok(resp)
+            },
+        )
+        .await
+        .map_err(|e| format!("DevTools WebSocket handshake failed: {}", e))?;
 
         let (mut ws_sender, mut ws_receiver) = ws_stream.split();
         let mut cdp_rx = self.cdp_bus_for_session(&session_id).subscribe();
@@ -482,6 +572,70 @@ impl DebugServer {
         self.session_manager.update_activity(session_id);
     }
 
+    /// Execute a Chrome DevTools Protocol (CDP) command directly against a
+    /// connected debug session in-process (used by Agent/MCP `debug.cdp_send`
+    /// and `debug.eval_js`).
+    pub async fn send_cdp_command(
+        &self,
+        session_id: &str,
+        method: &str,
+        params: serde_json::Value,
+        timeout_ms: u64,
+    ) -> Result<serde_json::Value, String> {
+        let page_tx = self
+            .page_connections
+            .get(session_id)
+            .map(|entry| entry.value().clone())
+            .ok_or_else(|| format!("Debug session '{}' is not connected", session_id))?;
+
+        let mut rx = self.cdp_bus_for_session(session_id).subscribe();
+        let cdp_id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+        let command = serde_json::json!({
+            "id": cdp_id,
+            "method": method,
+            "params": params,
+        });
+
+        page_tx
+            .send(ServerMessage::Cdp { message: command })
+            .map_err(|_| format!("Debug session '{}' disconnected", session_id))?;
+
+        let timeout = std::time::Duration::from_millis(timeout_ms.clamp(100, 60_000));
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "CDP command '{}' timed out after {} ms",
+                    method, timeout_ms
+                ));
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(msg)) => {
+                    if msg.get("id").and_then(|v| v.as_u64()) == Some(cdp_id) {
+                        if let Some(err) = msg.get("error") {
+                            return Err(format!("CDP error: {}", err));
+                        }
+                        return Ok(msg
+                            .get("result")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({})));
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err(format!("Debug session '{}' closed", session_id));
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "CDP command '{}' timed out after {} ms",
+                        method, timeout_ms
+                    ));
+                }
+            }
+        }
+    }
+
     /// Handle a message from the injected page script.
     async fn handle_page_message(
         &self,
@@ -503,6 +657,11 @@ impl DebugServer {
                 user_agent,
                 cdp_enabled,
             } => {
+                if let Some(prev_id) = session_id.take() {
+                    self.page_connections.remove(&prev_id);
+                    self.cdp_buses.remove(&prev_id);
+                    self.session_manager.disconnect_session(&prev_id);
+                }
                 let session = self.session_manager.create_session(
                     url,
                     title,
@@ -637,6 +796,22 @@ impl DebugServer {
                 None
             }
 
+            ClientMessage::EvalResult { id, result } => {
+                debug!("Debug eval_result {}: {}", id, result);
+                if let Some(sid) = session_id {
+                    self.session_manager.update_activity(sid);
+                }
+                None
+            }
+
+            ClientMessage::EvalError { id, error } => {
+                debug!("Debug eval_error {}: {}", id, error);
+                if let Some(sid) = session_id {
+                    self.session_manager.update_activity(sid);
+                }
+                None
+            }
+
             ClientMessage::Ping => Some(ServerMessage::Pong),
         }
     }
@@ -726,6 +901,10 @@ fn parse_console_arg(value: serde_json::Value) -> ConsoleArg {
                                         .collect()
                                 })
                                 .unwrap_or_default(),
+                            outer_html: obj
+                                .get("outerHTML")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
                         };
                     }
                     _ => {}
@@ -1047,5 +1226,52 @@ mod tests {
         assert_eq!(requests[0].id, "req-1");
         assert_eq!(requests[0].status, Some(200));
         assert_eq!(requests[0].duration_ms, Some(42));
+    }
+
+    #[tokio::test]
+    async fn test_cswsh_and_dns_rebinding_blocked_on_json_and_devtools_ws() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let port = free_local_port().await;
+        let manager = SessionManager::new();
+        let server = DebugServer::new(Arc::clone(&manager));
+        server.start(port).await.unwrap();
+
+        // 1. /json/list must NOT emit Access-Control-Allow-Origin and must block web Origins / foreign Hosts
+        let mut s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s1.write_all(b"GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp1 = Vec::new();
+        s1.read_to_end(&mut resp1).await.unwrap();
+        let resp1_str = String::from_utf8(resp1).unwrap();
+        assert!(resp1_str.starts_with("HTTP/1.1 200 OK"));
+        assert!(!resp1_str
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"));
+
+        let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        s2.write_all(
+            b"GET /json/list HTTP/1.1\r\nHost: evil.rebind.test\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp2 = Vec::new();
+        s2.read_to_end(&mut resp2).await.unwrap();
+        assert!(String::from_utf8(resp2)
+            .unwrap()
+            .starts_with("HTTP/1.1 403 Forbidden"));
+
+        // 2. /devtools/page/{id} must reject cross-site browser Origin headers (CSWSH defense)
+        let mut req = format!("ws://127.0.0.1:{port}/devtools/page/test-session")
+            .into_client_request()
+            .unwrap();
+        req.headers_mut().insert(
+            "Origin",
+            hyper::header::HeaderValue::from_static("https://attacker.example"),
+        );
+        assert!(connect_async(req).await.is_err());
+
+        server.stop().await;
     }
 }

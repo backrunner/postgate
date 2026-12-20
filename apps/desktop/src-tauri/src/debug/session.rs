@@ -28,6 +28,8 @@ const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 /// Hard cap on concurrent sessions. If exceeded we force-evict the
 /// least-recently-active disconnected ones first.
 const MAX_SESSIONS: usize = 200;
+const MAX_ERRORS_PER_SESSION: usize = 1000;
+const MAX_NETWORK_REQUESTS: usize = 5000;
 
 /// Manages debug sessions and their data
 pub struct SessionManager {
@@ -172,6 +174,9 @@ impl SessionManager {
         self.update_activity(session_id);
 
         if let Some(mut errors) = self.page_errors.get_mut(session_id) {
+            if errors.len() >= MAX_ERRORS_PER_SESSION {
+                errors.remove(0);
+            }
             errors.push(error.clone());
         }
 
@@ -182,6 +187,19 @@ impl SessionManager {
     pub fn add_network_request(&self, request: PageNetworkRequest) {
         self.update_activity(&request.session_id);
         let id = request.id.clone();
+
+        if self.network_requests.len() >= MAX_NETWORK_REQUESTS
+            && !self.network_requests.contains_key(&id)
+        {
+            if let Some(oldest_id) = self
+                .network_requests
+                .iter()
+                .min_by_key(|entry| entry.value().timestamp)
+                .map(|entry| entry.key().clone())
+            {
+                self.network_requests.remove(&oldest_id);
+            }
+        }
 
         let _ = self
             .event_tx
@@ -233,7 +251,7 @@ impl SessionManager {
             .unwrap_or_default()
     }
 
-    /// Get all console logs across all sessions
+    /// Get all console logs across all sessions (chronological order; retains newest `limit`)
     pub fn get_all_console_logs(&self, limit: Option<usize>) -> Vec<ConsoleLog> {
         let mut all_logs: Vec<ConsoleLog> = self
             .console_logs
@@ -244,7 +262,12 @@ impl SessionManager {
         all_logs.sort_by_key(|l| l.timestamp);
 
         if let Some(limit) = limit {
-            all_logs.into_iter().rev().take(limit).collect()
+            if all_logs.len() > limit {
+                let start = all_logs.len() - limit;
+                all_logs.split_off(start)
+            } else {
+                all_logs
+            }
         } else {
             all_logs
         }

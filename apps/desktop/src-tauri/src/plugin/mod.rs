@@ -15,5 +15,6 @@ mod types;
 
 pub(crate) use manager::plugin_identity;
 pub use manager::PluginManager;
+pub use runtime::PluginCallHandle;
 pub use storage::PluginStorage;
 pub use types::*;

@@ -82,6 +82,12 @@ pub enum ConsoleArg {
     Function(String),
     #[serde(rename = "symbol")]
     Symbol(String),
+    #[serde(rename = "bigint")]
+    BigInt(String),
+    #[serde(rename = "date")]
+    Date(String),
+    #[serde(rename = "regexp")]
+    RegExp(String),
     #[serde(rename = "error")]
     Error {
         name: String,
@@ -93,11 +99,15 @@ pub enum ConsoleArg {
         tag: String,
         id: Option<String>,
         classes: Vec<String>,
+        #[serde(default, rename = "outerHTML", skip_serializing_if = "Option::is_none")]
+        outer_html: Option<String>,
     },
     #[serde(rename = "circular")]
     Circular,
     #[serde(rename = "truncated")]
     Truncated(String),
+    #[serde(rename = "unknown")]
+    Unknown(String),
 }
 
 /// Network request captured from the page
@@ -191,6 +201,16 @@ pub enum ClientMessage {
     },
     #[serde(rename = "cdp")]
     Cdp { message: serde_json::Value },
+    #[serde(rename = "eval_result")]
+    EvalResult {
+        id: String,
+        result: serde_json::Value,
+    },
+    #[serde(rename = "eval_error")]
+    EvalError {
+        id: String,
+        error: serde_json::Value,
+    },
     #[serde(rename = "ping")]
     Ping,
 }

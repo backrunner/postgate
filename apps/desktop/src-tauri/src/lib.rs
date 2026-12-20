@@ -18,7 +18,11 @@ mod rule_events;
 mod rules;
 mod state;
 mod storage;
+mod stream_index;
 mod values;
+
+pub use mcp::bridge as mcp_bridge;
+pub use mcp::discovery as mcp_discovery;
 
 use state::AppState;
 use std::sync::Arc;
@@ -97,6 +101,7 @@ pub fn run() {
             commands::proxy::get_proxy_status,
             commands::proxy::get_request_body,
             commands::proxy::get_response_body,
+            commands::proxy::get_capture_unredacted_headers,
             commands::proxy::clear_captured_data,
             commands::proxy::load_captured_history,
             commands::proxy::get_persisted_request_body,
@@ -186,6 +191,7 @@ pub fn run() {
 
     app.run(|app_handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
+            mcp::discovery::remove_session_file(false);
             let state = app_handle.state::<Arc<AppState>>().inner().clone();
             tauri::async_runtime::block_on(async move {
                 let manager = state.plugin_manager.read().await;

@@ -201,11 +201,17 @@ export const useDebugStore = create<DebugState>((set, get) => ({
   },
 
   selectSession: (sessionId) => {
-    set({ selectedSessionId: sessionId });
+    set({
+      selectedSessionId: sessionId,
+      logs: [],
+      filteredLogs: [],
+      errors: [],
+      networkRequests: [],
+    });
     if (sessionId) {
-      get().fetchLogs(sessionId);
-      get().fetchErrors(sessionId);
-      get().fetchNetworkRequests(sessionId);
+      void get().fetchLogs(sessionId);
+      void get().fetchErrors(sessionId);
+      void get().fetchNetworkRequests(sessionId);
     }
   },
 
@@ -261,10 +267,16 @@ export const useDebugStore = create<DebugState>((set, get) => ({
   removeSession: async (sessionId) => {
     try {
       await invoke("remove_debug_session", { sessionId });
-      set((state) => ({
-        sessions: state.sessions.filter((s) => s.id !== sessionId),
-        selectedSessionId: state.selectedSessionId === sessionId ? null : state.selectedSessionId,
-      }));
+      set((state) => {
+        const isSelected = state.selectedSessionId === sessionId;
+        return {
+          sessions: state.sessions.filter((s) => s.id !== sessionId),
+          selectedSessionId: isSelected ? null : state.selectedSessionId,
+          ...(isSelected
+            ? { logs: [], filteredLogs: [], errors: [], networkRequests: [] }
+            : {}),
+        };
+      });
     } catch (e) {
       set({ error: String(e) });
     }
@@ -285,6 +297,10 @@ export const useDebugStore = create<DebugState>((set, get) => ({
   },
 
   addLog: (log) => {
+    const selectedId = get().selectedSessionId;
+    if (selectedId && log.session_id !== selectedId) {
+      return;
+    }
     set((state) => {
       const logs = [...state.logs, log].slice(-1000); // Keep last 1000 logs
       return { logs };
@@ -325,36 +341,90 @@ function applyFilters(
   set({ filteredLogs: filtered });
 }
 
-// Event listener setup
+// Event listener setup (reference-counted so App.tsx and DebugPage share one set)
 let unlistenFns: UnlistenFn[] = [];
+let debugListenerRefCount = 0;
+let debugListenerSetupPromise: Promise<void> | null = null;
+let debugListenerGeneration = 0;
 
 export async function setupDebugListeners() {
-  const store = useDebugStore.getState();
+  debugListenerRefCount += 1;
+  if (unlistenFns.length > 0) {
+    return;
+  }
+  if (debugListenerSetupPromise) {
+    return debugListenerSetupPromise;
+  }
 
-  // Listen for server started
-  unlistenFns.push(
-    await listen("debug:server_started", async () => {
-      await store.fetchStatus();
-      await store.fetchSessions();
-    })
-  );
+  const setupGeneration = ++debugListenerGeneration;
+  const promise = (async () => {
+    const installed: UnlistenFn[] = [];
+    try {
+      // Listen for server started
+      installed.push(
+        await listen("debug:server_started", async () => {
+          const store = useDebugStore.getState();
+          await store.fetchStatus();
+          await store.fetchSessions();
+        })
+      );
 
-  // Listen for server stopped
-  unlistenFns.push(
-    await listen("debug:server_stopped", () => {
-      store.fetchStatus();
-    })
-  );
+      // Listen for server stopped
+      installed.push(
+        await listen("debug:server_stopped", () => {
+          void useDebugStore.getState().fetchStatus();
+        })
+      );
 
-  // Listen for new console logs (if we implement real-time updates)
-  unlistenFns.push(
-    await listen<ConsoleLog>("debug:console_log", (event) => {
-      store.addLog(event.payload);
-    })
-  );
+      // Listen for new console logs
+      installed.push(
+        await listen<ConsoleLog>("debug:console_log", (event) => {
+          useDebugStore.getState().addLog(event.payload);
+        })
+      );
+
+      // Listen for external debug mutations (MCP/CLI clear/remove/start/stop)
+      installed.push(
+        await listen("debug:changed", async () => {
+          const store = useDebugStore.getState();
+          await store.fetchStatus();
+          await store.fetchSessions();
+          const sid = useDebugStore.getState().selectedSessionId;
+          if (sid) {
+            await store.fetchLogs(sid);
+            await store.fetchErrors(sid);
+            await store.fetchNetworkRequests(sid);
+          } else {
+            await store.fetchLogs();
+          }
+        })
+      );
+
+      if (debugListenerRefCount <= 0 || setupGeneration !== debugListenerGeneration) {
+        installed.forEach((fn) => fn());
+        return;
+      }
+      unlistenFns = installed;
+    } catch (e) {
+      installed.forEach((fn) => fn());
+      throw e;
+    } finally {
+      if (setupGeneration === debugListenerGeneration) {
+        debugListenerSetupPromise = null;
+      }
+    }
+  })();
+
+  debugListenerSetupPromise = promise;
+  return promise;
 }
 
 export function cleanupDebugListeners() {
-  unlistenFns.forEach((fn) => fn());
-  unlistenFns = [];
+  debugListenerRefCount = Math.max(0, debugListenerRefCount - 1);
+  if (debugListenerRefCount === 0) {
+    debugListenerGeneration += 1;
+    unlistenFns.forEach((fn) => fn());
+    unlistenFns = [];
+    debugListenerSetupPromise = null;
+  }
 }

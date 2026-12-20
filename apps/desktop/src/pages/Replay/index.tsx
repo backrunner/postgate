@@ -131,6 +131,59 @@ export function ReplayPage() {
   const collectionTreeIsEmpty = !isLoading && !!tree &&
     tree.root_requests.length === 0 && tree.collections.length === 0;
 
+  const normalizedFilter = filter.trim().toLowerCase();
+
+  const filteredTree = useMemo(() => {
+    if (!tree) return null;
+    if (!normalizedFilter) return tree;
+
+    const matchesRequest = (req: SavedRequest) =>
+      req.name.toLowerCase().includes(normalizedFilter) ||
+      req.url.toLowerCase().includes(normalizedFilter) ||
+      req.method.toLowerCase().includes(normalizedFilter);
+
+    const filterNode = (node: CollectionNode): CollectionNode | null => {
+      const collectionMatches = node.collection.name
+        .toLowerCase()
+        .includes(normalizedFilter);
+      if (collectionMatches) {
+        return node;
+      }
+      const matchingRequests = node.requests.filter(matchesRequest);
+      const matchingChildren = node.children
+        .map(filterNode)
+        .filter((child): child is CollectionNode => child !== null);
+      if (matchingRequests.length === 0 && matchingChildren.length === 0) {
+        return null;
+      }
+      return {
+        ...node,
+        requests: matchingRequests,
+        children: matchingChildren,
+      };
+    };
+
+    return {
+      root_requests: tree.root_requests.filter(matchesRequest),
+      collections: tree.collections
+        .map(filterNode)
+        .filter((child): child is CollectionNode => child !== null),
+    };
+  }, [tree, normalizedFilter]);
+
+  const effectiveExpanded = useMemo(() => {
+    if (!normalizedFilter || !filteredTree) return expandedCollections;
+    const allIds = new Set(expandedCollections);
+    const collectIds = (nodes: CollectionNode[]) => {
+      for (const n of nodes) {
+        allIds.add(n.collection.id);
+        collectIds(n.children);
+      }
+    };
+    collectIds(filteredTree.collections);
+    return allIds;
+  }, [normalizedFilter, filteredTree, expandedCollections]);
+
   return (
     <div className="flex h-full flex-col">
       {/* Unified page header */}
@@ -203,10 +256,10 @@ export function ReplayPage() {
             <div className="flex items-center justify-center p-8">
               <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
             </div>
-          ) : tree && !collectionTreeIsEmpty ? (
+          ) : filteredTree && !collectionTreeIsEmpty ? (
             <div className="p-2 space-y-0.5">
               {/* Root requests */}
-              {tree.root_requests.map((request) => (
+              {filteredTree.root_requests.map((request) => (
                 <RequestItem
                   key={request.id}
                   request={request}
@@ -218,12 +271,12 @@ export function ReplayPage() {
               ))}
               
               {/* Collections */}
-              {tree.collections.map((node) => (
+              {filteredTree.collections.map((node) => (
                 <CollectionItem
                   key={node.collection.id}
                   node={node}
                   selectedId={selectedRequest?.id}
-                  expanded={expandedCollections}
+                  expanded={effectiveExpanded}
                   onToggle={toggleCollection}
                   onSelect={selectRequest}
                   onDelete={deleteRequest}
@@ -232,6 +285,13 @@ export function ReplayPage() {
                   onNewRequest={handleNewRequest}
                 />
               ))}
+              {normalizedFilter &&
+                filteredTree.root_requests.length === 0 &&
+                filteredTree.collections.length === 0 && (
+                  <div className="p-4 text-center text-xs text-muted-foreground">
+                    No matching requests or collections
+                  </div>
+                )}
             </div>
           ) : null}
           </ScrollArea>
@@ -1432,14 +1492,25 @@ function HistoryPanel({ history, onSelect }: HistoryPanelProps) {
                             {selectedItem.request.body.content}
                           </pre>
                         )}
+                        {selectedItem.request.body.type === "binary" && (
+                          <div className="text-xs font-mono p-3 bg-muted/30 rounded-md text-muted-foreground">
+                            [Binary file: {selectedItem.request.body.fileName || "payload"}]
+                          </div>
+                        )}
                         {"fields" in selectedItem.request.body && (
                           <div className="grid gap-1 text-xs">
-                            {selectedItem.request.body.fields.filter((f: KeyValuePair) => f.enabled).map((field: KeyValuePair, i: number) => (
-                              <div key={i} className="flex gap-2 font-mono">
-                                <span className="text-green-500">{field.key}:</span>
-                                <span className="text-muted-foreground">{field.value}</span>
-                              </div>
-                            ))}
+                            {selectedItem.request.body.fields.filter((f) => f.enabled).map((field, i) => {
+                              const isFileField = "type" in field && field.type === "file";
+                              const displayValue = isFileField
+                                ? `[File: ${(field as FormDataField).fileName || "attachment"}]`
+                                : field.value;
+                              return (
+                                <div key={i} className="flex gap-2 font-mono">
+                                  <span className="text-green-500">{field.key}:</span>
+                                  <span className="text-muted-foreground break-all">{displayValue}</span>
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

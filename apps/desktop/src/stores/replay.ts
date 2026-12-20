@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
+import { listen, UnlistenFn } from '@tauri-apps/api/event';
 
 // Types matching Rust backend
 export interface Collection {
@@ -124,6 +125,9 @@ interface ReplayState {
   
   // Import
   importFromCapture: (data: { id?: string; method: string; url: string; path: string; request_headers?: Record<string, string> }, collectionId?: string) => Promise<SavedRequest>;
+
+  // Live backend sync
+  setupEventListeners: () => Promise<UnlistenFn[]>;
 }
 
 const defaultRequest: SavedRequest = {
@@ -155,7 +159,32 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
     try {
       const tree = await invoke<CollectionTree>('get_collection_tree');
       const collections = await invoke<Collection[]>('get_collections');
-      set({ tree, collections, isLoading: false });
+      const { selectedRequest } = get();
+      if (selectedRequest) {
+        const findInNodes = (nodes: CollectionNode[]): SavedRequest | undefined => {
+          for (const node of nodes) {
+            const found = node.requests.find((r) => r.id === selectedRequest.id) ?? findInNodes(node.children);
+            if (found) return found;
+          }
+          return undefined;
+        };
+        const updated =
+          tree.root_requests.find((r) => r.id === selectedRequest.id) ??
+          findInNodes(tree.collections);
+        if (!updated) {
+          set({
+            tree,
+            collections,
+            selectedRequest: null,
+            currentRequest: { ...defaultRequest },
+            isLoading: false,
+          });
+        } else {
+          set({ tree, collections, selectedRequest: updated, isLoading: false });
+        }
+      } else {
+        set({ tree, collections, isLoading: false });
+      }
     } catch (error) {
       set({ error: String(error), isLoading: false });
     }
@@ -292,5 +321,13 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
     await get().fetchTree();
     set({ selectedRequest: request, currentRequest: { ...request } });
     return request;
+  },
+
+  setupEventListeners: async () => {
+    const unlisten = await listen('replay:changed', () => {
+      void get().fetchTree();
+      void get().fetchHistory();
+    });
+    return [unlisten];
   },
 }));

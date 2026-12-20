@@ -71,19 +71,23 @@ export function BodyPreview({ body, contentType, loading, className }: BodyPrevi
 
     if (isText || !contentType) {
       try {
-        text = new TextDecoder().decode(body);
+        const decoded = new TextDecoder('utf-8', { fatal: !isText }).decode(body);
+        const hasBinaryNullByte = !isText && body.some((byte) => byte === 0);
+        if (!hasBinaryNullByte) {
+          text = decoded;
 
-        // Only JSON-parse if under the parse budget — big JSON blobs will
-        // be shown as raw text and the Pretty tree view is skipped.
-        const jsonBudget = body.length <= JSON_PARSE_LIMIT;
-        const trimmed = text.trim();
-        const looksLikeJson = trimmed.startsWith('{') || trimmed.startsWith('[');
-        if (jsonBudget && (isJson || looksLikeJson)) {
-          try {
-            parsed = JSON.parse(text);
-            jsonParsed = true;
-          } catch {
-            // Not valid JSON
+          // Only JSON-parse if under the parse budget — big JSON blobs will
+          // be shown as raw text and the Pretty tree view is skipped.
+          const jsonBudget = body.length <= JSON_PARSE_LIMIT;
+          const trimmed = text.trim();
+          const looksLikeJson = trimmed.startsWith('{') || trimmed.startsWith('[');
+          if (jsonBudget && (isJson || looksLikeJson)) {
+            try {
+              parsed = JSON.parse(text);
+              jsonParsed = true;
+            } catch {
+              // Not valid JSON
+            }
           }
         }
       } catch {
@@ -708,7 +712,8 @@ function HtmlPreview({ html }: { html: string }) {
   return (
     <iframe
       srcDoc={srcDoc}
-      sandbox="allow-same-origin"
+      sandbox=""
+      referrerPolicy="no-referrer"
       className="w-full h-full min-h-[300px] bg-white rounded border"
       title="HTML Preview"
     />

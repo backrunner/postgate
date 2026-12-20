@@ -28,6 +28,7 @@ interface HarEntry {
       size: number;
       mimeType: string;
       text?: string;
+      encoding?: string;
     };
     redirectURL: string;
     headersSize: number;
@@ -58,6 +59,10 @@ interface Har {
   log: HarLog;
 }
 
+export interface ExportOptions {
+  includeSensitive?: boolean;
+}
+
 const REDACTED_HEADER_VALUE = '[redacted]';
 const SENSITIVE_HEADER_NAMES = new Set([
   'authorization',
@@ -85,18 +90,92 @@ function getHeader(headers: Record<string, string> | null | undefined, name: str
   return entry?.[1];
 }
 
+function decodeUtf8Strict(bytes: Uint8Array): string | null {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const normalized = base64.replace(/\s+/g, '');
+  const binary = atob(normalized);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function resolveRequestUrl(
+  request: Pick<CapturedRequest, 'url' | 'host' | 'method' | 'tlsInfo'>
+): URL {
+  const raw = request.url.trim();
+  try {
+    if (/^(https?|wss?):\/\//i.test(raw)) {
+      return new URL(raw);
+    }
+    if (raw.startsWith('//')) {
+      return new URL(`${request.tlsInfo ? 'https:' : 'http:'}${raw}`);
+    }
+    if (
+      request.method.toUpperCase() === 'CONNECT' ||
+      (!raw.startsWith('/') && (/^[a-z0-9.-]+:\d+$/i.test(raw) || /^\[[0-9a-f:]+\]:\d+$/i.test(raw)))
+    ) {
+      return new URL(`https://${raw}/`);
+    }
+    const scheme = request.tlsInfo ? 'https' : 'http';
+    const host = request.host || 'localhost';
+    const path = raw.startsWith('/') ? raw : `/${raw}`;
+    return new URL(`${scheme}://${host}${path}`);
+  } catch {
+    return new URL('http://localhost/');
+  }
+}
+
+function protocolToHarHttpVersion(protocol: CapturedRequest['protocol']): string {
+  switch (protocol) {
+    case 'http2':
+      return 'HTTP/2.0';
+    case 'quic':
+      return 'HTTP/3.0';
+    case 'http1':
+    case 'websocket':
+    case 'sse':
+    default:
+      return 'HTTP/1.1';
+  }
+}
+
 /**
  * Convert captured requests to HAR format
  */
 export function requestsToHar(
   requests: CapturedRequest[],
   requestBodies?: Map<string, Uint8Array>,
-  responseBodies?: Map<string, Uint8Array>
+  responseBodies?: Map<string, Uint8Array>,
+  options?: ExportOptions
 ): Har {
   const entries: HarEntry[] = requests.map(request => {
-    const url = new URL(request.url.startsWith('http') ? request.url : `http://${request.host}${request.url}`);
-    const safeRequestHeaders = redactHeaders(request.requestHeaders);
-    const safeResponseHeaders = request.responseHeaders ? redactHeaders(request.responseHeaders) : null;
+    const url = resolveRequestUrl(request);
+    const safeRequestHeaders = options?.includeSensitive
+      ? request.requestHeaders
+      : redactHeaders(request.requestHeaders);
+    const safeResponseHeaders = request.responseHeaders
+      ? options?.includeSensitive
+        ? request.responseHeaders
+        : redactHeaders(request.responseHeaders)
+      : null;
     
     // Parse query string
     const queryString = Array.from(url.searchParams.entries()).map(([name, value]) => ({
@@ -130,66 +209,70 @@ export function requestsToHar(
         : [];
 
     // Get body content
-    const reqBody = requestBodies?.get(request.id);
-    const resBody = responseBodies?.get(request.id);
+    const reqBody = requestBodies?.get(request.id) ?? request.requestBody ?? undefined;
+    const resBody = responseBodies?.get(request.id) ?? request.responseBody ?? undefined;
+    const httpVersion = protocolToHarHttpVersion(request.protocol);
+    const responseSize = request.responseSize ?? resBody?.length ?? 0;
+    const requestSize = request.requestSize > 0 ? request.requestSize : reqBody?.length ?? 0;
 
     const entry: HarEntry = {
       startedDateTime: new Date(request.timestamp).toISOString(),
       time: request.durationMs ?? 0,
       request: {
         method: request.method,
-        url: request.url,
-        httpVersion: request.protocol.toUpperCase().replace('HTTP', 'HTTP/'),
+        url: url.toString(),
+        httpVersion,
         cookies: requestCookies,
         headers: requestHeaders,
         queryString,
         headersSize: calculateHeadersSize(safeRequestHeaders),
-        bodySize: request.requestSize,
+        bodySize: requestSize,
       },
       response: {
         status: request.responseStatus ?? 0,
         statusText: getStatusText(request.responseStatus ?? 0),
-        httpVersion: request.protocol.toUpperCase().replace('HTTP', 'HTTP/'),
+        httpVersion,
         cookies: responseCookies,
         headers: responseHeaders,
         content: {
-          size: request.responseSize ?? 0,
-          mimeType: request.contentType || 'application/octet-stream',
+          size: responseSize,
+          mimeType: request.contentType || getHeader(safeResponseHeaders, 'content-type') || 'application/octet-stream',
         },
         redirectURL: getHeader(safeResponseHeaders, 'location') || '',
         headersSize: calculateHeadersSize(safeResponseHeaders || {}),
-        bodySize: request.responseSize ?? 0,
+        bodySize: responseSize,
       },
       cache: {},
       timings: {
         blocked: -1,
         dns: -1,
-        connect: -1,
+        connect: request.timing?.connectMs ?? -1,
         send: -1,
-        wait: request.durationMs ?? -1,
-        receive: -1,
+        wait: request.timing?.waitMs ?? request.durationMs ?? -1,
+        receive: request.timing?.receiveMs ?? -1,
         ssl: -1,
       },
     };
 
     // Add request body if available
     if (reqBody && reqBody.length > 0) {
-      try {
+      const decodedReq = decodeUtf8Strict(reqBody);
+      if (decodedReq !== null) {
         entry.request.postData = {
           mimeType: getHeader(safeRequestHeaders, 'content-type') || 'application/octet-stream',
-          text: new TextDecoder().decode(reqBody),
+          text: decodedReq,
         };
-      } catch {
-        // Binary content, skip text
       }
     }
 
-    // Add response body if available
+    // Add response body if available (UTF-8 text or base64 for binary payloads)
     if (resBody && resBody.length > 0) {
-      try {
-        entry.response.content.text = new TextDecoder().decode(resBody);
-      } catch {
-        // Binary content, skip text
+      const decodedRes = decodeUtf8Strict(resBody);
+      if (decodedRes !== null) {
+        entry.response.content.text = decodedRes;
+      } else {
+        entry.response.content.text = uint8ArrayToBase64(resBody);
+        entry.response.content.encoding = 'base64';
       }
     }
 
@@ -214,9 +297,10 @@ export function requestsToHar(
 export function exportToHar(
   requests: CapturedRequest[],
   requestBodies?: Map<string, Uint8Array>,
-  responseBodies?: Map<string, Uint8Array>
+  responseBodies?: Map<string, Uint8Array>,
+  options?: ExportOptions
 ): void {
-  const har = requestsToHar(requests, requestBodies, responseBodies);
+  const har = requestsToHar(requests, requestBodies, responseBodies, options);
   const json = JSON.stringify(har, null, 2);
   const blob = new Blob([json], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
@@ -234,21 +318,27 @@ export function exportToHar(
  */
 export function requestToCurl(
   request: CapturedRequest,
-  requestBody?: Uint8Array
+  requestBody?: Uint8Array,
+  options?: ExportOptions
 ): string {
   const parts: string[] = ['curl'];
+  const fullUrl = /^(https?|wss?):\/\//i.test(request.url)
+    ? request.url
+    : resolveRequestUrl(request).toString();
 
   // Method (if not GET)
   if (request.method !== 'GET') {
-    parts.push(`-X ${request.method}`);
+    parts.push(`-X '${escapeShell(request.method)}'`);
   }
 
   // URL
-  parts.push(`'${escapeShell(request.url)}'`);
+  parts.push(`'${escapeShell(fullUrl)}'`);
 
   // Headers
-  const safeRequestHeaders = redactHeaders(request.requestHeaders);
-  for (const [name, value] of Object.entries(safeRequestHeaders)) {
+  const effectiveHeaders = options?.includeSensitive
+    ? request.requestHeaders
+    : redactHeaders(request.requestHeaders);
+  for (const [name, value] of Object.entries(effectiveHeaders)) {
     // Skip pseudo-headers and host (curl adds it)
     if (name.startsWith(':') || name.toLowerCase() === 'host') continue;
     // Skip content-length (curl calculates it)
@@ -258,20 +348,14 @@ export function requestToCurl(
   }
 
   // Body
-  if (requestBody && requestBody.length > 0) {
-    try {
-      const text = new TextDecoder().decode(requestBody);
-      // Check if it's JSON
-      const contentType = getHeader(safeRequestHeaders, 'content-type') || '';
-      if (contentType.includes('json')) {
-        parts.push(`-d '${escapeShell(text)}'`);
-      } else if (contentType.includes('x-www-form-urlencoded')) {
-        parts.push(`--data-urlencode '${escapeShell(text)}'`);
-      } else {
-        parts.push(`-d '${escapeShell(text)}'`);
-      }
-    } catch {
-      // Binary content
+  const bodyBytes = requestBody ?? request.requestBody ?? undefined;
+  if (bodyBytes && bodyBytes.length > 0) {
+    const text = decodeUtf8Strict(bodyBytes);
+    if (text !== null) {
+      // Always use --data-raw so pre-encoded form bodies are not double-encoded
+      // and payloads starting with '@' are not treated as local file reads.
+      parts.push(`--data-raw '${escapeShell(text)}'`);
+    } else {
       parts.push('--data-binary @-');
     }
   }
@@ -288,9 +372,10 @@ export function requestToCurl(
  */
 export async function copyAsCurl(
   request: CapturedRequest,
-  requestBody?: Uint8Array
+  requestBody?: Uint8Array,
+  options?: ExportOptions
 ): Promise<void> {
-  const curl = requestToCurl(request, requestBody);
+  const curl = requestToCurl(request, requestBody, options);
   await navigator.clipboard.writeText(curl);
 }
 
@@ -299,49 +384,56 @@ export async function copyAsCurl(
  */
 export function requestToFetch(
   request: CapturedRequest,
-  requestBody?: Uint8Array
+  requestBody?: Uint8Array,
+  options?: ExportOptions
 ): string {
-  const options: string[] = [];
+  const optionsList: string[] = [];
+  const fullUrl = /^(https?|wss?):\/\//i.test(request.url)
+    ? request.url
+    : resolveRequestUrl(request).toString();
   
   // Method
-  options.push(`method: '${request.method}'`);
+  optionsList.push(`method: ${JSON.stringify(request.method)}`);
 
   // Headers
   const headers: Record<string, string> = {};
-  const safeRequestHeaders = redactHeaders(request.requestHeaders);
-  for (const [name, value] of Object.entries(safeRequestHeaders)) {
+  const effectiveHeaders = options?.includeSensitive
+    ? request.requestHeaders
+    : redactHeaders(request.requestHeaders);
+  for (const [name, value] of Object.entries(effectiveHeaders)) {
     if (name.startsWith(':') || name.toLowerCase() === 'host') continue;
     if (name.toLowerCase() === 'content-length') continue;
     headers[name] = value;
   }
   
   if (Object.keys(headers).length > 0) {
-    options.push(`headers: ${JSON.stringify(headers, null, 2).split('\n').join('\n    ')}`);
+    optionsList.push(`headers: ${JSON.stringify(headers, null, 2).split('\n').join('\n  ')}`);
   }
 
   // Body
-  if (requestBody && requestBody.length > 0) {
-    try {
-      const text = new TextDecoder().decode(requestBody);
-      const contentType = getHeader(safeRequestHeaders, 'content-type') || '';
+  const bodyBytes = requestBody ?? request.requestBody ?? undefined;
+  if (bodyBytes && bodyBytes.length > 0) {
+    const text = decodeUtf8Strict(bodyBytes);
+    if (text !== null) {
+      const contentType = getHeader(effectiveHeaders, 'content-type') || '';
       
       if (contentType.includes('json')) {
         try {
           const json = JSON.parse(text);
-          options.push(`body: JSON.stringify(${JSON.stringify(json, null, 2).split('\n').join('\n    ')})`);
+          optionsList.push(`body: JSON.stringify(${JSON.stringify(json, null, 2).split('\n').join('\n  ')})`);
         } catch {
-          options.push(`body: ${JSON.stringify(text)}`);
+          optionsList.push(`body: ${JSON.stringify(text)}`);
         }
       } else {
-        options.push(`body: ${JSON.stringify(text)}`);
+        optionsList.push(`body: ${JSON.stringify(text)}`);
       }
-    } catch {
-      options.push(`body: /* binary data */`);
+    } else {
+      optionsList.push(`body: /* binary data */ undefined`);
     }
   }
 
-  return `fetch('${request.url}', {
-  ${options.join(',\n  ')}
+  return `fetch(${JSON.stringify(fullUrl)}, {
+  ${optionsList.join(',\n  ')}
 })
   .then(response => response.json())
   .then(data => console.log(data))
@@ -461,10 +553,18 @@ export function parseHar(harContent: string): CapturedRequest[] {
       requestBody = new TextEncoder().encode(entry.request.postData.text);
     }
     
-    // Parse response body
+    // Parse response body (honoring base64 encoding for binary HAR payloads)
     let responseBody: Uint8Array | null = null;
     if (entry.response.content.text) {
-      responseBody = new TextEncoder().encode(entry.response.content.text);
+      if (entry.response.content.encoding?.toLowerCase() === 'base64') {
+        try {
+          responseBody = base64ToUint8Array(entry.response.content.text);
+        } catch {
+          responseBody = new TextEncoder().encode(entry.response.content.text);
+        }
+      } else {
+        responseBody = new TextEncoder().encode(entry.response.content.text);
+      }
     }
     
     return {
@@ -484,8 +584,8 @@ export function parseHar(harContent: string): CapturedRequest[] {
       protocol,
       tlsInfo: url.protocol === 'https:' ? { version: 'TLS 1.2', cipher: '', serverName: url.host } : null,
       contentType: entry.response.content.mimeType || null,
-      requestSize: entry.request.bodySize > 0 ? entry.request.bodySize : 0,
-      responseSize: entry.response.bodySize > 0 ? entry.response.bodySize : null,
+      requestSize: entry.request.bodySize > 0 ? entry.request.bodySize : requestBody?.length ?? 0,
+      responseSize: entry.response.bodySize > 0 ? entry.response.bodySize : responseBody?.length ?? null,
       remoteAddr: null,
     };
   });

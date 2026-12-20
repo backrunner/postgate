@@ -12,7 +12,10 @@ const toastStyles = {
 
 function PluginToast({ toast }: { toast: PluginToastItem }) {
   const clearToast = usePluginsStore((state) => state.clearToast);
-  const style = toastStyles[toast.toast_type ?? "info"];
+  const style =
+    (toast.toast_type && toast.toast_type in toastStyles
+      ? toastStyles[toast.toast_type as keyof typeof toastStyles]
+      : undefined) ?? toastStyles.info;
   const Icon = style.icon;
 
   return (

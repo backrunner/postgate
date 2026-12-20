@@ -28,6 +28,7 @@ import { useProxyStore } from "@/stores/proxy";
 import { useThemeStore } from "@/stores/theme";
 import { useUpdaterStore, type UpdateChannel } from "@/stores/updater";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   DropdownMenu,
@@ -231,8 +232,23 @@ export function SettingsPage() {
       }
     })();
 
+    const unlisteners: (() => void)[] = [];
+    void listen("cert:changed", async () => {
+      if (!isCurrent) return;
+      try {
+        const info = await invoke<CertificateInfo>("get_ca_certificate");
+        if (isCurrent) setCertInstalled(info.installed);
+      } catch {
+        // Ignore transient reload error
+      }
+    }).then((fn) => {
+      if (!isCurrent) fn();
+      else unlisteners.push(fn);
+    });
+
     return () => {
       isCurrent = false;
+      unlisteners.forEach((fn) => fn());
     };
   }, []);
 
@@ -287,11 +303,21 @@ export function SettingsPage() {
 
   useEffect(() => {
     let isCurrent = true;
+    let unlisten: (() => void) | undefined;
     queueMicrotask(() => {
       void loadSyncStatus(() => isCurrent);
     });
+    void listen("profile:changed", () => {
+      if (isCurrent) {
+        void loadSyncStatus(() => isCurrent);
+      }
+    }).then((fn) => {
+      if (!isCurrent) fn();
+      else unlisten = fn;
+    });
     return () => {
       isCurrent = false;
+      unlisten?.();
     };
   }, [loadSyncStatus]);
 

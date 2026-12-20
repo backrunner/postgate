@@ -29,6 +29,10 @@ export function TitleBar() {
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
 
+    if (!isMacOS) {
+      appWindow.setDecorations(false).catch(() => {});
+    }
+
     appWindow.isMaximized().then((m) => {
       if (!cancelled) setIsMaximized(m);
     });
@@ -159,6 +163,8 @@ export function TitleBar() {
       {/* Right side - Window controls */}
       <div className="flex items-center h-full shrink-0">
         <button
+          type="button"
+          aria-label="Minimize window"
           onClick={handleMinimize}
           tabIndex={-1}
           className="w-[46px] h-full flex items-center justify-center hover:bg-muted/80 transition-colors text-muted-foreground hover:text-foreground focus:outline-none"
@@ -166,6 +172,8 @@ export function TitleBar() {
           <Minus className="w-4 h-4" />
         </button>
         <button
+          type="button"
+          aria-label={isMaximized ? "Restore window" : "Maximize window"}
           onClick={handleMaximize}
           tabIndex={-1}
           className="w-[46px] h-full flex items-center justify-center hover:bg-muted/80 transition-colors text-muted-foreground hover:text-foreground focus:outline-none"
@@ -177,6 +185,8 @@ export function TitleBar() {
           )}
         </button>
         <button
+          type="button"
+          aria-label="Close window"
           onClick={handleClose}
           tabIndex={-1}
           className="w-[46px] h-full flex items-center justify-center hover:bg-red-500 hover:text-white transition-colors text-muted-foreground focus:outline-none"

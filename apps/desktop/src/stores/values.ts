@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { invoke } from '@tauri-apps/api/core';
+import { listen, UnlistenFn } from '@tauri-apps/api/event';
 
 export interface ValueEntry {
   name: string;
@@ -27,6 +28,7 @@ interface ValuesState {
   createValue: (name: string, content?: string) => Promise<ValueEntry>;
   renameValue: (oldName: string, newName: string) => Promise<void>;
   deleteValue: (name: string) => Promise<void>;
+  setupEventListeners: () => Promise<UnlistenFn[]>;
 }
 
 export const useValuesStore = create<ValuesState>((set, get) => ({
@@ -157,5 +159,12 @@ export const useValuesStore = create<ValuesState>((set, get) => ({
       editorContent: selectedName === name ? '' : get().editorContent,
       isDirty: selectedName === name ? false : get().isDirty,
     });
+  },
+
+  setupEventListeners: async () => {
+    const unlisten = await listen('values:changed', () => {
+      void get().loadValues();
+    });
+    return [unlisten];
   },
 }));

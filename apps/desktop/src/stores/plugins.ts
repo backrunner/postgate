@@ -268,6 +268,12 @@ export const usePluginsStore = create<PluginsState>((set, get) => ({
     });
     unlisteners.push(unlistenSystemReady);
 
+    const unlistenPluginsChanged = await listen('plugins:changed', () => {
+      void get().fetchPlugins();
+      void get().fetchPanels();
+    });
+    unlisteners.push(unlistenPluginsChanged);
+
     return unlisteners;
   },
 }));

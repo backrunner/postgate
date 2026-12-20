@@ -10,6 +10,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -31,6 +32,7 @@ interface McpStatus {
   port: number;
   endpoint: string;
   clientCount: number;
+  sessionFile?: string | null;
   error: string | null;
 }
 
@@ -54,6 +56,7 @@ interface CreatedMcpClient {
 
 interface McpClientConfig {
   endpoint: string;
+  sessionFile?: string | null;
   streamableHttpConfig: unknown;
   stdioConfig: unknown;
 }
@@ -69,23 +72,43 @@ interface McpAuditEvent {
 }
 
 const mcpScopes = [
-  { value: "proxy:read", label: "Proxy Read" },
-  { value: "proxy:control", label: "Proxy Control" },
-  { value: "rules:read", label: "Rules Read" },
-  { value: "rules:write", label: "Rules Write" },
-  { value: "values:read", label: "Values Read" },
-  { value: "values:write", label: "Values Write" },
-  { value: "capture:read", label: "Capture Read" },
-  { value: "body:read", label: "Body Read" },
-  { value: "history:delete", label: "History Delete" },
-  { value: "replay:execute", label: "Replay Execute" },
-  { value: "debug:read", label: "Debug Read" },
-  { value: "mcp:admin", label: "MCP Admin" },
+  { value: "proxy:read", label: "Proxy · Read" },
+  { value: "proxy:control", label: "Proxy · Control" },
+  { value: "rules:read", label: "Rules · Read" },
+  { value: "rules:write", label: "Rules · Write" },
+  { value: "values:read", label: "Values · Read" },
+  { value: "values:write", label: "Values · Write" },
+  { value: "capture:read", label: "Capture · Read" },
+  { value: "body:read", label: "Capture · Body Read" },
+  { value: "capture:export", label: "Capture · Export (cURL/HAR)" },
+  { value: "history:delete", label: "Capture · Clear History" },
+  { value: "replay:read", label: "Replay · Read" },
+  { value: "replay:write", label: "Replay · Write" },
+  { value: "replay:execute", label: "Replay · Execute" },
+  { value: "debug:read", label: "Debug · Read" },
+  { value: "debug:control", label: "Debug · Control" },
+  { value: "debug:eval", label: "Debug · Live CDP / Eval JS" },
+  { value: "cert:read", label: "Cert · Read" },
+  { value: "cert:write", label: "Cert · Install / Clear Cache" },
+  { value: "plugin:read", label: "Plugins · Read" },
+  { value: "plugin:write", label: "Plugins · Manage / Install" },
+  { value: "profile:read", label: "Profile · Read / Export" },
+  { value: "profile:write", label: "Profile · Import / Sync" },
+  { value: "system:read", label: "System · Capabilities / Window" },
+  { value: "mcp:admin", label: "MCP · Admin" },
 ];
 
 const defaultMcpScopes = mcpScopes
   .map((scope) => scope.value)
-  .filter((scope) => scope !== "history:delete" && scope !== "mcp:admin");
+  .filter(
+    (scope) =>
+      scope !== "history:delete" &&
+      scope !== "debug:eval" &&
+      scope !== "cert:write" &&
+      scope !== "plugin:write" &&
+      scope !== "profile:write" &&
+      scope !== "mcp:admin"
+  );
 
 export function McpAccessSection() {
   const [mcpStatus, setMcpStatus] = useState<McpStatus | null>(null);
@@ -122,11 +145,24 @@ export function McpAccessSection() {
 
   useEffect(() => {
     let isCurrent = true;
+    let unlisten: (() => void) | undefined;
     queueMicrotask(() => {
       void loadMcpAccess(() => isCurrent);
     });
+    void listen("mcp:changed", () => {
+      if (isCurrent) {
+        void loadMcpAccess(() => isCurrent);
+      }
+    }).then((fn) => {
+      if (!isCurrent) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
     return () => {
       isCurrent = false;
+      unlisten?.();
     };
   }, [loadMcpAccess]);
 
@@ -273,6 +309,40 @@ export function McpAccessSection() {
           >
             <Copy className="h-3.5 w-3.5" />
             Copy
+          </Button>
+        </SettingRow>
+
+        <SettingRow
+          icon={<ShieldCheck className="h-4 w-4" />}
+          label="Local Auto-Discovery (0600)"
+          description={
+            mcpStatus?.sessionFile
+              ? `${mcpStatus.sessionFile} — zero-config auth for postgate-cli & local agents`
+              : mcpConfig?.sessionFile
+                ? `${mcpConfig.sessionFile} (published while MCP server is running)`
+                : "Publishes owner-only ~/.postgate/session.json while running"
+          }
+        >
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-8 gap-1.5 text-xs"
+            onClick={() =>
+              handleCopyText(
+                JSON.stringify(
+                  mcpConfig?.stdioConfig ?? {
+                    command: "postgate-cli",
+                    args: ["mcp", "stdio"],
+                  },
+                  null,
+                  2
+                ),
+                "Auto-discovery stdio config"
+              )
+            }
+          >
+            <Copy className="h-3.5 w-3.5" />
+            stdio Config
           </Button>
         </SettingRow>
 
@@ -456,8 +526,32 @@ function ScopeMenu({
           </Badge>
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-56">
-        <DropdownMenuLabel className="text-xs">Allowed Tools</DropdownMenuLabel>
+      <DropdownMenuContent align="end" className="max-h-80 w-64 overflow-y-auto">
+        <DropdownMenuLabel className="flex items-center justify-between text-xs">
+          <span>Allowed Scopes</span>
+          <span className="flex gap-1.5 font-normal">
+            <button
+              type="button"
+              className="text-[10px] text-muted-foreground underline hover:text-foreground"
+              onClick={() => onChange(mcpScopes.map((s) => s.value))}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              className="text-[10px] text-muted-foreground underline hover:text-foreground"
+              onClick={() =>
+                onChange(
+                  mcpScopes
+                    .map((s) => s.value)
+                    .filter((v) => v.endsWith(":read"))
+                )
+              }
+            >
+              Read-only
+            </button>
+          </span>
+        </DropdownMenuLabel>
         <DropdownMenuSeparator />
         {mcpScopes.map((scope) => (
           <DropdownMenuCheckboxItem

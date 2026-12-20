@@ -173,45 +173,93 @@ function formatSource(rule: Rule): string {
   return source || pattern.type;
 }
 
+function summarizeBodyContent(content: unknown): string | null {
+  if (typeof content === 'string') {
+    return content.length > 30 ? content.slice(0, 30) + '...' : content;
+  }
+  if (content && typeof content === 'object') {
+    const obj = content as Record<string, unknown>;
+    if (typeof obj.value === 'string') {
+      return obj.value.length > 30 ? obj.value.slice(0, 30) + '...' : obj.value;
+    }
+    if (typeof obj.path === 'string') {
+      return obj.path;
+    }
+    if (typeof obj.name === 'string') {
+      return `{${obj.name}}`;
+    }
+  }
+  return null;
+}
+
 // Format the target (destination) from actions
 function formatTarget(actions: RuleAction[]): string | null {
   if (!actions || actions.length === 0) return null;
   
   for (const action of actions) {
-    // Host redirection
     if (action.type === 'Host' && action.target) {
       return String(action.target);
     }
-    
-    // File serving
-    if (action.type === 'File' && action.path) {
+    if (action.type === 'Proxy' && action.url) {
+      return String(action.url);
+    }
+    if (action.type === 'Pac' && action.url) {
+      return String(action.url);
+    }
+    if ((action.type === 'File' || action.type === 'RawFile' || action.type === 'Tpl') && action.path) {
       return String(action.path);
     }
-    
-    // Mock data
-    if (action.type === 'ResBody' && action.content) {
-      const content = String(action.content);
-      return content.length > 30 ? content.slice(0, 30) + '...' : content;
+    if (action.type === 'Redirect' && action.url) {
+      return `${action.status ?? 302} → ${String(action.url)}`;
     }
-    
-    // Status code
+    if (
+      action.type === 'ResponseBody' ||
+      action.type === 'RequestBody' ||
+      action.type === 'ResBody' ||
+      action.type === 'HtmlAppend' ||
+      action.type === 'HtmlPrepend' ||
+      action.type === 'HtmlBody' ||
+      action.type === 'JsAppend' ||
+      action.type === 'JsPrepend' ||
+      action.type === 'JsBody' ||
+      action.type === 'CssAppend' ||
+      action.type === 'CssPrepend' ||
+      action.type === 'CssBody'
+    ) {
+      return summarizeBodyContent(action.content);
+    }
     if (action.type === 'StatusCode' && action.code) {
       return `HTTP ${action.code}`;
     }
-    
-    // JSON body
-    if (action.type === 'JsonBody' && action.json) {
-      const json = JSON.stringify(action.json);
-      return json.length > 30 ? json.slice(0, 30) + '...' : json;
+    if ((action.type === 'Json' || action.type === 'JsonBody') && (action.value !== undefined || action.json !== undefined)) {
+      const raw = JSON.stringify(action.value ?? action.json);
+      return raw.length > 30 ? raw.slice(0, 30) + '...' : raw;
     }
-    
-    // Delay
-    if (action.type === 'Delay' && action.ms) {
-      return `${action.ms}ms`;
+    if (action.type === 'Delay') {
+      if (action.ms !== undefined) return `${action.ms}ms`;
+      const parts: string[] = [];
+      if (typeof action.request_ms === 'number') parts.push(`req ${action.request_ms}ms`);
+      if (typeof action.response_ms === 'number') parts.push(`res ${action.response_ms}ms`);
+      if (parts.length > 0) return parts.join(', ');
     }
-    
-    // Headers
-    if (action.type === 'ReqHeaders' || action.type === 'ResHeaders') {
+    if (action.type === 'Speed' && action.kbps !== undefined) {
+      return `${action.kbps} kbps`;
+    }
+    if (action.type === 'Plugin' && action.name) {
+      return `plugin://${String(action.name)}`;
+    }
+    if (action.type === 'PathReplace' && action.pattern !== undefined) {
+      return `${String(action.pattern)} → ${String(action.replacement ?? '')}`;
+    }
+    if (action.type === 'Method' && action.method) {
+      return String(action.method);
+    }
+    if (
+      action.type === 'RequestHeaders' ||
+      action.type === 'ResponseHeaders' ||
+      action.type === 'ReqHeaders' ||
+      action.type === 'ResHeaders'
+    ) {
       return 'modify headers';
     }
   }
@@ -223,21 +271,50 @@ function formatTarget(actions: RuleAction[]): string | null {
 function getMainActionType(actions: RuleAction[]): string {
   if (!actions || actions.length === 0) return 'none';
   
-  // Return the first meaningful action type
   const mainAction = actions[0];
   
-  // Map to friendly names
   const typeMap: Record<string, string> = {
-    'Host': 'proxy',
-    'File': 'file',
-    'ResBody': 'body',
-    'StatusCode': 'status',
-    'JsonBody': 'json',
-    'Delay': 'delay',
-    'ReqHeaders': 'req-hdr',
-    'ResHeaders': 'res-hdr',
-    'Log': 'log',
-    'Disable': 'disable',
+    Host: 'host',
+    Proxy: 'proxy',
+    Pac: 'pac',
+    File: 'file',
+    RawFile: 'rawfile',
+    Tpl: 'tpl',
+    ResponseBody: 'res-body',
+    RequestBody: 'req-body',
+    ResBody: 'res-body',
+    StatusCode: 'status',
+    Redirect: 'redirect',
+    Json: 'json',
+    JsonBody: 'json',
+    Delay: 'delay',
+    Speed: 'speed',
+    RequestHeaders: 'req-hdr',
+    ResponseHeaders: 'res-hdr',
+    ReqHeaders: 'req-hdr',
+    ResHeaders: 'res-hdr',
+    HtmlAppend: 'html+',
+    HtmlPrepend: '+html',
+    HtmlBody: 'html',
+    JsAppend: 'js+',
+    JsPrepend: '+js',
+    JsBody: 'js',
+    CssAppend: 'css+',
+    CssPrepend: '+css',
+    CssBody: 'css',
+    PathReplace: 'path',
+    UrlParams: 'params',
+    Method: 'method',
+    RequestCors: 'req-cors',
+    ResponseCors: 'res-cors',
+    Debug: 'debug',
+    Plugin: 'plugin',
+    Log: 'log',
+    Enable: 'enable',
+    Disable: 'disable',
+    Delete: 'delete',
+    Filter: 'filter',
+    Ignore: 'ignore',
   };
   
   return typeMap[mainAction.type] || mainAction.type.toLowerCase();

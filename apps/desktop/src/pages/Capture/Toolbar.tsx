@@ -1,4 +1,4 @@
-import { Play, Trash2, Filter, Search, X, Download, Upload, Square, Copy, Check, AlertCircle, XCircle, Activity } from "lucide-react";
+import { Play, Pause, Trash2, Filter, Search, X, Download, Upload, Square, Copy, Check, AlertCircle, XCircle, Activity } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -16,7 +16,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useCaptureStore, useRequests } from "@/stores/capture";
 import { useProxyStore } from "@/stores/proxy";
-import { useProxy } from "@/hooks/useProxy";
+import { useProxy, fetchRequestBodyBytes, fetchResponseBodyBytes } from "@/hooks/useProxy";
 import { useState, useCallback, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { exportToHar, importFromHar } from "@/lib/export";
@@ -33,6 +33,7 @@ export function Toolbar() {
   // flush (which mutates `requestMap`) would re-render the toolbar and
   // its children, compounding with the list below on busy capture.
   const isPaused = useCaptureStore((state) => state.isPaused);
+  const togglePause = useCaptureStore((state) => state.togglePause);
   const clearHistory = useCaptureStore((state) => state.clearHistory);
   const filter = useCaptureStore((state) => state.filter);
   const setFilter = useCaptureStore((state) => state.setFilter);
@@ -46,6 +47,7 @@ export function Toolbar() {
   const { startProxy, stopProxy } = useProxy();
   const [showFilters, setShowFilters] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [addresses, setAddresses] = useState<NetworkAddress[]>([]);
   const [copiedIp, setCopiedIp] = useState<string | null>(null);
 
@@ -101,6 +103,40 @@ export function Toolbar() {
     }
   }, [addRequests]);
 
+  const handleExportAllHar = useCallback(async () => {
+    if (requests.length === 0 || isExporting) return;
+    setIsExporting(true);
+    try {
+      const reqBodies = new Map<string, Uint8Array>();
+      const resBodies = new Map<string, Uint8Array>();
+      const CONCURRENCY = 16;
+      for (let i = 0; i < requests.length; i += CONCURRENCY) {
+        const batch = requests.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          batch.map(async (req) => {
+            const reqBody =
+              req.requestBody ??
+              (req.requestSize > 0 ? await fetchRequestBodyBytes(req.id) : null);
+            if (reqBody && reqBody.length > 0) {
+              reqBodies.set(req.id, reqBody);
+            }
+            const resBody =
+              req.responseBody ??
+              ((req.responseSize ?? 0) > 0 ? await fetchResponseBodyBytes(req.id) : null);
+            if (resBody && resBody.length > 0) {
+              resBodies.set(req.id, resBody);
+            }
+          })
+        );
+      }
+      exportToHar(requests, reqBodies, resBodies);
+    } catch (error) {
+      console.error("Failed to export HAR:", error);
+    } finally {
+      setIsExporting(false);
+    }
+  }, [requests, isExporting]);
+
   const hasActiveFilters =
     filter.search ||
     filter.methods.length > 0 ||
@@ -142,17 +178,39 @@ export function Toolbar() {
           size="sm"
           onClick={handleToggleProxy}
           disabled={isTransitioning}
+          title={isRunning ? "Stop proxy server" : "Start proxy server"}
           className="h-7 px-3 text-xs font-medium transition-all"
         >
           {isRunning ? (
             <>
               <Square className="mr-1.5 h-3 w-3" />
-              Pause
+              Stop
             </>
           ) : (
             <>
               <Play className="mr-1.5 h-3 w-3" />
               Start
+            </>
+          )}
+        </Button>
+
+        {/* Capture Pause/Resume (does not stop proxy listener) */}
+        <Button
+          variant={isPaused ? "secondary" : "ghost"}
+          size="sm"
+          onClick={togglePause}
+          title={isPaused ? "Resume live capture" : "Pause live capture"}
+          className="h-7 px-2.5 text-xs font-medium transition-all"
+        >
+          {isPaused ? (
+            <>
+              <Play className="mr-1.5 h-3 w-3 text-amber-500" />
+              Resume
+            </>
+          ) : (
+            <>
+              <Pause className="mr-1.5 h-3 w-3" />
+              Pause
             </>
           )}
         </Button>
@@ -292,13 +350,18 @@ export function Toolbar() {
         {/* Export */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-xs text-muted-foreground" disabled={requests.length === 0}>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 gap-1.5 text-xs text-muted-foreground"
+              disabled={requests.length === 0 || isExporting}
+            >
               <Download className="h-3.5 w-3.5" />
-              Export
+              {isExporting ? "Exporting..." : "Export"}
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            <DropdownMenuItem onClick={() => exportToHar(requests)} className="text-xs">
+            <DropdownMenuItem onClick={() => void handleExportAllHar()} className="text-xs">
               Export all as HAR ({requests.length})
             </DropdownMenuItem>
           </DropdownMenuContent>

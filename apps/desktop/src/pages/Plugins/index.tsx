@@ -377,6 +377,18 @@ function PluginPanels({
   );
 }
 
+function getAllowedPluginIframeUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function PluginPanelFrame({ panel }: { panel: PluginPanel }) {
   const commonProps = {
     title: panel.title,
@@ -385,11 +397,20 @@ function PluginPanelFrame({ panel }: { panel: PluginPanel }) {
     className: "h-full w-full border-0 bg-background",
   };
 
-  return panel.content.type === "html" ? (
-    <iframe {...commonProps} srcDoc={panel.content.html} />
-  ) : (
-    <iframe {...commonProps} src={panel.content.url} />
-  );
+  if (panel.content.type === "html") {
+    return <iframe {...commonProps} srcDoc={panel.content.html} />;
+  }
+
+  const safeUrl = getAllowedPluginIframeUrl(panel.content.url);
+  if (!safeUrl) {
+    return (
+      <div className="flex h-full w-full items-center justify-center p-4 text-xs text-destructive">
+        Blocked unsafe plugin panel URL (only http:// and https:// are permitted).
+      </div>
+    );
+  }
+
+  return <iframe {...commonProps} src={safeUrl} />;
 }
 
 interface PluginCardProps {

@@ -2,7 +2,7 @@ import { useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import { useProxyStore } from "@/stores/proxy";
-import { useCaptureStore, CapturedRequest, Protocol } from "@/stores/capture";
+import { useCaptureStore, CapturedRequest, Protocol, RequestTiming } from "@/stores/capture";
 import { useStreamStore, StreamDirection, StreamMessageType } from "@/stores/stream";
 
 export interface ProxyConfig {
@@ -17,6 +17,13 @@ export interface ProxyStatusResponse {
   status: "stopped" | "starting" | "running" | "stopping" | "error";
   port: number;
   error: string | null;
+  config?: ProxyConfig | null;
+  persistenceEnabled?: boolean;
+}
+
+interface ClearCaptureEventPayload {
+  scope: "memory" | "all" | "before";
+  beforeTimestamp?: number;
 }
 
 interface RequestEventData {
@@ -38,6 +45,7 @@ interface RequestEventData {
   error?: string;
   tlsVersion?: string;
   remoteAddr?: string;
+  timing?: RequestTiming | null;
 }
 
 interface RequestEvent {
@@ -118,42 +126,99 @@ function installProxyListeners(): Promise<void> {
         const { id, eventType, data } = payload;
 
         if (eventType === "started") {
-          const request: CapturedRequest = {
-            id: data.id,
-            timestamp: data.timestamp,
-            method: data.method,
-            url: data.url,
-            host: data.host,
-            path: data.path,
-            requestHeaders: data.requestHeaders || {},
-            requestBody: null,
-            responseStatus: null,
-            responseHeaders: null,
-            responseBody: null,
-            durationMs: null,
-            matchedRules: data.matchedRules || [],
-            protocol: mapProtocol(data.protocol),
-            tlsInfo: data.tlsVersion
-              ? { version: data.tlsVersion, cipher: "", serverName: data.host }
-              : null,
-            contentType: data.contentType || null,
-            requestSize: data.requestSize,
-            responseSize: null,
-            remoteAddr: data.remoteAddr || null,
-          };
-          queueRequest(request);
+          const mappedProtocol = mapProtocol(data.protocol);
+          const storeState = useCaptureStore.getState();
+          const existsInStore =
+            storeState.requestMap.has(id) ||
+            storeState._pendingRequests.some((r) => r.id === id);
+
+          if (existsInStore) {
+            queueUpdate(id, {
+              protocol: mappedProtocol,
+              ...(data.responseStatus != null ? { responseStatus: data.responseStatus } : {}),
+              ...(data.responseHeaders ? { responseHeaders: data.responseHeaders } : {}),
+              ...(data.contentType ? { contentType: data.contentType } : {}),
+              ...(data.matchedRules?.length ? { matchedRules: data.matchedRules } : {}),
+              ...(data.durationMs != null ? { durationMs: data.durationMs } : {}),
+              ...(data.responseSize != null ? { responseSize: data.responseSize } : {}),
+              ...(data.timing ? { timing: data.timing } : {}),
+            });
+          } else {
+            const request: CapturedRequest = {
+              id: data.id,
+              timestamp: data.timestamp,
+              method: data.method,
+              url: data.url,
+              host: data.host,
+              path: data.path,
+              requestHeaders: data.requestHeaders || {},
+              requestBody: null,
+              responseStatus: data.responseStatus ?? null,
+              responseHeaders: data.responseHeaders ?? null,
+              responseBody: null,
+              durationMs: data.durationMs ?? null,
+              matchedRules: data.matchedRules || [],
+              protocol: mappedProtocol,
+              tlsInfo: data.tlsVersion
+                ? { version: data.tlsVersion, cipher: "", serverName: data.host }
+                : null,
+              contentType: data.contentType || null,
+              requestSize: data.requestSize,
+              responseSize: data.responseSize ?? null,
+              remoteAddr: data.remoteAddr || null,
+              ...(data.timing ? { timing: data.timing } : {}),
+            };
+            queueRequest(request);
+          }
         } else if (
           eventType === "completed" ||
           eventType === "response_received"
         ) {
-          queueUpdate(id, {
-            responseStatus: data.responseStatus,
-            responseHeaders: data.responseHeaders,
-            durationMs: data.durationMs,
-            matchedRules: data.matchedRules || [],
-            contentType: data.contentType,
-            responseSize: data.responseSize,
-          });
+          const mappedProtocol = mapProtocol(data.protocol);
+          const storeState = useCaptureStore.getState();
+          const existsInStore =
+            storeState.requestMap.has(id) ||
+            storeState._pendingRequests.some((r) => r.id === id);
+
+          if (!existsInStore) {
+            queueRequest({
+              id: data.id,
+              timestamp: data.timestamp,
+              method: data.method,
+              url: data.url,
+              host: data.host,
+              path: data.path,
+              requestHeaders: data.requestHeaders || {},
+              requestBody: null,
+              responseStatus: data.responseStatus ?? null,
+              responseHeaders: data.responseHeaders ?? null,
+              responseBody: null,
+              durationMs: data.durationMs ?? null,
+              matchedRules: data.matchedRules || [],
+              protocol: mappedProtocol,
+              tlsInfo: data.tlsVersion
+                ? { version: data.tlsVersion, cipher: "", serverName: data.host }
+                : null,
+              contentType: data.contentType || null,
+              requestSize: data.requestSize,
+              responseSize: data.responseSize ?? null,
+              remoteAddr: data.remoteAddr || null,
+              ...(data.timing ? { timing: data.timing } : {}),
+            });
+          } else {
+            queueUpdate(id, {
+              ...(mappedProtocol === "sse" || mappedProtocol === "websocket"
+                ? { protocol: mappedProtocol }
+                : {}),
+              responseStatus: data.responseStatus,
+              responseHeaders: data.responseHeaders,
+              durationMs: data.durationMs,
+              matchedRules: data.matchedRules || [],
+              contentType: data.contentType,
+              responseSize: data.responseSize,
+              ...(data.timing ? { timing: data.timing } : {}),
+            });
+          }
         } else if (eventType === "error") {
           const storeState = useCaptureStore.getState();
           const existsInStore =
@@ -182,6 +247,7 @@ function installProxyListeners(): Promise<void> {
               requestSize: data.requestSize,
               responseSize: data.responseSize ?? null,
               remoteAddr: data.remoteAddr || null,
+              timing: data.timing ?? null,
             });
           } else {
             queueUpdate(id, {
@@ -191,6 +257,7 @@ function installProxyListeners(): Promise<void> {
               ...(data.matchedRules?.length ? { matchedRules: data.matchedRules } : {}),
               ...(data.contentType ? { contentType: data.contentType } : {}),
               ...(data.responseSize != null ? { responseSize: data.responseSize } : {}),
+              ...(data.timing ? { timing: data.timing } : {}),
             });
           }
         }
@@ -250,6 +317,37 @@ function installProxyListeners(): Promise<void> {
             });
           }
         )
+      );
+
+      // Keep proxy status/config in sync when started or stopped externally (e.g. MCP/CLI)
+      unlisteners.push(
+        await listen<ProxyStatusResponse>("proxy:status_changed", (event) => {
+          const payload = event.payload;
+          const proxyStore = useProxyStore.getState();
+          proxyStore.setStatus(payload.status);
+          proxyStore.setError(payload.error ?? null);
+          if (payload.config) {
+            proxyStore.setConfig(payload.config);
+          } else if (payload.port > 0) {
+            proxyStore.setConfig({ port: payload.port });
+          }
+        })
+      );
+
+      // Keep captured list & streams in sync when cleared externally (e.g. MCP/CLI)
+      unlisteners.push(
+        await listen<ClearCaptureEventPayload>("capture:cleared", (event) => {
+          const { scope, beforeTimestamp } = event.payload;
+          if (scope === "memory") {
+            useCaptureStore.getState().clearRequests();
+            useStreamStore.getState().clearAllConnections();
+          } else if (scope === "all") {
+            useCaptureStore.getState().resetAllCaptures();
+            useStreamStore.getState().clearAllConnections();
+          } else if (scope === "before" && typeof beforeTimestamp === "number") {
+            useCaptureStore.getState().clearRequestsBefore(beforeTimestamp);
+          }
+        })
       );
 
       _listenersInstalled = true;
@@ -509,4 +607,46 @@ export function useRequestBody(requestId: string | null) {
   }, [requestId]);
 
   return { getRequestBody, getResponseBody };
+}
+
+export interface UnredactedCaptureHeaders {
+  requestHeaders: Record<string, string>;
+  responseHeaders: Record<string, string> | null;
+}
+
+export async function fetchUnredactedCaptureHeaders(
+  requestId: string
+): Promise<UnredactedCaptureHeaders | null> {
+  try {
+    return await invoke<UnredactedCaptureHeaders | null>(
+      "get_capture_unredacted_headers",
+      { id: requestId }
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchRequestBodyBytes(requestId: string): Promise<Uint8Array | null> {
+  try {
+    let body = await invoke<number[] | null>("get_request_body", { id: requestId });
+    if (!body) {
+      body = await invoke<number[] | null>("get_persisted_request_body", { id: requestId });
+    }
+    return body ? new Uint8Array(body) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchResponseBodyBytes(requestId: string): Promise<Uint8Array | null> {
+  try {
+    let body = await invoke<number[] | null>("get_response_body", { id: requestId });
+    if (!body) {
+      body = await invoke<number[] | null>("get_persisted_response_body", { id: requestId });
+    }
+    return body ? new Uint8Array(body) : null;
+  } catch {
+    return null;
+  }
 }

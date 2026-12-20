@@ -5,6 +5,9 @@ import { PluginToastViewport } from "@/components/plugins/PluginToastViewport";
 import { useThemeStore } from "@/stores/theme";
 import { usePluginsStore } from "@/stores/plugins";
 import { useRulesStore } from "@/stores/rules";
+import { useValuesStore } from "@/stores/values";
+import { useReplayStore } from "@/stores/replay";
+import { setupDebugListeners, cleanupDebugListeners } from "@/stores/debug";
 import { initUpdaterSettings } from "@/stores/updater";
 
 // 路由懒加载
@@ -30,6 +33,8 @@ function App() {
   const setupPluginEventListeners = usePluginsStore((state) => state.setupEventListeners);
   const fetchPluginPanels = usePluginsStore((state) => state.fetchPanels);
   const setupRuleEventListeners = useRulesStore((state) => state.setupEventListeners);
+  const setupValueEventListeners = useValuesStore((state) => state.setupEventListeners);
+  const setupReplayEventListeners = useReplayStore((state) => state.setupEventListeners);
 
   useEffect(() => {
     const root = window.document.documentElement;
@@ -89,23 +94,33 @@ function App() {
     let cancelled = false;
     let unlisteners: (() => void)[] = [];
 
-    setupRuleEventListeners()
-      .then((listeners) => {
+    Promise.all([
+      setupRuleEventListeners(),
+      setupValueEventListeners(),
+      setupReplayEventListeners(),
+    ])
+      .then((groups) => {
+        const all = groups.flat();
         if (cancelled) {
-          listeners.forEach((unlisten) => unlisten());
+          all.forEach((unlisten) => unlisten());
           return;
         }
-        unlisteners = listeners;
+        unlisteners = all;
       })
       .catch((error) => {
-        console.error('Failed to setup rule event listeners:', error);
+        console.error('Failed to setup live domain sync listeners:', error);
       });
+
+    void setupDebugListeners().catch((error) => {
+      console.error('Failed to setup debug event listeners:', error);
+    });
 
     return () => {
       cancelled = true;
       unlisteners.forEach((unlisten) => unlisten());
+      cleanupDebugListeners();
     };
-  }, [setupRuleEventListeners]);
+  }, [setupRuleEventListeners, setupValueEventListeners, setupReplayEventListeners]);
 
   return (
     <>

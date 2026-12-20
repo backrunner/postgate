@@ -3,6 +3,8 @@ import { cn, formatDuration } from '@/lib/utils';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
 export interface TimingData {
+  // Rule evaluation
+  ruleMatch?: number;
   // Connection timing
   dns?: number;
   connect?: number;
@@ -14,6 +16,7 @@ export interface TimingData {
   receive?: number;
   // Total
   total: number;
+  connectionReused?: boolean | null;
 }
 
 interface TimingWaterfallProps {
@@ -22,9 +25,10 @@ interface TimingWaterfallProps {
 }
 
 const TIMING_PHASES = [
+  { key: 'ruleMatch', label: 'Rules', color: 'bg-amber-500', description: 'Proxy rule evaluation time' },
   { key: 'blocked', label: 'Blocked', color: 'bg-zinc-400', description: 'Time spent in queue' },
   { key: 'dns', label: 'DNS', color: 'bg-cyan-500', description: 'DNS resolution time' },
-  { key: 'connect', label: 'Connect', color: 'bg-orange-500', description: 'TCP connection time' },
+  { key: 'connect', label: 'Connect', color: 'bg-orange-500', description: 'TCP + TLS upstream connect time' },
   { key: 'tls', label: 'TLS', color: 'bg-purple-500', description: 'TLS handshake time' },
   { key: 'send', label: 'Send', color: 'bg-emerald-500', description: 'Request send time' },
   { key: 'wait', label: 'Wait', color: 'bg-sky-500', description: 'Time to first byte (TTFB)' },
@@ -55,7 +59,19 @@ export function TimingWaterfall({ timing, className }: TimingWaterfallProps) {
       {/* Waterfall bar */}
       <div className="space-y-2">
         <div className="flex items-center justify-between text-xs text-muted-foreground">
-          <span>0ms</span>
+          <div className="flex items-center gap-2">
+            <span>0ms</span>
+            {timing.connectionReused === true && (
+              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+                Pooled Connection Reused
+              </span>
+            )}
+            {timing.connectionReused === false && (
+              <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                New Upstream Connection
+              </span>
+            )}
+          </div>
           <span>{formatDuration(timing.total)}</span>
         </div>
         <div className="relative h-8 bg-muted/50 rounded overflow-hidden">

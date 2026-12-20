@@ -10,6 +10,15 @@ export interface TlsInfo {
   serverName: string;
 }
 
+export interface RequestTiming {
+  ruleMatchMs?: number | null;
+  connectMs?: number | null;
+  waitMs?: number | null;
+  receiveMs?: number | null;
+  totalMs?: number | null;
+  connectionReused?: boolean | null;
+}
+
 export interface CapturedRequest {
   id: string;
   timestamp: number;
@@ -30,6 +39,7 @@ export interface CapturedRequest {
   requestSize: number;
   responseSize: number | null;
   remoteAddr: string | null;
+  timing?: RequestTiming | null;
 }
 
 export interface FilterOptions {
@@ -95,6 +105,8 @@ interface CaptureState {
   setSelected: (idOrFn: string | null | ((prev: string | null) => string | null)) => void;
   togglePause: () => void;
   clearRequests: () => void;
+  clearRequestsBefore: (beforeTimestamp: number) => void;
+  resetAllCaptures: () => void;
   setFilter: (filter: Partial<FilterOptions>) => void;
   resetFilter: () => void;
   // Helper to get requests as array (computed from map + ids)
@@ -124,6 +136,7 @@ const defaultFilter: FilterOptions = {
 const FLUSH_DELAY_MS = 16;
 const PENDING_UPDATE_MULTIPLIER = 2;
 const PENDING_REQUEST_TRIM_BATCH = 1000;
+let _historyClearGeneration = 0;
 
 function trimPendingRequests(
   requests: CapturedRequest[],
@@ -379,9 +392,23 @@ export const useCaptureStore = create<CaptureState>()((set, get) => ({
         const sortedRequests = pendingRequests.sort((a, b) => b.timestamp - a.timestamp);
         
         for (const request of sortedRequests) {
-          if (!newMap.has(request.id)) {
+          const existing = newMap.get(request.id);
+          if (!existing) {
             newMap.set(request.id, request);
             addedIds.push(request.id);
+          } else {
+            // Merge late/upgraded Started events (e.g. HTTP -> SSE upgrade) without losing existing fields
+            newMap.set(request.id, {
+              ...existing,
+              protocol: request.protocol !== "http1" ? request.protocol : existing.protocol,
+              responseStatus: request.responseStatus ?? existing.responseStatus,
+              responseHeaders: request.responseHeaders ?? existing.responseHeaders,
+              contentType: request.contentType ?? existing.contentType,
+              matchedRules: request.matchedRules.length > 0 ? request.matchedRules : existing.matchedRules,
+              durationMs: request.durationMs ?? existing.durationMs,
+              responseSize: request.responseSize ?? existing.responseSize,
+              timing: request.timing ?? existing.timing,
+            });
           }
         }
       }
@@ -423,6 +450,7 @@ export const useCaptureStore = create<CaptureState>()((set, get) => ({
 
   clearRequests: () =>
     set((state) => {
+      _historyClearGeneration += 1;
       // Also cancel any in-flight batched work — otherwise queued requests
       // from before the clear will sneak back in on the next flush tick.
       if (state._flushTimer) {
@@ -434,6 +462,45 @@ export const useCaptureStore = create<CaptureState>()((set, get) => ({
         requestMap: new Map(),
         requestIds: [],
         selectedId: null,
+        _flushTimer: null,
+      };
+    }),
+
+  clearRequestsBefore: (beforeTimestamp) =>
+    set((state) => {
+      const newMap = new Map(state.requestMap);
+      const newIds: string[] = [];
+      let selectedId = state.selectedId;
+      for (const id of state.requestIds) {
+        const item = newMap.get(id);
+        if (item && item.timestamp < beforeTimestamp) {
+          newMap.delete(id);
+          if (selectedId === id) selectedId = null;
+        } else {
+          newIds.push(id);
+        }
+      }
+      return {
+        requestMap: newMap,
+        requestIds: newIds,
+        selectedId,
+      };
+    }),
+
+  resetAllCaptures: () =>
+    set((state) => {
+      _historyClearGeneration += 1;
+      if (state._flushTimer) {
+        clearTimeout(state._flushTimer);
+      }
+      state._pendingRequests.length = 0;
+      state._pendingUpdates.clear();
+      return {
+        requestMap: new Map(),
+        requestIds: [],
+        selectedId: null,
+        historyLoaded: false,
+        historyTotal: 0,
         _flushTimer: null,
       };
     }),
@@ -454,6 +521,7 @@ export const useCaptureStore = create<CaptureState>()((set, get) => ({
     const state = get();
     if (state.isLoadingHistory || state.historyLoaded) return;
 
+    const loadGeneration = _historyClearGeneration;
     set({ isLoadingHistory: true });
 
     try {
@@ -462,6 +530,11 @@ export const useCaptureStore = create<CaptureState>()((set, get) => ({
         "load_captured_history",
         { page: 1, pageSize: 500 }
       );
+
+      if (loadGeneration !== _historyClearGeneration) {
+        set({ isLoadingHistory: false });
+        return;
+      }
 
       const requests = result.items.map(convertStoredToCaptured);
 
@@ -501,8 +574,10 @@ export const useCaptureStore = create<CaptureState>()((set, get) => ({
   },
 
   clearHistory: async () => {
+    _historyClearGeneration += 1;
     try {
       await invoke("clear_captured_history");
+      _historyClearGeneration += 1;
       set((state) => {
         if (state._flushTimer) {
           clearTimeout(state._flushTimer);

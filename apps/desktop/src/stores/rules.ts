@@ -92,6 +92,8 @@ interface RulesState {
   discardChanges: () => void;
 }
 
+let _parseRequestSeq = 0;
+
 export const useRulesStore = create<RulesState>((set, get) => ({
   groups: [],
   selectedGroupId: null,
@@ -106,7 +108,27 @@ export const useRulesStore = create<RulesState>((set, get) => ({
     set({ isLoading: true, error: null });
     try {
       const groups = await invoke<RuleGroup[]>('get_rule_groups');
-      set({ groups, isLoading: false });
+      const { selectedGroupId, isDirty } = get();
+      if (selectedGroupId) {
+        const match = groups.find((g) => g.id === selectedGroupId);
+        if (!match) {
+          set({
+            groups,
+            isLoading: false,
+            selectedGroupId: null,
+            editorContent: '',
+            parseResult: null,
+            isDirty: false,
+          });
+        } else if (!isDirty && match.rawContent !== get().editorContent) {
+          set({ groups, isLoading: false, editorContent: match.rawContent });
+          void get().parseContent(match.rawContent);
+        } else {
+          set({ groups, isLoading: false });
+        }
+      } else {
+        set({ groups, isLoading: false });
+      }
       // Sync debug server with rules on initial load
       useDebugStore.getState().syncWithRules();
     } catch (e) {
@@ -173,8 +195,11 @@ export const useRulesStore = create<RulesState>((set, get) => ({
     const unlistenRuleGroupsChanged = await listen('rules:groups_changed', async () => {
       await get().loadGroups();
     });
+    const unlistenExternalFilesChanged = await listen('rules-external-files-changed', async () => {
+      await get().loadGroups();
+    });
 
-    return [unlistenRuleGroupsChanged];
+    return [unlistenRuleGroupsChanged, unlistenExternalFilesChanged];
   },
   
   selectGroup: (id: string | null) => {
@@ -185,6 +210,7 @@ export const useRulesStore = create<RulesState>((set, get) => ({
       console.warn('Unsaved changes will be lost');
     }
     
+    _parseRequestSeq += 1;
     const group = groups.find(g => g.id === id);
     set({
       selectedGroupId: id,
@@ -194,8 +220,8 @@ export const useRulesStore = create<RulesState>((set, get) => ({
     });
     
     // Parse the content
-    if (group?.rawContent) {
-      get().parseContent(group.rawContent);
+    if (group?.rawContent !== undefined) {
+      void get().parseContent(group.rawContent);
     }
   },
   
@@ -207,18 +233,23 @@ export const useRulesStore = create<RulesState>((set, get) => ({
   },
   
   parseContent: async (content: string) => {
+    const seq = ++_parseRequestSeq;
     try {
       const result = await invoke<ParseResult>('parse_rules', { content });
-      set({ parseResult: result });
+      if (seq === _parseRequestSeq && get().editorContent === content) {
+        set({ parseResult: result });
+      }
       return result;
     } catch (e) {
       const errorResult: ParseResult = {
         success: false,
         rules: [],
-        errors: [{ line: 0, message: String(e), content: '' }],
+        errors: [{ line: 1, message: String(e), content: '' }],
         warnings: [],
       };
-      set({ parseResult: errorResult });
+      if (seq === _parseRequestSeq && get().editorContent === content) {
+        set({ parseResult: errorResult });
+      }
       return errorResult;
     }
   },
@@ -230,21 +261,27 @@ export const useRulesStore = create<RulesState>((set, get) => ({
     const group = groups.find(g => g.id === selectedGroupId);
     if (!group) return;
     
+    const savedGroupId = selectedGroupId;
+    const savedContent = editorContent;
     const updatedGroup: RuleGroup = {
       ...group,
-      rawContent: editorContent,
+      rawContent: savedContent,
       rules: parseResult?.rules || [],
       updatedAt: Date.now(),
     };
     
     await invoke('save_rule_group', { group: updatedGroup });
     await get().loadGroups();
-    set({ isDirty: false });
+    const current = get();
+    if (current.selectedGroupId === savedGroupId) {
+      set({ isDirty: current.editorContent !== savedContent });
+    }
     // Sync debug server with rule changes
     useDebugStore.getState().syncWithRules();
   },
   
   discardChanges: () => {
+    _parseRequestSeq += 1;
     const { selectedGroupId, groups } = get();
     const group = groups.find(g => g.id === selectedGroupId);
     set({
@@ -252,8 +289,8 @@ export const useRulesStore = create<RulesState>((set, get) => ({
       isDirty: false,
     });
     
-    if (group?.rawContent) {
-      get().parseContent(group.rawContent);
+    if (group?.rawContent !== undefined) {
+      void get().parseContent(group.rawContent);
     }
   },
 }));

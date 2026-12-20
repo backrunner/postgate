@@ -19,22 +19,32 @@ interface RuleEditorProps {
 function applyDecorations(
   editorInstance: editor.IStandaloneCodeEditor,
   monacoInstance: Monaco,
+  collectionRef: React.MutableRefObject<editor.IEditorDecorationsCollection | null>,
   errors: { line: number; message: string }[]
 ) {
-  const decorations = errors.map(error => ({
-    range: new monacoInstance.Range(error.line, 1, error.line, 1),
-    options: {
-      isWholeLine: true,
-      className: 'bg-red-500/10',
-      glyphMarginClassName: 'bg-red-500 rounded-full',
-      glyphMarginHoverMessage: { value: error.message },
-      overviewRuler: {
-        color: '#ef4444',
-        position: monacoInstance.editor.OverviewRulerLane.Right,
+  const model = editorInstance.getModel();
+  const maxLine = model ? Math.max(1, model.getLineCount()) : Number.MAX_SAFE_INTEGER;
+  const decorations = errors.map(error => {
+    const line = Math.min(Math.max(1, error.line || 1), maxLine);
+    return {
+      range: new monacoInstance.Range(line, 1, line, 1),
+      options: {
+        isWholeLine: true,
+        className: 'bg-red-500/10',
+        glyphMarginClassName: 'bg-red-500 rounded-full',
+        glyphMarginHoverMessage: { value: error.message },
+        overviewRuler: {
+          color: '#ef4444',
+          position: monacoInstance.editor.OverviewRulerLane.Right,
+        },
       },
-    },
-  }));
-  editorInstance.createDecorationsCollection(decorations);
+    };
+  });
+  if (!collectionRef.current) {
+    collectionRef.current = editorInstance.createDecorationsCollection(decorations);
+  } else {
+    collectionRef.current.set(decorations);
+  }
 }
 
 export function RuleEditor({ className }: RuleEditorProps) {
@@ -42,6 +52,7 @@ export function RuleEditor({ className }: RuleEditorProps) {
   const { editorContent, setEditorContent, parseContent, parseResult, saveCurrentGroup, isDirty } = useRulesStore();
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
   const monacoRef = useRef<Monaco | null>(null);
+  const decorationsCollectionRef = useRef<editor.IEditorDecorationsCollection | null>(null);
   const parseTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Keep a live handle on isDirty + save fn so Monaco's addCommand closure
@@ -185,7 +196,9 @@ export function RuleEditor({ className }: RuleEditorProps) {
     
     // Set initial decorations based on parse result
     if (parseResult) {
-      applyDecorations(editor, monaco, parseResult.errors);
+      applyDecorations(editor, monaco, decorationsCollectionRef, parseResult.errors);
+    } else {
+      decorationsCollectionRef.current?.clear();
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -208,8 +221,12 @@ export function RuleEditor({ className }: RuleEditorProps) {
 
   // Update decorations when parse result changes
   useEffect(() => {
-    if (editorRef.current && monacoRef.current && parseResult) {
-      applyDecorations(editorRef.current, monacoRef.current, parseResult.errors);
+    if (editorRef.current && monacoRef.current) {
+      if (parseResult) {
+        applyDecorations(editorRef.current, monacoRef.current, decorationsCollectionRef, parseResult.errors);
+      } else {
+        decorationsCollectionRef.current?.clear();
+      }
     }
   }, [parseResult]);
 
@@ -226,6 +243,8 @@ export function RuleEditor({ className }: RuleEditorProps) {
       }
       // Dispose model first so the editor's internal dispose doesn't try
       // to re-tokenize during teardown, then the editor itself.
+      decorationsCollectionRef.current?.clear();
+      decorationsCollectionRef.current = null;
       const editorInstance = editorRef.current;
       if (editorInstance) {
         try {

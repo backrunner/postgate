@@ -46,6 +46,7 @@ interface CheckForUpdatesOptions {
 }
 
 let updaterInitialized = false;
+let _updateCheckSeq = 0;
 
 const AUTO_CHECK_KEY = "postgate:autoCheckUpdates";
 const AUTO_DOWNLOAD_KEY = "postgate:autoDownloadUpdates";
@@ -121,6 +122,7 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       return get().updateAvailable;
     }
 
+    const seq = ++_updateCheckSeq;
     const channel = get().channel;
     set((state) => ({
       isChecking: true,
@@ -129,9 +131,8 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
 
     try {
       const update = await invoke<UpdateInfo | null>("check_for_update", { channel });
-      if (get().channel !== channel) {
+      if (seq !== _updateCheckSeq || get().channel !== channel) {
         await invoke("clear_pending_update").catch(() => undefined);
-        set({ isChecking: false });
         return false;
       }
 
@@ -166,6 +167,9 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
       });
       return false;
     } catch (error) {
+      if (seq !== _updateCheckSeq || get().channel !== channel) {
+        return false;
+      }
       set((state) => ({
         error: silent ? state.error : String(error),
         isChecking: false,
@@ -243,6 +247,7 @@ export const useUpdaterStore = create<UpdaterState>((set, get) => ({
 
   setChannel: async (channel) => {
     if (channel === get().channel) return;
+    _updateCheckSeq += 1;
     localStorage.setItem(UPDATE_CHANNEL_KEY, channel);
     set({
       ...emptyUpdateState(channel),

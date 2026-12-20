@@ -12,14 +12,14 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { X, Copy, Send, FileCode, Download, Terminal, Code, Radio, ArrowDown, ArrowUp, Zap } from "lucide-react";
+import { X, Copy, Send, FileCode, Download, Terminal, Code, Radio, ArrowDown, ArrowUp, Zap, Eye, EyeOff } from "lucide-react";
 import { useCaptureStore } from "@/stores/capture";
 import { useReplayStore } from "@/stores/replay";
-import { useRequestBody } from "@/hooks/useProxy";
+import { useRequestBody, fetchUnredactedCaptureHeaders, type UnredactedCaptureHeaders } from "@/hooks/useProxy";
 import { BodyPreview } from "@/components/capture/BodyPreview";
 import { MatchedRulesDisplay } from "@/components/capture/MatchedRulesDisplay";
 import { CookieDisplay } from "@/components/capture/CookieDisplay";
-import { SimpleTimingDisplay } from "@/components/capture/TimingWaterfall";
+import { SimpleTimingDisplay, TimingWaterfall } from "@/components/capture/TimingWaterfall";
 import { copyAsCurl, requestToFetch, exportToHar } from "@/lib/export";
 import {
   cn,
@@ -54,8 +54,38 @@ export function RequestDetail({ request }: RequestDetailProps) {
   const [loadingRequest, setLoadingRequest] = useState(false);
   const [loadingResponse, setLoadingResponse] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<string>(
+    isStreamRequest ? "stream" : "overview"
+  );
+  const [showSensitive, setShowSensitive] = useState(false);
+  const [unredactedEntry, setUnredactedEntry] = useState<{
+    id: string;
+    headers: UnredactedCaptureHeaders;
+  } | null>(null);
+  const unredactedHeaders =
+    unredactedEntry?.id === request.id ? unredactedEntry.headers : null;
 
-  // Load bodies when request changes
+  const resolvedTab =
+    activeTab === "stream" && !isStreamRequest
+      ? "response"
+      : activeTab === "response" && isStreamRequest
+        ? "stream"
+        : activeTab;
+
+  useEffect(() => {
+    if (!showSensitive) return;
+    let mounted = true;
+    fetchUnredactedCaptureHeaders(request.id).then((result) => {
+      if (mounted && result) {
+        setUnredactedEntry({ id: request.id, headers: result });
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [showSensitive, request.id, request.responseStatus]);
+
+  // Load bodies when request changes or transitions from Pending -> completed
   useEffect(() => {
     let mounted = true;
 
@@ -70,8 +100,8 @@ export function RequestDetail({ request }: RequestDetailProps) {
         ]);
 
         if (mounted) {
-          setRequestBody(reqBody);
-          setResponseBody(resBody);
+          setRequestBody(reqBody ?? request.requestBody ?? null);
+          setResponseBody(resBody ?? request.responseBody ?? null);
         }
       } finally {
         if (mounted) {
@@ -86,7 +116,15 @@ export function RequestDetail({ request }: RequestDetailProps) {
     return () => {
       mounted = false;
     };
-  }, [request.id, getRequestBody, getResponseBody]);
+  }, [
+    request.id,
+    request.responseStatus,
+    request.responseSize,
+    request.requestBody,
+    request.responseBody,
+    getRequestBody,
+    getResponseBody,
+  ]);
 
   const showCopied = (type: string) => {
     setCopied(type);
@@ -98,13 +136,31 @@ export function RequestDetail({ request }: RequestDetailProps) {
     showCopied('url');
   };
 
+  const resolveRequestForExport = async (): Promise<CapturedRequest> => {
+    const headers =
+      unredactedHeaders ?? (await fetchUnredactedCaptureHeaders(request.id));
+    if (headers) {
+      setUnredactedEntry({ id: request.id, headers });
+      return {
+        ...request,
+        requestHeaders: headers.requestHeaders,
+        responseHeaders: headers.responseHeaders ?? request.responseHeaders,
+      };
+    }
+    return request;
+  };
+
   const handleCopyAsCurl = async () => {
-    await copyAsCurl(request, requestBody || undefined);
+    const exportReq = await resolveRequestForExport();
+    await copyAsCurl(exportReq, requestBody || undefined, { includeSensitive: true });
     showCopied('curl');
   };
 
   const handleCopyAsFetch = async () => {
-    const code = requestToFetch(request, requestBody || undefined);
+    const exportReq = await resolveRequestForExport();
+    const code = requestToFetch(exportReq, requestBody || undefined, {
+      includeSensitive: true,
+    });
     await navigator.clipboard.writeText(code);
     showCopied('fetch');
   };
@@ -144,21 +200,41 @@ export function RequestDetail({ request }: RequestDetailProps) {
       ));
   };
 
+  const displayedRequestHeaders =
+    showSensitive && unredactedHeaders
+      ? unredactedHeaders.requestHeaders
+      : request.requestHeaders;
+
+  const displayedResponseHeaders =
+    showSensitive && unredactedHeaders?.responseHeaders
+      ? unredactedHeaders.responseHeaders
+      : request.responseHeaders;
+
+  const hasRedactedHeaders = useMemo(() => {
+    const reqHas = Object.values(request.requestHeaders).some(
+      (v) => v === "[redacted]"
+    );
+    const resHas = request.responseHeaders
+      ? Object.values(request.responseHeaders).some((v) => v === "[redacted]")
+      : false;
+    return reqHas || resHas;
+  }, [request.requestHeaders, request.responseHeaders]);
+
   // Extract cookie values from headers
   const requestCookie = useMemo(() => {
-    const entry = Object.entries(request.requestHeaders).find(
+    const entry = Object.entries(displayedRequestHeaders).find(
       ([k]) => k.toLowerCase() === "cookie"
     );
     return entry?.[1] || null;
-  }, [request.requestHeaders]);
+  }, [displayedRequestHeaders]);
 
   const responseCookies = useMemo(() => {
-    if (!request.responseHeaders) return null;
-    const entry = Object.entries(request.responseHeaders).find(
+    if (!displayedResponseHeaders) return null;
+    const entry = Object.entries(displayedResponseHeaders).find(
       ([k]) => k.toLowerCase() === "set-cookie"
     );
     return entry?.[1] || null;
-  }, [request.responseHeaders]);
+  }, [displayedResponseHeaders]);
 
   return (
     <div className="flex h-full flex-col">
@@ -232,12 +308,13 @@ export function RequestDetail({ request }: RequestDetailProps) {
             size="icon-sm"
             onClick={async () => {
               try {
+                const exportReq = await resolveRequestForExport();
                 await importFromCapture({
-                  id: request.id,
-                  method: request.method,
-                  url: request.url,
-                  path: request.path,
-                  request_headers: request.requestHeaders,
+                  id: exportReq.id,
+                  method: exportReq.method,
+                  url: exportReq.url,
+                  path: exportReq.path,
+                  request_headers: exportReq.requestHeaders,
                 });
                 navigate('/replay');
               } catch (error) {
@@ -260,7 +337,7 @@ export function RequestDetail({ request }: RequestDetailProps) {
       </div>
 
       {/* Tabs */}
-      <Tabs defaultValue={isStreamRequest ? "stream" : "overview"} className="flex-1 flex flex-col overflow-hidden">
+      <Tabs value={resolvedTab} onValueChange={setActiveTab} className="flex-1 flex flex-col overflow-hidden">
         <TabsList className="mx-3 mt-2 w-fit">
           <TabsTrigger value="overview">Overview</TabsTrigger>
           <TabsTrigger value="request">Request</TabsTrigger>
@@ -351,12 +428,35 @@ export function RequestDetail({ request }: RequestDetailProps) {
           <ScrollArea className="h-full">
             <div className="space-y-3 py-3">
               <section>
-                <h3 className="font-semibold mb-1.5 text-xs uppercase text-muted-foreground">
-                  Headers ({Object.keys(request.requestHeaders).length})
-                </h3>
+                <div className="flex items-center justify-between mb-1.5">
+                  <h3 className="font-semibold text-xs uppercase text-muted-foreground">
+                    Headers ({Object.keys(displayedRequestHeaders).length})
+                  </h3>
+                  {hasRedactedHeaders && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-[11px] gap-1 text-muted-foreground"
+                      onClick={() => setShowSensitive((prev) => !prev)}
+                    >
+                      {showSensitive ? (
+                        <>
+                          <EyeOff className="h-3 w-3" />
+                          Hide sensitive
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="h-3 w-3" />
+                          Show sensitive
+                        </>
+                      )}
+                    </Button>
+                  )}
+                </div>
                 <div className="rounded border p-2 bg-muted/30">
-                  {Object.keys(request.requestHeaders).length > 0 ? (
-                    formatHeaders(request.requestHeaders, { skipCookies: true })
+                  {Object.keys(displayedRequestHeaders).length > 0 ? (
+                    formatHeaders(displayedRequestHeaders, { skipCookies: true })
                   ) : (
                     <span className="text-muted-foreground italic text-xs">No headers</span>
                   )}
@@ -369,7 +469,13 @@ export function RequestDetail({ request }: RequestDetailProps) {
                   <h3 className="font-semibold mb-1.5 text-xs uppercase text-muted-foreground">
                     Cookies
                   </h3>
-                  <CookieDisplay cookies={requestCookie} type="cookie" />
+                  {requestCookie === "[redacted]" ? (
+                    <div className="rounded border p-2 bg-muted/30 text-xs text-muted-foreground italic">
+                      Cookies are masked by default. Click &ldquo;Show sensitive&rdquo; above to inspect cookie values.
+                    </div>
+                  ) : (
+                    <CookieDisplay cookies={requestCookie} type="cookie" />
+                  )}
                 </section>
               )}
 
@@ -392,13 +498,36 @@ export function RequestDetail({ request }: RequestDetailProps) {
           <ScrollArea className="h-full">
             <div className="space-y-3 py-3">
               <section>
-                <h3 className="font-semibold mb-1.5 text-xs uppercase text-muted-foreground">
-                  Headers ({request.responseHeaders ? Object.keys(request.responseHeaders).length : 0})
-                </h3>
+                <div className="flex items-center justify-between mb-1.5">
+                  <h3 className="font-semibold text-xs uppercase text-muted-foreground">
+                    Headers ({displayedResponseHeaders ? Object.keys(displayedResponseHeaders).length : 0})
+                  </h3>
+                  {hasRedactedHeaders && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 text-[11px] gap-1 text-muted-foreground"
+                      onClick={() => setShowSensitive((prev) => !prev)}
+                    >
+                      {showSensitive ? (
+                        <>
+                          <EyeOff className="h-3 w-3" />
+                          Hide sensitive
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="h-3 w-3" />
+                          Show sensitive
+                        </>
+                      )}
+                    </Button>
+                  )}
+                </div>
                 <div className="rounded border p-2 bg-muted/30">
-                  {request.responseHeaders ? (
-                    Object.keys(request.responseHeaders).length > 0 ? (
-                      formatHeaders(request.responseHeaders, { skipCookies: true })
+                  {displayedResponseHeaders ? (
+                    Object.keys(displayedResponseHeaders).length > 0 ? (
+                      formatHeaders(displayedResponseHeaders, { skipCookies: true })
                     ) : (
                       <span className="text-muted-foreground italic text-xs">No headers</span>
                     )
@@ -414,7 +543,13 @@ export function RequestDetail({ request }: RequestDetailProps) {
                   <h3 className="font-semibold mb-1.5 text-xs uppercase text-muted-foreground">
                     Set-Cookie
                   </h3>
-                  <CookieDisplay cookies={responseCookies} type="set-cookie" />
+                  {responseCookies === "[redacted]" ? (
+                    <div className="rounded border p-2 bg-muted/30 text-xs text-muted-foreground italic">
+                      Set-Cookie values are masked by default. Click &ldquo;Show sensitive&rdquo; above to inspect them.
+                    </div>
+                  ) : (
+                    <CookieDisplay cookies={responseCookies} type="set-cookie" />
+                  )}
                 </section>
               )}
 
@@ -550,7 +685,18 @@ export function RequestDetail({ request }: RequestDetailProps) {
         <TabsContent value="timing" className="flex-1 overflow-hidden mt-0 px-3">
           <ScrollArea className="h-full">
             <div className="py-3">
-              {request.durationMs !== null ? (
+              {request.timing && (request.timing.totalMs != null || request.durationMs !== null) ? (
+                <TimingWaterfall
+                  timing={{
+                    ruleMatch: request.timing.ruleMatchMs ?? undefined,
+                    connect: request.timing.connectMs ?? undefined,
+                    wait: request.timing.waitMs ?? undefined,
+                    receive: request.timing.receiveMs ?? undefined,
+                    total: Math.max(request.timing.totalMs ?? request.durationMs ?? 0, 0.01),
+                    connectionReused: request.timing.connectionReused ?? null,
+                  }}
+                />
+              ) : request.durationMs !== null ? (
                 <SimpleTimingDisplay durationMs={request.durationMs} />
               ) : (
                 <p className="text-muted-foreground text-sm">

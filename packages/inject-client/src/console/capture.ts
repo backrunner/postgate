@@ -1,8 +1,37 @@
 import type { Transport } from "../transport/websocket";
-import { serialize } from "../utils/serializer";
-import { getStackTrace } from "../utils/stack-trace";
+import {
+  serializeConsoleArg,
+  type SerializedConsoleArg,
+} from "../utils/serializer";
+import { getStackTrace, parseStackTrace } from "../utils/stack-trace";
 
-export type ConsoleMethod = "log" | "warn" | "error" | "info" | "debug" | "trace" | "assert" | "clear" | "count" | "countReset" | "group" | "groupCollapsed" | "groupEnd" | "table" | "time" | "timeEnd" | "timeLog";
+export type ConsoleMethod =
+  | "log"
+  | "warn"
+  | "error"
+  | "info"
+  | "debug"
+  | "trace"
+  | "assert"
+  | "clear"
+  | "count"
+  | "countReset"
+  | "group"
+  | "groupCollapsed"
+  | "groupEnd"
+  | "table"
+  | "time"
+  | "timeEnd"
+  | "timeLog";
+
+export type WireConsoleLevel =
+  | "log"
+  | "info"
+  | "warn"
+  | "error"
+  | "debug"
+  | "trace"
+  | "clear";
 
 const CAPTURED_METHODS: ConsoleMethod[] = [
   "log",
@@ -24,21 +53,45 @@ const CAPTURED_METHODS: ConsoleMethod[] = [
   "timeLog",
 ];
 
+function methodToLevel(method: ConsoleMethod): WireConsoleLevel {
+  switch (method) {
+    case "info":
+      return "info";
+    case "warn":
+      return "warn";
+    case "error":
+    case "assert":
+      return "error";
+    case "debug":
+      return "debug";
+    case "trace":
+      return "trace";
+    case "clear":
+      return "clear";
+    default:
+      return "log";
+  }
+}
+
 export interface ConsoleMessage {
   type: "console";
-  method: ConsoleMethod;
-  args: unknown[];
-  timestamp: number;
+  level: WireConsoleLevel;
+  args: SerializedConsoleArg[];
   stack?: string;
-  url: string;
+  source_url?: string;
+  line?: number;
+  column?: number;
 }
 
 /**
- * Captures console output and sends it to PostGate
+ * Captures console output and sends it to PostGate DebugServer
+ * using the `ClientMessage::Console` wire format.
  */
 export class ConsoleCapture {
   private transport: Transport;
-  private originalMethods: Partial<Record<ConsoleMethod, (...args: unknown[]) => void>> = {};
+  private originalMethods: Partial<
+    Record<ConsoleMethod, (...args: unknown[]) => void>
+  > = {};
   private timers: Map<string, number> = new Map();
   private counters: Map<string, number> = new Map();
   private active = false;
@@ -47,9 +100,6 @@ export class ConsoleCapture {
     this.transport = transport;
   }
 
-  /**
-   * Start capturing console output
-   */
   start(): void {
     if (this.active) return;
     this.active = true;
@@ -59,16 +109,14 @@ export class ConsoleCapture {
     }
   }
 
-  /**
-   * Stop capturing and restore original console
-   */
   stop(): void {
     if (!this.active) return;
     this.active = false;
 
     for (const method of CAPTURED_METHODS) {
       if (this.originalMethods[method]) {
-        (console as unknown as Record<string, unknown>)[method] = this.originalMethods[method];
+        (console as unknown as Record<string, unknown>)[method] =
+          this.originalMethods[method];
       }
     }
 
@@ -83,80 +131,90 @@ export class ConsoleCapture {
 
     const self = this;
 
-    (console as unknown as Record<string, (...args: unknown[]) => void>)[method] = function (...args: unknown[]) {
-      // Call original
+    (console as unknown as Record<string, (...args: unknown[]) => void>)[
+      method
+    ] = function (...args: unknown[]) {
       if (original) {
         original.apply(console, args);
       }
 
-      // Handle special methods
       let processedArgs = args;
 
       switch (method) {
-        case "time":
-          if (typeof args[0] === "string") {
-            self.timers.set(args[0], performance.now());
-          }
+        case "time": {
+          const label = typeof args[0] === "string" ? args[0] : "default";
+          self.timers.set(label, performance.now());
           return;
+        }
 
         case "timeEnd":
-        case "timeLog":
-          if (typeof args[0] === "string") {
-            const start = self.timers.get(args[0]);
-            if (start !== undefined) {
-              const duration = performance.now() - start;
-              processedArgs = [`${args[0]}: ${duration.toFixed(2)}ms`];
-              if (method === "timeEnd") {
-                self.timers.delete(args[0]);
-              }
+        case "timeLog": {
+          const label = typeof args[0] === "string" ? args[0] : "default";
+          const start = self.timers.get(label);
+          if (start !== undefined) {
+            const duration = performance.now() - start;
+            processedArgs = [
+              `${label}: ${duration.toFixed(2)}ms`,
+              ...args.slice(1),
+            ];
+            if (method === "timeEnd") {
+              self.timers.delete(label);
             }
           }
           break;
+        }
 
-        case "count":
-          if (typeof args[0] === "string") {
-            const count = (self.counters.get(args[0]) || 0) + 1;
-            self.counters.set(args[0], count);
-            processedArgs = [`${args[0]}: ${count}`];
-          }
+        case "count": {
+          const label = typeof args[0] === "string" ? args[0] : "default";
+          const count = (self.counters.get(label) || 0) + 1;
+          self.counters.set(label, count);
+          processedArgs = [`${label}: ${count}`];
           break;
+        }
 
-        case "countReset":
-          if (typeof args[0] === "string") {
-            self.counters.delete(args[0]);
-          }
+        case "countReset": {
+          const label = typeof args[0] === "string" ? args[0] : "default";
+          self.counters.delete(label);
           return;
+        }
 
         case "assert":
           if (args[0]) {
-            // Assertion passed, don't send
             return;
           }
           processedArgs = ["Assertion failed:", ...args.slice(1)];
           break;
 
         case "clear":
-          processedArgs = ["Console was cleared"];
+          processedArgs = [];
           break;
       }
 
-      // Send to PostGate
       self.sendMessage(method, processedArgs);
     };
   }
 
   private sendMessage(method: ConsoleMethod, args: unknown[]): void {
+    const level = methodToLevel(method);
+    const stack = getStackTrace();
+    const topFrame = stack ? parseStackTrace(stack)[0] : undefined;
+
     const message: ConsoleMessage = {
       type: "console",
-      method,
-      args: args.map((arg) => serialize(arg)),
-      timestamp: Date.now(),
-      url: window.location.href,
+      level,
+      args: args.map((arg) => serializeConsoleArg(arg)),
+      source_url:
+        topFrame?.fileName ??
+        (typeof window !== "undefined" ? window.location.href : undefined),
+      line: topFrame?.lineNumber,
+      column: topFrame?.columnNumber,
     };
 
-    // Add stack trace for errors
-    if (method === "error" || method === "warn" || method === "trace") {
-      message.stack = getStackTrace();
+    if (
+      (level === "error" || level === "warn" || level === "trace") &&
+      stack
+    ) {
+      message.stack = stack;
     }
 
     this.transport.send(message);

@@ -1,5 +1,9 @@
 import { ConsoleCapture } from "./console/capture";
-import { Transport, WebSocketTransport } from "./transport/websocket";
+import {
+  rawConsole,
+  Transport,
+  WebSocketTransport,
+} from "./transport/websocket";
 import { DevToolsBridge } from "./devtools/bridge";
 
 export interface PostGateClientOptions {
@@ -9,6 +13,8 @@ export interface PostGateClientOptions {
   sessionName?: string;
   /** Enable console capture */
   captureConsole?: boolean;
+  /** Enable uncaught page error & unhandledrejection capture */
+  captureErrors?: boolean;
   /** Enable DevTools bridge */
   enableDevTools?: boolean;
   /** Reconnect on disconnect */
@@ -17,17 +23,31 @@ export interface PostGateClientOptions {
   reconnectInterval?: number;
 }
 
+function classifyErrorType(error: unknown): string {
+  if (error instanceof SyntaxError) return "syntax";
+  if (error instanceof ReferenceError) return "reference";
+  if (error instanceof TypeError) return "type";
+  if (error instanceof RangeError) return "range";
+  if (error instanceof URIError) return "uri";
+  return "runtime";
+}
+
 export class PostGateClient {
   private transport: Transport;
   private consoleCapture: ConsoleCapture | null = null;
   private devToolsBridge: DevToolsBridge | null = null;
+  private errorCleanup: (() => void) | null = null;
   private options: Required<PostGateClientOptions>;
 
   constructor(options: PostGateClientOptions) {
     this.options = {
       endpoint: options.endpoint,
-      sessionName: options.sessionName ?? document.title ?? "Unknown",
+      sessionName:
+        options.sessionName ??
+        (typeof document !== "undefined" ? document.title : "") ??
+        "Unknown",
       captureConsole: options.captureConsole ?? true,
+      captureErrors: options.captureErrors ?? true,
       enableDevTools: options.enableDevTools ?? false,
       autoReconnect: options.autoReconnect ?? true,
       reconnectInterval: options.reconnectInterval ?? 3000,
@@ -36,37 +56,73 @@ export class PostGateClient {
     this.transport = new WebSocketTransport({
       endpoint: this.options.endpoint,
       sessionName: this.options.sessionName,
+      cdpEnabled: this.options.enableDevTools,
       autoReconnect: this.options.autoReconnect,
       reconnectInterval: this.options.reconnectInterval,
     });
   }
 
-  /**
-   * Start the client and connect to PostGate
-   */
   async start(): Promise<void> {
-    // Connect transport
     await this.transport.connect();
 
-    // Start console capture if enabled
     if (this.options.captureConsole) {
       this.consoleCapture = new ConsoleCapture(this.transport);
       this.consoleCapture.start();
     }
 
-    // Start DevTools bridge if enabled
+    if (this.options.captureErrors && typeof window !== "undefined") {
+      this.installErrorListeners();
+    }
+
     if (this.options.enableDevTools) {
       this.devToolsBridge = new DevToolsBridge(this.transport);
       await this.devToolsBridge.start();
     }
 
-    console.log("[PostGate] Client started");
+    rawConsole.log("[PostGate] Client started");
   }
 
-  /**
-   * Stop the client and disconnect
-   */
+  private installErrorListeners(): void {
+    const onError = (event: ErrorEvent) => {
+      this.transport.send({
+        type: "error",
+        error_type: classifyErrorType(event.error),
+        message: event.message || String(event.error ?? "Uncaught error"),
+        stack: event.error instanceof Error ? event.error.stack : undefined,
+        source_url: event.filename || window.location.href,
+        line: event.lineno || undefined,
+        column: event.colno || undefined,
+      });
+    };
+
+    const onRejection = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      this.transport.send({
+        type: "error",
+        error_type: "promise",
+        message:
+          reason instanceof Error
+            ? `${reason.name}: ${reason.message}`
+            : String(reason ?? "Unhandled promise rejection"),
+        stack: reason instanceof Error ? reason.stack : undefined,
+        source_url: window.location.href,
+      });
+    };
+
+    window.addEventListener("error", onError);
+    window.addEventListener("unhandledrejection", onRejection);
+    this.errorCleanup = () => {
+      window.removeEventListener("error", onError);
+      window.removeEventListener("unhandledrejection", onRejection);
+    };
+  }
+
   stop(): void {
+    if (this.errorCleanup) {
+      this.errorCleanup();
+      this.errorCleanup = null;
+    }
+
     if (this.consoleCapture) {
       this.consoleCapture.stop();
       this.consoleCapture = null;
@@ -78,18 +134,14 @@ export class PostGateClient {
     }
 
     this.transport.disconnect();
-    console.log("[PostGate] Client stopped");
+    rawConsole.log("[PostGate] Client stopped");
   }
 
-  /**
-   * Get the transport for external use
-   */
   getTransport(): Transport {
     return this.transport;
   }
 }
 
-// Auto-initialize if configured via script data attributes
 if (typeof document !== "undefined") {
   const script = document.currentScript as HTMLScriptElement | null;
   if (script) {
@@ -106,13 +158,12 @@ if (typeof document !== "undefined") {
         enableDevTools,
       });
 
-      // Start automatically
       client.start().catch((err) => {
-        console.error("[PostGate] Failed to start:", err);
+        rawConsole.error("[PostGate] Failed to start:", err);
       });
 
-      // Expose globally
-      (window as unknown as Record<string, unknown>).__POSTGATE_CLIENT__ = client;
+      (window as unknown as Record<string, unknown>).__POSTGATE_CLIENT__ =
+        client;
     }
   }
 }
@@ -120,4 +171,5 @@ if (typeof document !== "undefined") {
 export { ConsoleCapture } from "./console/capture";
 export { WebSocketTransport } from "./transport/websocket";
 export { DevToolsBridge } from "./devtools/bridge";
+export { serialize, serializeConsoleArg } from "./utils/serializer";
 export type { Transport } from "./transport/websocket";

@@ -1,81 +1,139 @@
-import type { Transport } from "../transport/websocket";
+import { rawConsole, type Transport } from "../transport/websocket";
+
+interface ChobitsuInstance {
+  setOnMessage: (cb: (message: string) => void) => void;
+  sendRawMessage: (message: string) => void;
+}
+
+interface CdpPayload {
+  id?: number;
+  method?: string;
+  params?: Record<string, unknown>;
+}
 
 /**
- * DevTools bridge for Chrome DevTools Protocol communication
- * This integrates with chobitsu for mobile/remote debugging
+ * DevTools bridge for Chrome DevTools Protocol communication.
+ * Aligns with PostGate DebugServer's `ServerMessage::Cdp { message }` and
+ * `ClientMessage::Cdp { message }` / `ClientMessage::GetChobitsu` protocol.
  */
 export class DevToolsBridge {
   private transport: Transport;
-  private chobitsu: unknown = null;
+  private chobitsu: ChobitsuInstance | null = null;
   private active = false;
 
   constructor(transport: Transport) {
     this.transport = transport;
   }
 
-  /**
-   * Start the DevTools bridge
-   */
   async start(): Promise<void> {
     if (this.active) return;
     this.active = true;
 
-    // Listen for CDP messages from PostGate
     this.transport.onMessage((message: unknown) => {
-      if (this.isCdpMessage(message)) {
-        this.handleCdpMessage(message as CdpMessage);
+      if (!this.active || typeof message !== "object" || message === null) {
+        return;
+      }
+      const record = message as Record<string, unknown>;
+
+      if (record.type === "chobitsu" && typeof record.source === "string") {
+        this.installChobitsuSource(record.source);
+        return;
+      }
+
+      if (record.type === "cdp") {
+        this.handleIncomingCdpEnvelope(record);
       }
     });
 
-    // Initialize chobitsu if available
     await this.initChobitsu();
-
-    // Send ready message
-    this.transport.send({
-      type: "devtools",
-      action: "ready",
-      timestamp: Date.now(),
-    });
   }
 
-  /**
-   * Stop the DevTools bridge
-   */
   stop(): void {
     this.active = false;
     this.chobitsu = null;
   }
 
-  private isCdpMessage(message: unknown): boolean {
-    return (
-      typeof message === "object" &&
-      message !== null &&
-      "type" in message &&
-      (message as Record<string, unknown>).type === "cdp"
-    );
-  }
-
   private async initChobitsu(): Promise<void> {
-    // Check if chobitsu is already loaded
-    if ((window as unknown as Record<string, unknown>).chobitsu) {
-      this.chobitsu = (window as unknown as Record<string, unknown>).chobitsu;
+    const existing =
+      typeof window !== "undefined"
+        ? ((window as unknown as Record<string, unknown>).chobitsu as
+            | ChobitsuInstance
+            | undefined)
+        : undefined;
+
+    if (
+      existing &&
+      typeof existing.setOnMessage === "function" &&
+      typeof existing.sendRawMessage === "function"
+    ) {
+      this.bindChobitsu(existing);
       return;
     }
 
-    // Try to load chobitsu dynamically
-    // For now, we'll provide a basic implementation
-    // Full chobitsu integration would require including the library
-    console.log("[PostGate] DevTools bridge initialized (basic mode)");
+    // Request bundled chobitsu source from DebugServer (`ClientMessage::GetChobitsu`)
+    this.transport.send({ type: "get_chobitsu" });
   }
 
-  private handleCdpMessage(message: CdpMessage): void {
+  private installChobitsuSource(source: string): void {
+    try {
+      (0, eval)(source);
+      const loaded =
+        typeof window !== "undefined"
+          ? ((window as unknown as Record<string, unknown>).chobitsu as
+              | ChobitsuInstance
+              | undefined)
+          : undefined;
+      if (
+        loaded &&
+        typeof loaded.setOnMessage === "function" &&
+        typeof loaded.sendRawMessage === "function"
+      ) {
+        this.bindChobitsu(loaded);
+      }
+    } catch (e) {
+      rawConsole.warn("[PostGate] Failed to evaluate bundled chobitsu:", e);
+    }
+  }
+
+  private bindChobitsu(instance: ChobitsuInstance): void {
+    this.chobitsu = instance;
+    instance.setOnMessage((rawResponse: string) => {
+      if (!this.active) return;
+      try {
+        const parsed = JSON.parse(rawResponse) as unknown;
+        this.transport.send({ type: "cdp", message: parsed });
+      } catch {
+        this.transport.send({ type: "cdp", message: rawResponse });
+      }
+    });
+  }
+
+  private handleIncomingCdpEnvelope(envelope: Record<string, unknown>): void {
     if (!this.active) return;
 
-    const { id, method, params } = message;
+    const rawPayload = "message" in envelope ? envelope.message : envelope;
 
-    // Handle some basic CDP methods natively
-    let result: unknown = null;
-    let error: unknown = null;
+    if (this.chobitsu) {
+      const serialized =
+        typeof rawPayload === "string"
+          ? rawPayload
+          : JSON.stringify(rawPayload);
+      this.chobitsu.sendRawMessage(serialized);
+      return;
+    }
+
+    const payload: CdpPayload =
+      typeof rawPayload === "string"
+        ? (JSON.parse(rawPayload) as CdpPayload)
+        : ((rawPayload as CdpPayload) ?? {});
+
+    this.handleFallbackCdpMessage(payload);
+  }
+
+  private handleFallbackCdpMessage(message: CdpPayload): void {
+    const { id, method, params } = message;
+    let result: unknown = undefined;
+    let error: unknown = undefined;
 
     try {
       switch (method) {
@@ -84,13 +142,15 @@ export class DevToolsBridge {
           break;
 
         case "Page.reload":
-          window.location.reload();
+          if (typeof window !== "undefined") {
+            window.location.reload();
+          }
           result = {};
           break;
 
         case "Page.navigate":
-          if (params?.url) {
-            window.location.href = params.url as string;
+          if (typeof window !== "undefined" && typeof params?.url === "string") {
+            window.location.href = params.url;
           }
           result = { frameId: "main" };
           break;
@@ -103,7 +163,10 @@ export class DevToolsBridge {
               nodeName: "#document",
               localName: "",
               nodeValue: "",
-              childNodeCount: document.childNodes.length,
+              childNodeCount:
+                typeof document !== "undefined"
+                  ? document.childNodes.length
+                  : 0,
             },
           };
           break;
@@ -118,36 +181,32 @@ export class DevToolsBridge {
           break;
 
         default:
-          // Forward to chobitsu if available
-          if (this.chobitsu) {
-            // Would call chobitsu here
-            error = { code: -32601, message: `Method not found: ${method}` };
-          } else {
-            error = { code: -32601, message: `Method not found: ${method}` };
-          }
+          error = {
+            code: -32601,
+            message: `Method not found: ${String(method)}`,
+          };
       }
     } catch (e) {
       error = { code: -32603, message: String(e) };
     }
 
-    // Send response
-    this.transport.send({
-      type: "cdp-response",
-      id,
-      result,
-      error,
-    });
+    if (id !== undefined) {
+      this.transport.send({
+        type: "cdp",
+        message: error !== undefined ? { id, error } : { id, result },
+      });
+    }
   }
 
   private handleRuntimeEvaluate(params: Record<string, unknown>): unknown {
-    const expression = params?.expression as string;
+    const expression =
+      typeof params.expression === "string" ? params.expression : "";
     if (!expression) {
       return { result: { type: "undefined" } };
     }
 
     try {
-      // eslint-disable-next-line no-eval
-      const value = eval(expression);
+      const value = (0, eval)(expression);
       return {
         result: this.serializeValue(value),
       };
@@ -170,23 +229,26 @@ export class DevToolsBridge {
   }
 
   private serializeValue(value: unknown): Record<string, unknown> {
-    if (value === undefined) {
-      return { type: "undefined" };
-    }
-    if (value === null) {
-      return { type: "object", subtype: "null", value: null };
-    }
-    if (typeof value === "boolean") {
-      return { type: "boolean", value };
-    }
+    if (value === undefined) return { type: "undefined" };
+    if (value === null) return { type: "object", subtype: "null", value: null };
+    if (typeof value === "boolean") return { type: "boolean", value };
     if (typeof value === "number") {
       return { type: "number", value, description: String(value) };
     }
-    if (typeof value === "string") {
-      return { type: "string", value };
+    if (typeof value === "string") return { type: "string", value };
+    if (typeof value === "bigint") {
+      return {
+        type: "bigint",
+        unserializableValue: `${value.toString()}n`,
+        description: `${value.toString()}n`,
+      };
     }
     if (typeof value === "function") {
-      return { type: "function", className: "Function", description: value.toString() };
+      return {
+        type: "function",
+        className: "Function",
+        description: value.toString(),
+      };
     }
     if (Array.isArray(value)) {
       return {
@@ -205,11 +267,4 @@ export class DevToolsBridge {
     }
     return { type: "undefined" };
   }
-}
-
-interface CdpMessage {
-  type: "cdp";
-  id: number;
-  method: string;
-  params?: Record<string, unknown>;
 }

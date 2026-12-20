@@ -1,5 +1,6 @@
 import Foundation
 import GRDB
+import os.log
 
 public struct SavedRequest: Identifiable, Sendable {
     public let id: String
@@ -16,15 +17,18 @@ public struct ReplayCollection: Identifiable, Sendable {
 }
 
 public actor StorageService {
+    public static let databaseFileProtection: FileProtectionType = .completeUntilFirstUserAuthentication
+    private static let logger = Logger(subsystem: "com.postgate.ios", category: "Storage")
+
     private var queue: DatabaseQueue?
+    private var initTask: Task<DatabaseQueue, Error>?
     private let databaseURL: URL?
 
     public init(databaseURL: URL? = nil) {
         self.databaseURL = databaseURL
     }
 
-    public func initialize() async throws {
-        guard queue == nil else { return }
+    private func resolvedDatabaseURL() throws -> URL {
         guard
             let url = databaseURL
                 ?? FileManager.default
@@ -33,15 +37,70 @@ public actor StorageService {
         else {
             throw StorageError.appGroupNotFound
         }
+        return url
+    }
+
+    public func initialize() async throws {
+        if queue != nil { return }
+        if let existingTask = initTask {
+            let connection = try await existingTask.value
+            if queue == nil {
+                queue = connection
+            }
+            return
+        }
+
+        let url = try resolvedDatabaseURL()
+        let task = Task<DatabaseQueue, Error> {
+            try await Self.openAndMigrateDatabase(at: url)
+        }
+        initTask = task
+
+        do {
+            let connection = try await task.value
+            if queue == nil {
+                queue = connection
+            }
+            initTask = nil
+        } catch {
+            initTask = nil
+            throw error
+        }
+    }
+
+    public func resetDatabase() async throws {
+        let url = try resolvedDatabaseURL()
+        if let existing = queue {
+            try? existing.close()
+        }
+        queue = nil
+        initTask = nil
+        for path in [url.path, url.path + "-wal", url.path + "-shm"]
+        where FileManager.default.fileExists(atPath: path) {
+            try FileManager.default.removeItem(atPath: path)
+        }
+        try await initialize()
+    }
+
+    private static func openAndMigrateDatabase(at url: URL) async throws -> DatabaseQueue {
         var configuration = Configuration()
         configuration.busyMode = .timeout(3)
         configuration.foreignKeysEnabled = true
         configuration.prepareDatabase { db in
+            if !db.configuration.readonly {
+                try db.execute(sql: "PRAGMA journal_mode = WAL")
+            }
             try db.execute(sql: "PRAGMA secure_delete = ON")
         }
         let connection = try DatabaseQueue(path: url.path, configuration: configuration)
-        // Preserve the original database and protect existing installations too.
-        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: url.path)
+        // Allow background extension / locked-screen access after first unlock after boot.
+        for path in [url.path, url.path + "-wal", url.path + "-shm"]
+        where FileManager.default.fileExists(atPath: path) {
+            try FileManager.default.setAttributes(
+                [.protectionKey: Self.databaseFileProtection],
+                ofItemAtPath: path
+            )
+        }
         var file = url
         var attributes = URLResourceValues()
         attributes.isExcludedFromBackup = true
@@ -118,7 +177,7 @@ public actor StorageService {
             }
             try db.create(index: "captures_by_date", on: "captured_requests", columns: ["timestamp"], ifNotExists: true)
         }
-        queue = connection
+        return connection
     }
 
     private var database: DatabaseQueue {
@@ -133,7 +192,17 @@ public actor StorageService {
             let rules = try RuleRecord.order(Column("order"), Column("id")).fetchAll(db)
             let grouped = Dictionary(grouping: rules, by: \.groupId)
             return try RuleGroupRecord.order(Column("order"), Column("id")).fetchAll(db).map { group in
-                group.toRuleGroup(rules: try grouped[group.id, default: []].map { try $0.toRule() })
+                let decodedRules = grouped[group.id, default: []].compactMap { record -> Rule? in
+                    do {
+                        return try record.toRule()
+                    } catch {
+                        Self.logger.error(
+                            "Skipping invalid rule \(record.id, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                        )
+                        return nil
+                    }
+                }
+                return group.toRuleGroup(rules: decodedRules)
             }
         }
     }
@@ -356,12 +425,13 @@ struct RuleRecord: Codable, FetchableRecord, PersistableRecord {
         case order
     }
 
-    init(from rule: Rule, groupId: String) {
+    init(from rule: Rule, groupId: String) throws {
         self.id = rule.id
         self.groupId = groupId
         self.pattern = rule.pattern
         self.patternType = rule.patternType.rawValue
 
+        let encoder = JSONEncoder()
         // Encode action
         switch rule.action {
         case .host(let value):
@@ -375,7 +445,7 @@ struct RuleRecord: Codable, FetchableRecord, PersistableRecord {
             self.actionValue = String(value)
         case .headers(let value):
             self.actionType = "headers"
-            self.actionValue = try? String(data: JSONEncoder().encode(value), encoding: .utf8)
+            self.actionValue = String(decoding: try encoder.encode(value), as: UTF8.self)
         case .body(let value):
             self.actionType = "body"
             self.actionValue = value
@@ -383,6 +453,7 @@ struct RuleRecord: Codable, FetchableRecord, PersistableRecord {
             self.actionType = "file"
             self.actionValue = value
         case .delay(let value):
+            guard value.isFinite else { throw StorageError.invalidRule }
             self.actionType = "delay"
             self.actionValue = String(value)
         case .speed(let value):
@@ -397,7 +468,7 @@ struct RuleRecord: Codable, FetchableRecord, PersistableRecord {
         }
 
         // Encode filters
-        self.filters = try? String(data: JSONEncoder().encode(rule.filters), encoding: .utf8)
+        self.filters = String(decoding: try encoder.encode(rule.filters), as: UTF8.self)
         self.isEnabled = rule.isEnabled
         self.order = rule.order
     }
@@ -414,20 +485,17 @@ struct RuleRecord: Codable, FetchableRecord, PersistableRecord {
             guard let value = Int(actionValue ?? "") else { throw StorageError.invalidRule }
             action = .statusCode(value)
         case "headers":
-            if let value = actionValue,
-                let data = value.data(using: .utf8),
-                let headers = try? JSONDecoder().decode([String: String].self, from: data)
-            {
-                action = .headers(headers)
-            } else {
-                throw StorageError.invalidRule
-            }
+            guard let value = actionValue else { throw StorageError.invalidRule }
+            let headers = try JSONDecoder().decode([String: String].self, from: Data(value.utf8))
+            action = .headers(headers)
         case "body":
             action = .body(actionValue ?? "")
         case "file":
             action = .file(actionValue ?? "")
         case "delay":
-            guard let value = TimeInterval(actionValue ?? "") else { throw StorageError.invalidRule }
+            guard let value = TimeInterval(actionValue ?? ""), value.isFinite else {
+                throw StorageError.invalidRule
+            }
             action = .delay(value)
         case "speed":
             guard let value = Int(actionValue ?? "") else { throw StorageError.invalidRule }
@@ -500,7 +568,7 @@ struct CapturedRequestRecord: Codable, FetchableRecord, PersistableRecord {
         case responseBody = "response_body"
     }
 
-    init(from request: CapturedRequest) {
+    init(from request: CapturedRequest) throws {
         self.id = request.id
         self.timestamp = request.timestamp
         self.method = request.method
@@ -514,11 +582,12 @@ struct CapturedRequestRecord: Codable, FetchableRecord, PersistableRecord {
         self.protocolVersion = request.protocolVersion
         self.isIntercepted = request.isIntercepted
 
-        self.requestHeaders = request.requestHeaders.flatMap {
-            try? String(data: JSONEncoder().encode($0), encoding: .utf8)
+        let encoder = JSONEncoder()
+        self.requestHeaders = try request.requestHeaders.map {
+            String(decoding: try encoder.encode($0), as: UTF8.self)
         }
-        self.responseHeaders = request.responseHeaders.flatMap {
-            try? String(data: JSONEncoder().encode($0), encoding: .utf8)
+        self.responseHeaders = try request.responseHeaders.map {
+            String(decoding: try encoder.encode($0), as: UTF8.self)
         }
         self.requestBody = request.requestBody
         self.responseBody = request.responseBody

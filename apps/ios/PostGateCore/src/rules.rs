@@ -41,7 +41,9 @@ impl RuleEngine {
                     }
                 }
                 PatternType::PathPrefix => CompiledPattern::PathPrefix(rule.pattern.clone()),
-                PatternType::Domain => CompiledPattern::Domain(rule.pattern.to_ascii_lowercase()),
+                PatternType::Domain => {
+                    CompiledPattern::Domain(normalize_domain_pattern(&rule.pattern))
+                }
                 PatternType::Url => {
                     let Ok(url) = url::Url::parse(&rule.pattern) else {
                         continue;
@@ -146,6 +148,14 @@ impl RuleEngine {
                 }
             }
         }
+    }
+}
+
+fn normalize_domain_pattern(pattern: &str) -> String {
+    let trimmed = pattern.trim();
+    match url::Host::parse(trimmed) {
+        Ok(host) => host.to_string().to_ascii_lowercase(),
+        Err(_) => trimmed.to_ascii_lowercase(),
     }
 }
 
@@ -360,5 +370,31 @@ mod tests {
         )
         .is_some());
         assert!(match_rule_impl(&[rule], "https://example.test/?q=/api/a", "GET").is_none());
+    }
+
+    #[test]
+    fn idn_domain_matching() {
+        let rule = create_test_rule("münchen.de", PatternType::Domain, RuleAction::Cors);
+        assert!(match_rule_impl(
+            std::slice::from_ref(&rule),
+            "https://münchen.de/stadt",
+            "GET"
+        )
+        .is_some());
+        assert!(match_rule_impl(
+            std::slice::from_ref(&rule),
+            "https://api.MÜNCHEN.de/v1",
+            "GET"
+        )
+        .is_some());
+        assert!(match_rule_impl(
+            std::slice::from_ref(&rule),
+            "https://xn--mnchen-3ya.de/v1",
+            "GET"
+        )
+        .is_some());
+        assert!(
+            match_rule_impl(std::slice::from_ref(&rule), "https://berlin.de/v1", "GET").is_none()
+        );
     }
 }

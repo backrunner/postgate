@@ -2,14 +2,16 @@ import Foundation
 
 // Swift wrapper for Rust Core FFI
 
-struct RustCertificate {
-    let certificatePEM: String
-    let privateKeyPEM: String
-    let commonName: String
-    let expiresAt: Date
-}
+#if POSTGATE_CERTIFICATE_LAB
+    struct RustCertificate: Sendable {
+        let certificatePEM: String
+        let privateKeyPEM: String
+        let commonName: String
+        let expiresAt: Date
+    }
+#endif
 
-struct RustIPPacket {
+struct RustIPPacket: Sendable, Equatable {
     let version: UInt8
     let `protocol`: UInt8
     let sourceIP: String
@@ -17,7 +19,7 @@ struct RustIPPacket {
     let payload: Data
 }
 
-struct RustTCPPacket {
+struct RustTCPPacket: Sendable, Equatable {
     let sourcePort: UInt16
     let destPort: UInt16
     let seqNumber: UInt32
@@ -29,7 +31,7 @@ struct RustTCPPacket {
     let payload: Data
 }
 
-struct RustHTTPRequest {
+struct RustHTTPRequest: Sendable, Equatable {
     let method: String
     let url: String
     let protocolVersion: String
@@ -53,31 +55,43 @@ enum RustCoreError: Error {
 
 class RustCore {
 
-    static func generateCertificate(commonName: String) throws -> RustCertificate {
-        let result = commonName.withCString { cnPtr in
-            postgate_generate_certificate(cnPtr)
+    #if POSTGATE_CERTIFICATE_LAB
+        static func generateCertificate(commonName: String) throws -> RustCertificate {
+            guard !commonName.utf8.contains(0) else {
+                throw RustCoreError.invalidData
+            }
+
+            let result = commonName.withCString { cnPtr in
+                postgate_generate_certificate(cnPtr)
+            }
+
+            guard result.success else {
+                throw RustCoreError.certificateGenerationFailed
+            }
+
+            var mutableCert = result.cert
+            defer { postgate_free_certificate(&mutableCert) }
+
+            guard let certPEMPtr = mutableCert.certificate_pem,
+                let keyPEMPtr = mutableCert.private_key_pem,
+                let cnPtr = mutableCert.common_name
+            else {
+                throw RustCoreError.certificateGenerationFailed
+            }
+
+            let certPEM = String(cString: certPEMPtr)
+            let keyPEM = String(cString: keyPEMPtr)
+            let cn = String(cString: cnPtr)
+            let expiresAt = Date(timeIntervalSince1970: TimeInterval(mutableCert.expires_at))
+
+            return RustCertificate(
+                certificatePEM: certPEM,
+                privateKeyPEM: keyPEM,
+                commonName: cn,
+                expiresAt: expiresAt
+            )
         }
-
-        guard result.success else {
-            throw RustCoreError.certificateGenerationFailed
-        }
-
-        let certPEM = String(cString: result.cert.certificate_pem)
-        let keyPEM = String(cString: result.cert.private_key_pem)
-        let cn = String(cString: result.cert.common_name)
-        let expiresAt = Date(timeIntervalSince1970: TimeInterval(result.cert.expires_at))
-
-        // Free the C strings
-        var mutableCert = result.cert
-        postgate_free_certificate(&mutableCert)
-
-        return RustCertificate(
-            certificatePEM: certPEM,
-            privateKeyPEM: keyPEM,
-            commonName: cn,
-            expiresAt: expiresAt
-        )
-    }
+    #endif
 
     static func parseIPPacket(data: Data) -> RustIPPacket? {
         guard !data.isEmpty else { return nil }
@@ -91,8 +105,14 @@ class RustCore {
         defer { postgate_free_ip_packet(packet) }
 
         let ipPacket = packet.pointee
-        let sourceIP = String(cString: ipPacket.source_ip)
-        let destIP = String(cString: ipPacket.dest_ip)
+        guard let sourcePtr = ipPacket.source_ip,
+            let destPtr = ipPacket.dest_ip
+        else {
+            return nil
+        }
+
+        let sourceIP = String(cString: sourcePtr)
+        let destIP = String(cString: destPtr)
 
         let payload: Data
         if ipPacket.payload_len > 0, let payloadPtr = ipPacket.payload {
@@ -108,6 +128,32 @@ class RustCore {
             destIP: destIP,
             payload: payload
         )
+    }
+
+    static func buildIPPacket(
+        version: UInt8,
+        protocol proto: UInt8,
+        sourceIP: String,
+        destIP: String,
+        payload: Data
+    ) -> Data? {
+        guard !sourceIP.utf8.contains(0), !destIP.utf8.contains(0) else { return nil }
+
+        let buffer = sourceIP.withCString { srcPtr in
+            destIP.withCString { dstPtr in
+                payload.withUnsafeBytes { (rawPtr: UnsafeRawBufferPointer) -> UnsafeMutablePointer<ByteBuffer>? in
+                    let payloadPtr = rawPtr.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                    return postgate_build_ip_packet(version, proto, srcPtr, dstPtr, payloadPtr, payload.count)
+                }
+            }
+        }
+
+        guard let buffer else { return nil }
+        defer { postgate_free_byte_buffer(buffer) }
+
+        let raw = buffer.pointee
+        guard raw.len > 0, let dataPtr = raw.data else { return nil }
+        return Data(bytes: dataPtr, count: raw.len)
     }
 
     static func parseTCPPacket(data: Data) -> RustTCPPacket? {
@@ -143,6 +189,65 @@ class RustCore {
         )
     }
 
+    static func buildTCPPacket(
+        sourceIP: String? = nil,
+        destIP: String? = nil,
+        sourcePort: UInt16,
+        destPort: UInt16,
+        seqNumber: UInt32,
+        ackNumber: UInt32,
+        flagSyn: Bool = false,
+        flagAck: Bool = true,
+        flagFin: Bool = false,
+        flagRst: Bool = false,
+        flagPsh: Bool = false,
+        windowSize: UInt16 = 65535,
+        payload: Data = Data()
+    ) -> Data? {
+        if let sourceIP, sourceIP.utf8.contains(0) { return nil }
+        if let destIP, destIP.utf8.contains(0) { return nil }
+
+        func invoke(_ srcPtr: UnsafePointer<CChar>?, _ dstPtr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<ByteBuffer>? {
+            payload.withUnsafeBytes { (rawPtr: UnsafeRawBufferPointer) -> UnsafeMutablePointer<ByteBuffer>? in
+                let payloadPtr = rawPtr.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                return postgate_build_tcp_packet(
+                    srcPtr,
+                    dstPtr,
+                    sourcePort,
+                    destPort,
+                    seqNumber,
+                    ackNumber,
+                    flagSyn,
+                    flagAck,
+                    flagFin,
+                    flagRst,
+                    flagPsh,
+                    windowSize,
+                    payloadPtr,
+                    payload.count
+                )
+            }
+        }
+
+        let buffer: UnsafeMutablePointer<ByteBuffer>?
+        if let sourceIP, let destIP {
+            buffer = sourceIP.withCString { srcPtr in
+                destIP.withCString { dstPtr in
+                    invoke(srcPtr, dstPtr)
+                }
+            }
+        } else {
+            buffer = invoke(nil, nil)
+        }
+
+        guard let buffer else { return nil }
+        defer { postgate_free_byte_buffer(buffer) }
+
+        let raw = buffer.pointee
+        guard raw.len > 0, let dataPtr = raw.data else { return nil }
+        return Data(bytes: dataPtr, count: raw.len)
+    }
+
     static func parseHTTPRequest(data: Data) -> RustHTTPRequest? {
         guard !data.isEmpty else { return nil }
 
@@ -155,11 +260,19 @@ class RustCore {
         defer { postgate_free_http_request(request) }
 
         let httpRequest = request.pointee
-        let method = String(cString: httpRequest.method)
-        let url = String(cString: httpRequest.url)
-        let protocolVersion = String(cString: httpRequest.protocol_version)
+        guard let methodPtr = httpRequest.method,
+            let urlPtr = httpRequest.url,
+            let protocolPtr = httpRequest.protocol_version,
+            let headersJSONPtr = httpRequest.headers_json
+        else {
+            return nil
+        }
 
-        let headersJSON = String(cString: httpRequest.headers_json)
+        let method = String(cString: methodPtr)
+        let url = String(cString: urlPtr)
+        let protocolVersion = String(cString: protocolPtr)
+
+        let headersJSON = String(cString: headersJSONPtr)
         let headers = (try? JSONSerialization.jsonObject(with: Data(headersJSON.utf8)) as? [String: String]) ?? [:]
 
         let body: Data?
@@ -179,8 +292,12 @@ class RustCore {
     }
 
     static func matchRule(rules: [[String: Any]], url: String, method: String) -> RustRuleMatch? {
-        guard let rulesJSON = try? JSONSerialization.data(withJSONObject: rules),
-              let rulesString = String(data: rulesJSON, encoding: .utf8) else {
+        guard !url.utf8.contains(0) && !method.utf8.contains(0),
+            JSONSerialization.isValidJSONObject(rules),
+            let rulesJSON = try? JSONSerialization.data(withJSONObject: rules),
+            let rulesString = String(data: rulesJSON, encoding: .utf8),
+            !rulesString.utf8.contains(0)
+        else {
             return nil
         }
 
@@ -196,11 +313,18 @@ class RustCore {
         defer { postgate_free_rule_match(match) }
 
         let ruleMatch = match.pointee
-        let ruleId = String(cString: ruleMatch.rule_id)
-        let actionJSON = String(cString: ruleMatch.action_json)
+        guard let ruleIdPtr = ruleMatch.rule_id,
+            let actionJSONPtr = ruleMatch.action_json
+        else {
+            return nil
+        }
+
+        let ruleId = String(cString: ruleIdPtr)
+        let actionJSON = String(cString: actionJSONPtr)
 
         guard let actionData = actionJSON.data(using: .utf8),
-              let action = try? JSONSerialization.jsonObject(with: actionData) as? [String: Any] else {
+            let action = try? JSONSerialization.jsonObject(with: actionData) as? [String: Any]
+        else {
             return nil
         }
 

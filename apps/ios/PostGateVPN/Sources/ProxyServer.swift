@@ -4,10 +4,21 @@ import NetworkExtension
 import os.log
 import PostGateShared
 
-class ProxyServer {
+final class ProxyServer: @unchecked Sendable {
+    private static let headerDelimiter = Data("\r\n\r\n".utf8)
+    private static let lineDelimiter = "\r\n"
+    private static let maxActiveConnections = 256
+    private static let connectionTTL: TimeInterval = 60
+    private static let sensitiveHeaderNames: Set<String> = [
+        "authorization", "cookie", "set-cookie", "proxy-authorization", "x-api-key",
+        "x-auth-token", "api-key", "x-access-token", "x-csrf-token", "x-xsrf-token",
+        "x-amz-security-token",
+    ]
+
     private let appGroup: String
     private let packetFlow: NEPacketTunnelFlow
     private let logger: Logger
+    private let lock = NSLock()
     private var isRunning = false
 
     // Shared storage for captured requests and rules
@@ -20,6 +31,7 @@ class ProxyServer {
 
     // Track ongoing connections to match responses to requests
     private var activeConnections: [String: PendingRequest] = [:]
+    private var connectionOrder: [String] = []
 
     init(appGroup: String, packetFlow: NEPacketTunnelFlow, logger: Logger, storage: StorageService) throws {
         self.appGroup = appGroup
@@ -29,48 +41,91 @@ class ProxyServer {
         self.sharedDefaults = UserDefaults(suiteName: appGroup)
         self.tlsInterceptor = TLSInterceptor(appGroup: appGroup, logger: logger)
 
-        // Load rules from shared storage
+        // Load legacy cached rules if present, then refresh from shared SQLite storage
         if let rulesData = sharedDefaults?.data(forKey: "proxyRules"),
-           let loadedRules = try? JSONSerialization.jsonObject(with: rulesData) as? [[String: Any]] {
+            let loadedRules = try? JSONSerialization.jsonObject(with: rulesData) as? [[String: Any]]
+        {
             self.rules = loadedRules
+        }
+
+        Task { [weak self] in
+            await self?.reloadRulesFromStorage()
         }
     }
 
     func start() throws {
-        isRunning = true
+        lock.withLock {
+            isRunning = true
+        }
+        Task { [weak self] in
+            await self?.reloadRulesFromStorage()
+        }
         logger.info("Proxy server started")
     }
 
     func stop() {
-        isRunning = false
+        lock.withLock {
+            isRunning = false
+            activeConnections.removeAll()
+            connectionOrder.removeAll()
+        }
         logger.info("Proxy server stopped")
     }
 
+    func reloadRulesFromStorage() async {
+        do {
+            try await storage.initialize()
+            let groups = try await storage.loadRuleGroups()
+            let enabledRules = groups.filter(\.isEnabled).flatMap(\.rules).filter(\.isEnabled)
+            let encoded = try JSONEncoder().encode(enabledRules)
+            if let serialized = try JSONSerialization.jsonObject(with: encoded) as? [[String: Any]] {
+                lock.withLock {
+                    self.rules = serialized
+                }
+            }
+        } catch {
+            logger.error("Failed to load rules from StorageService: \(error.localizedDescription)")
+        }
+    }
+
     func processPacket(_ packet: Data) -> Data? {
-        // Parse IP packet using Rust core
-        guard let ipPacket = RustCore.parseIPPacket(data: packet) else {
+        guard let ipPacket = RustCore.parseIPPacket(data: packet),
+            ipPacket.`protocol` == 6,
+            let tcpPacket = RustCore.parseTCPPacket(data: ipPacket.payload)
+        else {
             return packet
         }
 
-        // Only handle TCP (protocol 6) for now
-        guard ipPacket.`protocol` == 6 else {
+        let forwardKey = "\(ipPacket.sourceIP):\(tcpPacket.sourcePort)->\(ipPacket.destIP):\(tcpPacket.destPort)"
+        let reverseKey = "\(ipPacket.destIP):\(tcpPacket.destPort)->\(ipPacket.sourceIP):\(tcpPacket.sourcePort)"
+
+        if tcpPacket.flagRst {
+            removeConnections(keys: [forwardKey, reverseKey])
             return packet
         }
 
-        // Parse TCP packet using Rust core
-        guard let tcpPacket = RustCore.parseTCPPacket(data: ipPacket.payload) else {
-            return packet
-        }
-
-        // Check if this is HTTP/HTTPS traffic
-        let isHTTP = tcpPacket.destPort == 80 || tcpPacket.sourcePort == 80
+        let isHTTP =
+            tcpPacket.destPort == 80 || tcpPacket.sourcePort == 80
+            || tcpPacket.destPort == 8080 || tcpPacket.sourcePort == 8080
         let isHTTPS = tcpPacket.destPort == 443 || tcpPacket.sourcePort == 443
 
-        guard (isHTTP || isHTTPS) && !tcpPacket.payload.isEmpty else {
+        guard isHTTP || isHTTPS else {
             return packet
         }
 
-        // Handle HTTPS traffic with TLS interception if available
+        if tcpPacket.payload.isEmpty {
+            if tcpPacket.flagFin {
+                removeConnections(keys: [forwardKey, reverseKey])
+            }
+            return packet
+        }
+
+        defer {
+            if tcpPacket.flagFin {
+                removeConnections(keys: [forwardKey, reverseKey])
+            }
+        }
+
         if isHTTPS && tlsInterceptor.isAvailable {
             return handleHTTPSPacket(
                 tcpPacket: tcpPacket,
@@ -79,87 +134,123 @@ class ProxyServer {
             )
         }
 
-        // Determine if this is a request or response based on port direction
-        let isRequest = tcpPacket.destPort == 80 || tcpPacket.destPort == 443
-        let isResponse = tcpPacket.sourcePort == 80 || tcpPacket.sourcePort == 443
+        let isResponse =
+            tcpPacket.sourcePort == 80 || tcpPacket.sourcePort == 8080 || tcpPacket.sourcePort == 443
+        let isRequest =
+            tcpPacket.destPort == 80 || tcpPacket.destPort == 8080 || tcpPacket.destPort == 443
+
+        if isResponse && !isRequest {
+            return processResponse(packet, ipPacket: ipPacket, tcpPacket: tcpPacket, connectionKey: reverseKey)
+        }
+
+        if let httpRequest = RustCore.parseHTTPRequest(data: tcpPacket.payload) {
+            return processRequest(
+                packet,
+                ipPacket: ipPacket,
+                tcpPacket: tcpPacket,
+                httpRequest: httpRequest,
+                connectionKey: forwardKey
+            )
+        }
 
         if isResponse {
-            // Handle HTTP response
-            return processResponse(packet, ipPacket: ipPacket, tcpPacket: tcpPacket)
+            return processResponse(packet, ipPacket: ipPacket, tcpPacket: tcpPacket, connectionKey: reverseKey)
         }
 
-        // Try to parse HTTP request using Rust core
-        guard let httpRequest = RustCore.parseHTTPRequest(data: tcpPacket.payload) else {
-            return packet
-        }
-
-        logger.info("Captured HTTP request: \(httpRequest.method) \(httpRequest.url)")
-
-        // Generate unique request ID
-        let requestId = UUID().uuidString
-
-        // Track this request for response matching
-        let connectionKey = "\(ipPacket.sourceIP):\(tcpPacket.sourcePort)-\(ipPacket.destIP):\(tcpPacket.destPort)"
-        activeConnections[connectionKey] = PendingRequest(
-            id: requestId,
-            url: httpRequest.url,
-            timestamp: Date()
-        )
-
-        // Save captured request
-        saveCapturedRequest(
-            id: requestId,
-            method: httpRequest.method,
-            url: httpRequest.url,
-            sourceIP: ipPacket.sourceIP,
-            destIP: ipPacket.destIP,
-            sourcePort: tcpPacket.sourcePort,
-            destPort: tcpPacket.destPort,
-            headers: httpRequest.headers,
-            body: httpRequest.body
-        )
-
-        // Match against rules using Rust core
-        if let ruleMatch = RustCore.matchRule(rules: rules, url: httpRequest.url, method: httpRequest.method) {
-            logger.info("Rule matched: \(ruleMatch.ruleId)")
-
-            // Apply rule action
-            if let modifiedPacket = applyRuleAction(
-                httpRequest: httpRequest,
-                action: ruleMatch.action,
-                originalPacket: packet
-            ) {
-                return modifiedPacket
-            }
-        }
-
-        // Return original packet if no modification
         return packet
     }
 
     func updateRules(_ data: Data) {
         logger.info("Updating proxy rules")
-
-        // Parse and store rules
         if let rulesArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
-            self.rules = rulesArray
+            lock.withLock {
+                self.rules = rulesArray
+            }
             sharedDefaults?.set(data, forKey: "proxyRules")
         }
     }
 
     func getStatus() -> [String: Any] {
-        return [
-            "isRunning": isRunning,
-            "rulesCount": rules.count
-        ]
+        lock.withLock {
+            [
+                "isRunning": isRunning,
+                "rulesCount": rules.count,
+                "activeConnections": activeConnections.count,
+            ]
+        }
     }
 
-    // MARK: - Private Methods
+    // MARK: - Request & Rule Processing
+
+    private func processRequest(
+        _ originalPacket: Data,
+        ipPacket: RustIPPacket,
+        tcpPacket: RustTCPPacket,
+        httpRequest: RustHTTPRequest,
+        connectionKey: String
+    ) -> Data? {
+        let fullURL = Self.resolveFullURL(
+            target: httpRequest.url,
+            headers: httpRequest.headers,
+            destIP: ipPacket.destIP,
+            destPort: tcpPacket.destPort
+        )
+        logger.info("Captured HTTP request: \(httpRequest.method) \(fullURL)")
+
+        let requestId = UUID().uuidString
+        let now = Date()
+        let currentRules = lock.withLock { self.rules }
+        let ruleMatch = RustCore.matchRule(rules: currentRules, url: fullURL, method: httpRequest.method)
+
+        var applyCORS = false
+        if let actionType = ruleMatch?.action["type"] as? String, actionType == "cors" {
+            applyCORS = true
+        }
+
+        trackConnection(
+            key: connectionKey,
+            pending: PendingRequest(
+                id: requestId,
+                url: fullURL,
+                timestamp: now,
+                applyCORS: applyCORS
+            )
+        )
+
+        saveCapturedRequest(
+            id: requestId,
+            timestamp: now,
+            method: httpRequest.method,
+            url: fullURL,
+            protocolVersion: httpRequest.protocolVersion,
+            headers: httpRequest.headers,
+            body: httpRequest.body
+        )
+
+        if let ruleMatch {
+            logger.info("Rule matched: \(ruleMatch.ruleId)")
+            if let outcome = applyRuleAction(
+                requestId: requestId,
+                requestTimestamp: now,
+                httpRequest: httpRequest,
+                ipPacket: ipPacket,
+                tcpPacket: tcpPacket,
+                action: ruleMatch.action
+            ) {
+                return outcome
+            }
+        }
+
+        return originalPacket
+    }
 
     private func applyRuleAction(
+        requestId: String,
+        requestTimestamp: Date,
         httpRequest: RustHTTPRequest,
-        action: [String: Any],
-        originalPacket: Data
+        ipPacket: RustIPPacket,
+        tcpPacket: RustTCPPacket,
+        action: [String: Any]
     ) -> Data? {
         guard let actionType = action["type"] as? String else {
             return nil
@@ -167,35 +258,103 @@ class ProxyServer {
 
         switch actionType {
         case "host":
-            if let value = action["value"] as? String {
-                return modifyHostHeader(request: httpRequest, newHost: value)
-            }
-
-        case "redirect":
-            if let value = action["value"] as? String {
-                return createRedirectResponse(location: value)
-            }
-
-        case "statusCode":
-            if let code = action["code"] as? Int {
-                return createStatusCodeResponse(code: code)
-            }
-
-        case "body":
-            if let content = action["content"] as? String {
-                return createBodyResponse(content: content)
+            if let value = action["value"] as? String,
+                let modifiedPayload = modifyHostHeader(request: httpRequest, newHost: value)
+            {
+                return wrapPacket(
+                    ipVersion: ipPacket.version,
+                    sourceIP: ipPacket.sourceIP,
+                    destIP: ipPacket.destIP,
+                    sourcePort: tcpPacket.sourcePort,
+                    destPort: tcpPacket.destPort,
+                    seqNumber: tcpPacket.seqNumber,
+                    ackNumber: tcpPacket.ackNumber,
+                    flagFin: tcpPacket.flagFin,
+                    payload: modifiedPayload
+                )
             }
 
         case "headers":
-            if let headers = action["headers"] as? [String: String] {
-                return modifyHeaders(request: httpRequest, newHeaders: headers)
+            let headers = (action["value"] as? [String: String]) ?? (action["headers"] as? [String: String])
+            if let headers,
+                let modifiedPayload = modifyHeaders(request: httpRequest, newHeaders: headers)
+            {
+                return wrapPacket(
+                    ipVersion: ipPacket.version,
+                    sourceIP: ipPacket.sourceIP,
+                    destIP: ipPacket.destIP,
+                    sourcePort: tcpPacket.sourcePort,
+                    destPort: tcpPacket.destPort,
+                    seqNumber: tcpPacket.seqNumber,
+                    ackNumber: tcpPacket.ackNumber,
+                    flagFin: tcpPacket.flagFin,
+                    payload: modifiedPayload
+                )
+            }
+
+        case "redirect":
+            if let location = action["value"] as? String,
+                !location.contains(where: \.isNewline)
+            {
+                let headers = [
+                    "Location": location,
+                    "Content-Length": "0",
+                    "Connection": "close",
+                ]
+                return buildSyntheticResponsePacket(
+                    requestId: requestId,
+                    requestTimestamp: requestTimestamp,
+                    ipPacket: ipPacket,
+                    tcpPacket: tcpPacket,
+                    statusCode: 302,
+                    headers: headers,
+                    body: Data()
+                )
+            }
+
+        case "statusCode":
+            let code = (action["value"] as? Int) ?? (action["code"] as? Int)
+            if let code, (100...599).contains(code) {
+                let headers = [
+                    "Content-Length": "0",
+                    "Connection": "close",
+                ]
+                return buildSyntheticResponsePacket(
+                    requestId: requestId,
+                    requestTimestamp: requestTimestamp,
+                    ipPacket: ipPacket,
+                    tcpPacket: tcpPacket,
+                    statusCode: code,
+                    headers: headers,
+                    body: Data()
+                )
+            }
+
+        case "body":
+            let content = (action["value"] as? String) ?? (action["content"] as? String)
+            if let content {
+                let body = Data(content.utf8)
+                let headers = [
+                    "Content-Type": "text/plain; charset=utf-8",
+                    "Content-Length": "\(body.count)",
+                    "Connection": "close",
+                ]
+                return buildSyntheticResponsePacket(
+                    requestId: requestId,
+                    requestTimestamp: requestTimestamp,
+                    ipPacket: ipPacket,
+                    tcpPacket: tcpPacket,
+                    statusCode: 200,
+                    headers: headers,
+                    body: httpRequest.method.uppercased() == "HEAD" ? Data() : body
+                )
             }
 
         case "cors":
-            return addCORSHeaders(request: httpRequest)
+            // Applied on the HTTP response in processResponse via PendingRequest.applyCORS
+            return nil
 
         case "intercept":
-            // Mark for interception - handled at higher level
             logger.info("Request intercepted for manual modification")
             return nil
 
@@ -206,9 +365,104 @@ class ProxyServer {
         return nil
     }
 
+    private func buildSyntheticResponsePacket(
+        requestId: String,
+        requestTimestamp: Date,
+        ipPacket: RustIPPacket,
+        tcpPacket: RustTCPPacket,
+        statusCode: Int,
+        headers: [String: String],
+        body: Data
+    ) -> Data? {
+        let forwardKey = "\(ipPacket.sourceIP):\(tcpPacket.sourcePort)->\(ipPacket.destIP):\(tcpPacket.destPort)"
+        removeConnections(keys: [forwardKey])
+
+        let responseBytes = Self.serializeHTTPResponse(
+            protocolVersion: "HTTP/1.1",
+            statusCode: statusCode,
+            reasonPhrase: HTTPURLResponse.localizedString(forStatusCode: statusCode).capitalized,
+            headers: headers,
+            body: body
+        )
+
+        updateCapturedRequestWithResponse(
+            requestId: requestId,
+            statusCode: statusCode,
+            responseHeaders: headers,
+            responseBody: body,
+            duration: Date().timeIntervalSince(requestTimestamp)
+        )
+
+        let nextAck = tcpPacket.seqNumber &+ UInt32(tcpPacket.payload.count)
+        return wrapPacket(
+            ipVersion: ipPacket.version,
+            sourceIP: ipPacket.destIP,
+            destIP: ipPacket.sourceIP,
+            sourcePort: tcpPacket.destPort,
+            destPort: tcpPacket.sourcePort,
+            seqNumber: tcpPacket.ackNumber,
+            ackNumber: nextAck,
+            flagFin: true,
+            payload: responseBytes
+        )
+    }
+
+    private func wrapPacket(
+        ipVersion: UInt8,
+        sourceIP: String,
+        destIP: String,
+        sourcePort: UInt16,
+        destPort: UInt16,
+        seqNumber: UInt32,
+        ackNumber: UInt32,
+        flagFin: Bool,
+        payload: Data
+    ) -> Data? {
+        guard
+            let tcpSegment = RustCore.buildTCPPacket(
+                sourceIP: sourceIP,
+                destIP: destIP,
+                sourcePort: sourcePort,
+                destPort: destPort,
+                seqNumber: seqNumber,
+                ackNumber: ackNumber,
+                flagSyn: false,
+                flagAck: true,
+                flagFin: flagFin,
+                flagRst: false,
+                flagPsh: true,
+                windowSize: 65535,
+                payload: payload
+            )
+        else {
+            return nil
+        }
+
+        return RustCore.buildIPPacket(
+            version: ipVersion,
+            protocol: 6,
+            sourceIP: sourceIP,
+            destIP: destIP,
+            payload: tcpSegment
+        )
+    }
+
+    private static func setHeaderCaseInsensitive(
+        in headers: inout [String: String],
+        name: String,
+        value: String
+    ) {
+        let lower = name.lowercased()
+        for existing in Array(headers.keys) where existing.lowercased() == lower {
+            headers.removeValue(forKey: existing)
+        }
+        headers[name] = value
+    }
+
     private func modifyHostHeader(request: RustHTTPRequest, newHost: String) -> Data? {
+        guard !newHost.contains(where: \.isNewline) else { return nil }
         var modifiedHeaders = request.headers
-        modifiedHeaders["Host"] = newHost
+        Self.setHeaderCaseInsensitive(in: &modifiedHeaders, name: "Host", value: newHost)
 
         return reconstructHTTPRequest(
             method: request.method,
@@ -221,8 +475,9 @@ class ProxyServer {
 
     private func modifyHeaders(request: RustHTTPRequest, newHeaders: [String: String]) -> Data? {
         var modifiedHeaders = request.headers
-        for (key, value) in newHeaders {
-            modifiedHeaders[key] = value
+        for (key, value) in newHeaders
+        where !key.contains(where: \.isNewline) && !value.contains(where: \.isNewline) {
+            Self.setHeaderCaseInsensitive(in: &modifiedHeaders, name: key, value: value)
         }
 
         return reconstructHTTPRequest(
@@ -234,19 +489,14 @@ class ProxyServer {
         )
     }
 
-    private func addCORSHeaders(request: RustHTTPRequest) -> Data? {
-        var modifiedHeaders = request.headers
-        modifiedHeaders["Access-Control-Allow-Origin"] = "*"
-        modifiedHeaders["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-        modifiedHeaders["Access-Control-Allow-Headers"] = "*"
-
-        return reconstructHTTPRequest(
-            method: request.method,
-            url: request.url,
-            protocolVersion: request.protocolVersion,
-            headers: modifiedHeaders,
-            body: request.body
+    private static func applyCORSHeaders(to headers: inout [String: String]) {
+        setHeaderCaseInsensitive(in: &headers, name: "Access-Control-Allow-Origin", value: "*")
+        setHeaderCaseInsensitive(
+            in: &headers,
+            name: "Access-Control-Allow-Methods",
+            value: "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS"
         )
+        setHeaderCaseInsensitive(in: &headers, name: "Access-Control-Allow-Headers", value: "*")
     }
 
     private func reconstructHTTPRequest(
@@ -257,90 +507,164 @@ class ProxyServer {
         body: Data?
     ) -> Data? {
         var requestString = "\(method) \(url) \(protocolVersion)\r\n"
-
         for (key, value) in headers {
             requestString += "\(key): \(value)\r\n"
         }
-
         requestString += "\r\n"
 
         var data = Data(requestString.utf8)
-        if let body = body {
+        if let body {
             data.append(body)
         }
-
         return data
     }
 
-    private func createRedirectResponse(location: String) -> Data {
-        let response = """
-        HTTP/1.1 302 Found\r
-        Location: \(location)\r
-        Content-Length: 0\r
-        Connection: close\r
-        \r
-
-        """
-        return Data(response.utf8)
-    }
-
-    private func createStatusCodeResponse(code: Int) -> Data {
-        let statusText = HTTPURLResponse.localizedString(forStatusCode: code)
-        let response = """
-        HTTP/1.1 \(code) \(statusText)\r
-        Content-Length: 0\r
-        Connection: close\r
-        \r
-
-        """
-        return Data(response.utf8)
-    }
-
-    private func createBodyResponse(content: String) -> Data {
-        let body = content.data(using: .utf8) ?? Data()
-        let response = """
-        HTTP/1.1 200 OK\r
-        Content-Type: text/plain; charset=utf-8\r
-        Content-Length: \(body.count)\r
-        Connection: close\r
-        \r
-
-        """
-        var data = Data(response.utf8)
+    private static func serializeHTTPResponse(
+        protocolVersion: String,
+        statusCode: Int,
+        reasonPhrase: String,
+        headers: [String: String],
+        body: Data
+    ) -> Data {
+        var out = "\(protocolVersion) \(statusCode) \(reasonPhrase)\r\n"
+        for (key, value) in headers {
+            out += "\(key): \(value)\r\n"
+        }
+        out += "\r\n"
+        var data = Data(out.utf8)
         data.append(body)
         return data
     }
 
+    static func resolveFullURL(
+        target: String,
+        headers: [String: String],
+        destIP: String,
+        destPort: UInt16
+    ) -> String {
+        let lower = target.lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            return target
+        }
+
+        let scheme = destPort == 443 ? "https" : "http"
+        let hostHeader = headers.first { $0.key.lowercased() == "host" }?
+            .value
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let authority: String
+        if let hostHeader, !hostHeader.isEmpty {
+            authority = hostHeader
+        } else {
+            let formattedIP = destIP.contains(":") && !destIP.hasPrefix("[") ? "[\(destIP)]" : destIP
+            let isDefaultPort = (scheme == "http" && destPort == 80) || (scheme == "https" && destPort == 443)
+            authority = isDefaultPort ? formattedIP : "\(formattedIP):\(destPort)"
+        }
+
+        if target == "*" {
+            return "\(scheme)://\(authority)/"
+        }
+        let path = target.hasPrefix("/") ? target : "/\(target)"
+        return "\(scheme)://\(authority)\(path)"
+    }
+
+    private static func redactedHeaders(_ headers: [String: String]) -> [String: String] {
+        var result = headers
+        for key in headers.keys {
+            let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if sensitiveHeaderNames.contains(normalized) {
+                result[key] = "[redacted]"
+            }
+        }
+        return result
+    }
+
+    // MARK: - Connection Tracking
+
+    private func trackConnection(key: String, pending: PendingRequest) {
+        let now = pending.timestamp
+        lock.withLock {
+            // Evict expired connections first
+            let expiredKeys = activeConnections.compactMap { entryKey, req in
+                now.timeIntervalSince(req.timestamp) > Self.connectionTTL ? entryKey : nil
+            }
+            if !expiredKeys.isEmpty {
+                let expiredSet = Set(expiredKeys)
+                for k in expiredKeys {
+                    activeConnections.removeValue(forKey: k)
+                }
+                connectionOrder.removeAll { expiredSet.contains($0) }
+            }
+
+            if activeConnections[key] != nil {
+                connectionOrder.removeAll { $0 == key }
+            } else {
+                while activeConnections.count >= Self.maxActiveConnections, !connectionOrder.isEmpty {
+                    let oldest = connectionOrder.removeFirst()
+                    activeConnections.removeValue(forKey: oldest)
+                }
+            }
+
+            activeConnections[key] = pending
+            connectionOrder.append(key)
+        }
+    }
+
+    private func popConnection(key: String) -> PendingRequest? {
+        lock.withLock {
+            guard let pending = activeConnections.removeValue(forKey: key) else {
+                return nil
+            }
+            connectionOrder.removeAll { $0 == key }
+            return pending
+        }
+    }
+
+    private func removeConnections(keys: [String]) {
+        let keySet = Set(keys)
+        lock.withLock {
+            for key in keySet {
+                activeConnections.removeValue(forKey: key)
+            }
+            connectionOrder.removeAll { keySet.contains($0) }
+        }
+    }
+
+    // MARK: - Persistence
+
     private func saveCapturedRequest(
         id: String,
+        timestamp: Date,
         method: String,
         url: String,
-        sourceIP: String,
-        destIP: String,
-        sourcePort: UInt16,
-        destPort: UInt16,
+        protocolVersion: String,
         headers: [String: String],
         body: Data?
     ) {
-        // Create captured request model
-        let request = CapturedRequest(
+        let normalizedVersion =
+            protocolVersion.uppercased().hasPrefix("HTTP/") ? protocolVersion : "HTTP/1.1"
+        var request = CapturedRequest(
             id: id,
-            timestamp: Date(),
+            timestamp: timestamp,
             method: method,
             url: url,
             statusCode: nil,
             duration: nil,
             requestSize: Int64(body?.count ?? 0),
             responseSize: 0,
-            processName: nil, // TODO: Extract from packet metadata
+            processName: nil,
             processId: nil,
-            protocolVersion: "HTTP/1.1",
+            protocolVersion: normalizedVersion,
             isIntercepted: false
         )
+        request.requestHeaders = Self.redactedHeaders(headers)
+        request.requestBody = body
 
-        // Save to database asynchronously
+        let storage = self.storage
+        let logger = self.logger
         Task {
             do {
+                try await storage.initialize()
                 try await storage.saveCapturedRequest(request)
             } catch {
                 logger.error("Failed to save captured request: \(error.localizedDescription)")
@@ -355,82 +679,55 @@ class ProxyServer {
         ipPacket: RustIPPacket,
         originalPacket: Data
     ) -> Data? {
-        // Extract SNI (Server Name Indication) from TLS ClientHello
         guard let serverName = extractSNI(from: tcpPacket.payload) else {
             logger.warning("Failed to extract SNI from TLS packet")
             return originalPacket
         }
 
         logger.info("Intercepting HTTPS connection to \(serverName)")
-
-        // TODO: Implement full TLS interception flow:
-        // 1. Extract TLS ClientHello and parse SNI
-        // 2. Use TLSInterceptor to generate certificate for serverName
-        // 3. Establish connection to real server
-        // 4. Decrypt client -> proxy traffic
-        // 5. Re-encrypt proxy -> server traffic
-        // 6. Parse decrypted HTTP request
-        // 7. Apply rules and modifications
-        // 8. Forward to server and capture response
-
-        // For now, just pass through
         return originalPacket
     }
 
     private func extractSNI(from tlsData: Data) -> String? {
-        // Parse TLS ClientHello to extract SNI
-        // TLS Record: Type (1 byte) | Version (2 bytes) | Length (2 bytes) | Data
-        guard tlsData.count > 5 else { return nil }
+        let bytes = [UInt8](tlsData)
+        guard bytes.count > 9, bytes[0] == 0x16 else { return nil }
 
-        let recordType = tlsData[0]
-        guard recordType == 0x16 else { return nil } // Handshake
-
-        // Skip to handshake payload
         var offset = 5
-        guard tlsData.count > offset + 4 else { return nil }
+        guard bytes[offset] == 0x01 else { return nil }
 
-        let handshakeType = tlsData[offset]
-        guard handshakeType == 0x01 else { return nil } // ClientHello
-
-        // Skip handshake header (4 bytes) + version (2 bytes) + random (32 bytes)
+        // Skip handshake header (4) + version (2) + random (32)
         offset += 4 + 2 + 32
+        guard offset < bytes.count else { return nil }
 
-        // Skip session ID
-        guard tlsData.count > offset else { return nil }
-        let sessionIDLength = Int(tlsData[offset])
+        let sessionIDLength = Int(bytes[offset])
         offset += 1 + sessionIDLength
+        guard offset + 2 <= bytes.count else { return nil }
 
-        // Skip cipher suites
-        guard tlsData.count > offset + 2 else { return nil }
-        let cipherSuitesLength = Int(tlsData[offset]) << 8 | Int(tlsData[offset + 1])
+        let cipherSuitesLength = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
         offset += 2 + cipherSuitesLength
+        guard offset < bytes.count else { return nil }
 
-        // Skip compression methods
-        guard tlsData.count > offset else { return nil }
-        let compressionMethodsLength = Int(tlsData[offset])
+        let compressionMethodsLength = Int(bytes[offset])
         offset += 1 + compressionMethodsLength
+        guard offset + 2 <= bytes.count else { return nil }
 
-        // Parse extensions
-        guard tlsData.count > offset + 2 else { return nil }
-        let extensionsLength = Int(tlsData[offset]) << 8 | Int(tlsData[offset + 1])
+        let extensionsLength = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
         offset += 2
 
-        let extensionsEnd = offset + extensionsLength
-        while offset < extensionsEnd && offset + 4 < tlsData.count {
-            let extensionType = Int(tlsData[offset]) << 8 | Int(tlsData[offset + 1])
-            let extensionLength = Int(tlsData[offset + 2]) << 8 | Int(tlsData[offset + 3])
+        let extensionsEnd = min(offset + extensionsLength, bytes.count)
+        while offset + 4 <= extensionsEnd {
+            let extensionType = (Int(bytes[offset]) << 8) | Int(bytes[offset + 1])
+            let extensionLength = (Int(bytes[offset + 2]) << 8) | Int(bytes[offset + 3])
             offset += 4
+            guard offset + extensionLength <= extensionsEnd else { return nil }
 
-            // SNI extension type is 0x0000
             if extensionType == 0x0000 {
-                // SNI data: List Length (2) | Type (1) | Length (2) | Name
-                guard offset + 5 < tlsData.count else { return nil }
-                let nameLength = Int(tlsData[offset + 3]) << 8 | Int(tlsData[offset + 4])
-                offset += 5
-
-                guard offset + nameLength <= tlsData.count else { return nil }
-                let nameData = tlsData[offset..<(offset + nameLength)]
-                return String(data: nameData, encoding: .utf8)
+                guard extensionLength >= 5 else { return nil }
+                let nameType = bytes[offset + 2]
+                let nameLength = (Int(bytes[offset + 3]) << 8) | Int(bytes[offset + 4])
+                guard nameType == 0x00, 5 + nameLength <= extensionLength else { return nil }
+                let nameBytes = bytes[(offset + 5)..<(offset + 5 + nameLength)]
+                return String(bytes: nameBytes, encoding: .utf8)
             }
 
             offset += extensionLength
@@ -444,74 +741,105 @@ class ProxyServer {
     private func processResponse(
         _ packet: Data,
         ipPacket: RustIPPacket,
-        tcpPacket: RustTCPPacket
+        tcpPacket: RustTCPPacket,
+        connectionKey: String
     ) -> Data? {
-        // Generate connection key (reversed for response)
-        let connectionKey = "\(ipPacket.sourceIP):\(tcpPacket.sourcePort)-\(ipPacket.destIP):\(tcpPacket.destPort)"
-
-        // Check if we have a pending request for this connection
-        guard let pendingRequest = activeConnections[connectionKey] else {
-            return packet // No matching request, pass through
+        guard let response = Self.parseHTTPResponse(from: tcpPacket.payload) else {
+            return packet
         }
 
-        // Try to parse HTTP response
-        guard let response = parseHTTPResponse(from: tcpPacket.payload) else {
+        guard let pendingRequest = popConnection(key: connectionKey) else {
             return packet
         }
 
         logger.info("Captured HTTP response: \(response.statusCode) for \(pendingRequest.url)")
 
-        // Update the stored request with response data
+        var responseHeaders = response.headers
+        var outputPacket: Data? = packet
+
+        if pendingRequest.applyCORS {
+            Self.applyCORSHeaders(to: &responseHeaders)
+            let modifiedResponseBytes = Self.serializeHTTPResponse(
+                protocolVersion: response.protocolVersion,
+                statusCode: response.statusCode,
+                reasonPhrase: response.reasonPhrase,
+                headers: responseHeaders,
+                body: response.body
+            )
+            if let wrapped = wrapPacket(
+                ipVersion: ipPacket.version,
+                sourceIP: ipPacket.sourceIP,
+                destIP: ipPacket.destIP,
+                sourcePort: tcpPacket.sourcePort,
+                destPort: tcpPacket.destPort,
+                seqNumber: tcpPacket.seqNumber,
+                ackNumber: tcpPacket.ackNumber,
+                flagFin: tcpPacket.flagFin,
+                payload: modifiedResponseBytes
+            ) {
+                outputPacket = wrapped
+            }
+        }
+
         updateCapturedRequestWithResponse(
             requestId: pendingRequest.id,
             statusCode: response.statusCode,
-            responseHeaders: response.headers,
+            responseHeaders: responseHeaders,
             responseBody: response.body,
             duration: Date().timeIntervalSince(pendingRequest.timestamp)
         )
 
-        // Clean up completed connection
-        activeConnections.removeValue(forKey: connectionKey)
-
-        return packet
+        return outputPacket
     }
 
-    private func parseHTTPResponse(from data: Data) -> HTTPResponse? {
-        guard let responseString = String(data: data, encoding: .utf8),
-              let firstLine = responseString.components(separatedBy: "\r\n").first else {
+    static func parseHTTPResponse(from data: Data) -> HTTPResponse? {
+        guard let separatorRange = data.range(of: headerDelimiter) else {
             return nil
         }
 
-        // Parse status line: HTTP/1.1 200 OK
-        let components = firstLine.components(separatedBy: " ")
-        guard components.count >= 2,
-              let statusCode = Int(components[1]) else {
+        let headerData = data[..<separatorRange.lowerBound]
+        guard let headerString = String(data: headerData, encoding: .utf8)
+            ?? String(data: headerData, encoding: .isoLatin1)
+        else {
             return nil
         }
 
-        // Parse headers
+        let lines = headerString.components(separatedBy: lineDelimiter)
+        guard let statusLine = lines.first else {
+            return nil
+        }
+
+        let statusParts = statusLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        guard statusParts.count >= 2,
+            statusParts[0].uppercased().hasPrefix("HTTP/"),
+            let statusCode = Int(statusParts[1]),
+            (100...599).contains(statusCode)
+        else {
+            return nil
+        }
+
+        let protocolVersion = String(statusParts[0])
+        let reasonPhrase =
+            statusParts.count >= 3
+            ? String(statusParts[2])
+            : HTTPURLResponse.localizedString(forStatusCode: statusCode).capitalized
+
         var headers: [String: String] = [:]
-        let lines = responseString.components(separatedBy: "\r\n")
-        var bodyStartIndex = 0
-
-        for (index, line) in lines.enumerated() {
-            if line.isEmpty {
-                bodyStartIndex = index + 1
-                break
-            }
-            if index > 0, let colonIndex = line.firstIndex(of: ":") {
+        for line in lines.dropFirst() where !line.isEmpty {
+            if let colonIndex = line.firstIndex(of: ":") {
                 let key = String(line[..<colonIndex]).trimmingCharacters(in: .whitespaces)
                 let value = String(line[line.index(after: colonIndex)...]).trimmingCharacters(in: .whitespaces)
-                headers[key] = value
+                if !key.isEmpty {
+                    setHeaderCaseInsensitive(in: &headers, name: key, value: value)
+                }
             }
         }
 
-        // Extract body
-        let headerEnd = lines[..<bodyStartIndex].joined(separator: "\r\n").count + 2
-        let body = headerEnd < data.count ? data[headerEnd...] : Data()
-
+        let body = Data(data[separatorRange.upperBound...])
         return HTTPResponse(
+            protocolVersion: protocolVersion,
             statusCode: statusCode,
+            reasonPhrase: reasonPhrase,
             headers: headers,
             body: body
         )
@@ -524,27 +852,27 @@ class ProxyServer {
         responseBody: Data,
         duration: TimeInterval
     ) {
+        let redactedResponseHeaders = Self.redactedHeaders(responseHeaders)
+        let storage = self.storage
+        let logger = self.logger
         Task {
             do {
-                // Load existing requests to find the one to update
-                let requests = try await storage.loadCapturedRequests(limit: 1000)
-
-                guard var existingRequest = requests.first(where: { $0.id == requestId }) else {
+                try await storage.initialize()
+                // Use storage.capture(id:) so lazy-loaded requestHeaders and requestBody are preserved!
+                guard let existingRequest = try await storage.capture(id: requestId) else {
                     logger.error("Could not find request \(requestId) to update with response")
                     return
                 }
 
-                // Update with response data
-                let responseSize = Int64(responseBody.count)
                 var updatedRequest = CapturedRequest(
                     id: existingRequest.id,
                     timestamp: existingRequest.timestamp,
                     method: existingRequest.method,
                     url: existingRequest.url,
                     statusCode: statusCode,
-                    duration: duration,
+                    duration: duration.isFinite && duration >= 0 ? duration : 0,
                     requestSize: existingRequest.requestSize,
-                    responseSize: responseSize,
+                    responseSize: Int64(responseBody.count),
                     processName: existingRequest.processName,
                     processId: existingRequest.processId,
                     protocolVersion: existingRequest.protocolVersion,
@@ -552,12 +880,11 @@ class ProxyServer {
                 )
 
                 updatedRequest.requestHeaders = existingRequest.requestHeaders
-                updatedRequest.responseHeaders = responseHeaders
                 updatedRequest.requestBody = existingRequest.requestBody
+                updatedRequest.responseHeaders = redactedResponseHeaders
                 updatedRequest.responseBody = responseBody
 
                 try await storage.saveCapturedRequest(updatedRequest)
-
                 logger.info("Updated request \(requestId) with response data")
             } catch {
                 logger.error("Failed to update captured request with response: \(error.localizedDescription)")
@@ -568,14 +895,17 @@ class ProxyServer {
 
 // MARK: - Helper Structures
 
-struct PendingRequest {
+struct PendingRequest: Sendable {
     let id: String
     let url: String
     let timestamp: Date
+    let applyCORS: Bool
 }
 
-struct HTTPResponse {
+struct HTTPResponse: Sendable {
+    let protocolVersion: String
     let statusCode: Int
+    let reasonPhrase: String
     let headers: [String: String]
     let body: Data
 }

@@ -22,6 +22,15 @@ pub struct ParsedResponse {
     pub body: Option<Bytes>,
 }
 
+fn remove_header_case_insensitive(headers: &mut HashMap<String, String>, name: &str) {
+    headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
+}
+
+fn set_header_case_insensitive(headers: &mut HashMap<String, String>, name: &str, value: String) {
+    remove_header_case_insensitive(headers, name);
+    headers.insert(name.to_string(), value);
+}
+
 pub fn parse_request_impl(data: &[u8]) -> Result<ProxyRequest, ProxyError> {
     let split = data
         .windows(4)
@@ -46,7 +55,7 @@ pub fn parse_request_impl(data: &[u8]) -> Result<ProxyRequest, ProxyError> {
     let mut headers = HashMap::new();
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(ProxyError::InvalidRequest)?;
-        headers.insert(name.trim().to_owned(), value.trim().to_owned());
+        set_header_case_insensitive(&mut headers, name.trim(), value.trim().to_owned());
     }
     let payload = &data[split + 4..];
     Ok(ProxyRequest {
@@ -64,7 +73,7 @@ pub fn apply_rule_action_impl(
 ) -> Result<Vec<u8>, ProxyError> {
     match action {
         RuleAction::Host { value } => {
-            request.headers.insert("Host".to_string(), value);
+            set_header_case_insensitive(&mut request.headers, "Host", value);
         }
         RuleAction::Redirect { value } => {
             request.url = value;
@@ -74,16 +83,15 @@ pub fn apply_rule_action_impl(
         }
         RuleAction::Headers { headers } => {
             for (k, v) in headers {
-                request.headers.insert(k, v);
+                set_header_case_insensitive(&mut request.headers, &k, v);
             }
         }
         RuleAction::Body { content } => {
-            request.body = Some(content.into_bytes());
-            if let Some(body) = &request.body {
-                request
-                    .headers
-                    .insert("Content-Length".to_string(), body.len().to_string());
-            }
+            let bytes = content.into_bytes();
+            let len = bytes.len();
+            request.body = Some(bytes);
+            remove_header_case_insensitive(&mut request.headers, "Transfer-Encoding");
+            set_header_case_insensitive(&mut request.headers, "Content-Length", len.to_string());
         }
         RuleAction::File { .. } => {
             // File serving is handled at a higher level
@@ -149,13 +157,11 @@ pub fn create_response(
 
     let mut response = format!("HTTP/1.1 {} {}\r\n", status, status_text);
 
-    // Add Content-Length if body is present
+    // Update Content-Length case-insensitively and clear stale Transfer-Encoding
     let mut headers = headers;
-    if let Some(ref body) = body {
-        headers.insert("Content-Length".to_string(), body.len().to_string());
-    } else {
-        headers.insert("Content-Length".to_string(), "0".to_string());
-    }
+    remove_header_case_insensitive(&mut headers, "Transfer-Encoding");
+    let body_len = body.as_ref().map_or(0, Vec::len);
+    set_header_case_insensitive(&mut headers, "Content-Length", body_len.to_string());
 
     for (key, value) in headers {
         response.push_str(&format!("{}: {}\r\n", key, value));
@@ -256,5 +262,48 @@ mod tests {
         assert!(parse_request_impl(b"POST / HTTP/1.1\r\n").is_err());
         let request = parse_request_impl(b"POST / HTTP/1.1\r\n\r\n\xff\0\r\n").unwrap();
         assert_eq!(request.body.unwrap(), b"\xff\0\r\n");
+    }
+
+    #[test]
+    fn test_case_insensitive_header_updates_and_stale_transfer_encoding_removal() {
+        let raw = b"POST /api HTTP/1.1\r\nhost: old.example.com\r\ncontent-length: 3\r\ntransfer-encoding: chunked\r\n\r\nabc";
+        let req = parse_request_impl(raw).unwrap();
+
+        let host_updated = apply_rule_action_impl(
+            req.clone(),
+            RuleAction::Host {
+                value: "new.example.com".to_string(),
+            },
+        )
+        .unwrap();
+        let reparsed_host = parse_request_impl(&host_updated).unwrap();
+        let host_keys: Vec<_> = reparsed_host
+            .headers
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("host"))
+            .collect();
+        assert_eq!(host_keys.len(), 1);
+        assert_eq!(reparsed_host.headers.get("Host").unwrap(), "new.example.com");
+
+        let body_updated = apply_rule_action_impl(
+            req,
+            RuleAction::Body {
+                content: "hello world".to_string(),
+            },
+        )
+        .unwrap();
+        let reparsed_body = parse_request_impl(&body_updated).unwrap();
+        let cl_keys: Vec<_> = reparsed_body
+            .headers
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("content-length"))
+            .collect();
+        assert_eq!(cl_keys.len(), 1);
+        assert_eq!(reparsed_body.headers.get("Content-Length").unwrap(), "11");
+        assert!(!reparsed_body
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("transfer-encoding")));
+        assert_eq!(reparsed_body.body.unwrap(), b"hello world");
     }
 }

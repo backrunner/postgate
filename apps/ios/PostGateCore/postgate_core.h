@@ -5,6 +5,15 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#if !defined(__clang__)
+#ifndef _Nonnull
+#define _Nonnull
+#endif
+#ifndef _Nullable
+#define _Nullable
+#endif
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -12,9 +21,9 @@ extern "C" {
 #ifdef POSTGATE_CERTIFICATE_LAB
 // Certificate structure
 typedef struct {
-    const char* certificate_pem;
-    const char* private_key_pem;
-    const char* common_name;
+    const char* _Nullable certificate_pem;
+    const char* _Nullable private_key_pem;
+    const char* _Nullable common_name;
     int64_t expires_at;
 } CACertificate;
 
@@ -34,27 +43,44 @@ typedef struct {
 } CertificateResult;
 
 // Generate CA certificate
-CertificateResult postgate_generate_certificate(const char* common_name);
+CertificateResult postgate_generate_certificate(const char* _Nullable common_name);
 
 // Free certificate memory
-void postgate_free_certificate(CACertificate* cert);
+void postgate_free_certificate(CACertificate* _Nullable cert);
 
 #endif
 
-// Parse IP packet
+// Owned byte buffer returned by packet builders
+typedef struct {
+    uint8_t* _Nullable data;
+    size_t len;
+} ByteBuffer;
+
+void postgate_free_byte_buffer(ByteBuffer* _Nullable buffer);
+
+// Parse & build IP packet
 typedef struct {
     uint8_t version;
     uint8_t protocol;
-    const char* source_ip;
-    const char* dest_ip;
-    const uint8_t* payload;
+    const char* _Nullable source_ip;
+    const char* _Nullable dest_ip;
+    const uint8_t* _Nullable payload;
     size_t payload_len;
 } IPPacket;
 
-IPPacket* postgate_parse_ip_packet(const uint8_t* data, size_t len);
-void postgate_free_ip_packet(IPPacket* packet);
+IPPacket* _Nullable postgate_parse_ip_packet(const uint8_t* _Nullable data, size_t len);
+void postgate_free_ip_packet(IPPacket* _Nullable packet);
 
-// Parse TCP packet
+ByteBuffer* _Nullable postgate_build_ip_packet(
+    uint8_t version,
+    uint8_t protocol,
+    const char* _Nonnull source_ip,
+    const char* _Nonnull dest_ip,
+    const uint8_t* _Nullable payload,
+    size_t payload_len
+);
+
+// Parse & build TCP packet
 typedef struct {
     uint16_t source_port;
     uint16_t dest_port;
@@ -64,36 +90,57 @@ typedef struct {
     bool flag_ack;
     bool flag_fin;
     bool flag_rst;
-    const uint8_t* payload;
+    const uint8_t* _Nullable payload;
     size_t payload_len;
 } TCPPacket;
 
-TCPPacket* postgate_parse_tcp_packet(const uint8_t* data, size_t len);
-void postgate_free_tcp_packet(TCPPacket* packet);
+TCPPacket* _Nullable postgate_parse_tcp_packet(const uint8_t* _Nullable data, size_t len);
+void postgate_free_tcp_packet(TCPPacket* _Nullable packet);
+
+ByteBuffer* _Nullable postgate_build_tcp_packet(
+    const char* _Nullable source_ip,
+    const char* _Nullable dest_ip,
+    uint16_t source_port,
+    uint16_t dest_port,
+    uint32_t seq_number,
+    uint32_t ack_number,
+    bool flag_syn,
+    bool flag_ack,
+    bool flag_fin,
+    bool flag_rst,
+    bool flag_psh,
+    uint16_t window_size,
+    const uint8_t* _Nullable payload,
+    size_t payload_len
+);
 
 // HTTP request parsing
 typedef struct {
-    const char* method;
-    const char* url;
-    const char* protocol_version;
-    const char* headers_json;  // JSON string of headers
-    const uint8_t* body;
+    const char* _Nullable method;
+    const char* _Nullable url;
+    const char* _Nullable protocol_version;
+    const char* _Nullable headers_json;  // JSON string of headers
+    const uint8_t* _Nullable body;
     size_t body_len;
 } HTTPRequest;
 
-HTTPRequest* postgate_parse_http_request(const uint8_t* data, size_t len);
-void postgate_free_http_request(HTTPRequest* request);
+HTTPRequest* _Nullable postgate_parse_http_request(const uint8_t* _Nullable data, size_t len);
+void postgate_free_http_request(HTTPRequest* _Nullable request);
 
-bool postgate_valid_regex(const char* pattern);
+bool postgate_valid_regex(const char* _Nullable pattern);
 
 // Rule matching
 typedef struct {
-    const char* rule_id;
-    const char* action_json;  // JSON string of action
+    const char* _Nullable rule_id;
+    const char* _Nullable action_json;  // JSON string of action
 } RuleMatch;
 
-RuleMatch* postgate_match_rule(const char* rules_json, const char* url, const char* method);
-void postgate_free_rule_match(RuleMatch* match);
+RuleMatch* _Nullable postgate_match_rule(
+    const char* _Nonnull rules_json,
+    const char* _Nonnull url,
+    const char* _Nonnull method
+);
+void postgate_free_rule_match(RuleMatch* _Nullable match);
 
 #ifdef __cplusplus
 }

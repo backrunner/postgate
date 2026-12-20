@@ -81,13 +81,20 @@ if command -v xwin >/dev/null 2>&1 || cargo xwin --help >/dev/null 2>&1; then
   XWIN_CACHE="${XWIN_CACHE_DIR:-$HOME/.cache/cargo-xwin/xwin}"
   if [[ -d "$XWIN_CACHE" ]]; then
     ok "xwin sdk cache present at $XWIN_CACHE"
+  elif command -v xwin >/dev/null 2>&1; then
+    log "priming xwin SDK cache via xwin splat (first run downloads ~600 MB)..."
+    mkdir -p "$XWIN_CACHE"
+    xwin --accept-license --arch x86_64 splat --output "$XWIN_CACHE" >/dev/null 2>&1 || \
+      warn "xwin SDK wasn't pre-downloaded; first 'package:win' will fetch it automatically."
   else
-    log "priming xwin SDK cache (first run downloads ~600 MB)..."
-    # The --accept-license is required; Microsoft's distributable EULA.
-    cargo xwin build --help >/dev/null 2>&1 || true
-    # Explicit SDK download. Uses rustup's target_triple config.
-    (cd /tmp && cargo xwin --accept-license download 2>/dev/null) || \
-      warn "xwin SDK wasn't pre-downloaded; first 'package:win' will fetch it."
+    log "priming xwin SDK cache via temporary probe crate..."
+    PROBE_DIR="$(mktemp -d)"
+    (
+      cd "$PROBE_DIR"
+      cargo init --bin --name xwin_probe --vcs none >/dev/null 2>&1 && \
+      XWIN_ACCEPT_LICENSE=1 cargo xwin check --target x86_64-pc-windows-msvc >/dev/null 2>&1
+    ) || warn "xwin SDK wasn't pre-downloaded; first 'package:win' will fetch it automatically."
+    rm -rf "$PROBE_DIR"
   fi
 fi
 

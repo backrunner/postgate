@@ -35,12 +35,27 @@ cd "$ROOT"
 
 mkdir -p "$BUNDLE_OUT"
 
+FRONTEND_BUILT=0
 # Shared frontend build once per invocation.
 build_frontend() {
+  if [[ "$FRONTEND_BUILT" -eq 1 ]]; then
+    return 0
+  fi
   log "pnpm install (frozen lockfile disabled — allow cache reuse)"
   pnpm install --prefer-offline
   log "building workspace packages (@postgate/shared, plugin-sdk, inject-client)"
   pnpm run build:packages
+  FRONTEND_BUILT=1
+}
+
+# Build extra Tauri CLI args (disable signed updater artifacts when no signing key is set).
+tauri_build_with_args() {
+  local extra_args=()
+  if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+    warn "TAURI_SIGNING_PRIVATE_KEY is unset — disabling signed updater artifacts for local bundle"
+    extra_args+=(--config '{"bundle":{"createUpdaterArtifacts":false}}')
+  fi
+  pnpm --filter @postgate/desktop exec tauri build "${extra_args[@]}" "$@"
 }
 
 # Copy tauri's bundle output for the given triple into dist-bundles/.
@@ -49,33 +64,48 @@ collect_bundle() {
   local src="$DESKTOP/src-tauri/target/${triple}/release/bundle"
   [[ -d "$src" ]] || { warn "no bundle dir for $triple at $src"; return 0; }
 
+  local prev_nullglob
+  prev_nullglob="$(shopt -p nullglob || true)"
+  shopt -s nullglob
+
   # dmg / app for mac
   if [[ -d "$src/dmg" ]]; then
-    cp -f "$src/dmg/"*.dmg "$BUNDLE_OUT/" 2>/dev/null && \
-      ok "copied $(ls "$src/dmg/"*.dmg 2>/dev/null | wc -l | tr -d ' ') dmg(s) → dist-bundles/"
+    local dmgs=("$src/dmg/"*.dmg)
+    if (( ${#dmgs[@]} > 0 )); then
+      cp -f "${dmgs[@]}" "$BUNDLE_OUT/"
+      ok "copied ${#dmgs[@]} dmg(s) → dist-bundles/"
+    fi
   fi
   # windows installers
   if [[ -d "$src/nsis" ]]; then
-    cp -f "$src/nsis/"*.exe "$BUNDLE_OUT/" 2>/dev/null && \
-      ok "copied nsis .exe → dist-bundles/"
+    local exes=("$src/nsis/"*.exe)
+    if (( ${#exes[@]} > 0 )); then
+      cp -f "${exes[@]}" "$BUNDLE_OUT/"
+      ok "copied ${#exes[@]} nsis .exe → dist-bundles/"
+    fi
   fi
   if [[ -d "$src/msi" ]]; then
-    cp -f "$src/msi/"*.msi "$BUNDLE_OUT/" 2>/dev/null && \
-      ok "copied msi → dist-bundles/"
+    local msis=("$src/msi/"*.msi)
+    if (( ${#msis[@]} > 0 )); then
+      cp -f "${msis[@]}" "$BUNDLE_OUT/"
+      ok "copied ${#msis[@]} msi → dist-bundles/"
+    fi
   fi
+
+  eval "$prev_nullglob"
 }
 
 pkg_mac() {
   build_frontend
   log "building tauri for aarch64-apple-darwin"
-  pnpm --filter @postgate/desktop exec tauri build --target aarch64-apple-darwin
+  tauri_build_with_args --target aarch64-apple-darwin
   collect_bundle aarch64-apple-darwin
 }
 
 pkg_mac_intel() {
   build_frontend
   log "building tauri for x86_64-apple-darwin"
-  pnpm --filter @postgate/desktop exec tauri build --target x86_64-apple-darwin
+  tauri_build_with_args --target x86_64-apple-darwin
   collect_bundle x86_64-apple-darwin
 }
 
@@ -83,7 +113,7 @@ pkg_mac_universal() {
   build_frontend
   log "building tauri universal (arm64 + x86_64) .dmg"
   # Tauri understands `universal-apple-darwin` and will bundle both slices.
-  pnpm --filter @postgate/desktop exec tauri build --target universal-apple-darwin
+  tauri_build_with_args --target universal-apple-darwin
   collect_bundle universal-apple-darwin
 }
 
@@ -100,7 +130,7 @@ pkg_win() {
   # first run downloads MSVC headers + libs and caches them under
   # ~/.cache/cargo-xwin.
   log "building tauri for x86_64-pc-windows-msvc via cargo-xwin"
-  pnpm --filter @postgate/desktop exec tauri build \
+  tauri_build_with_args \
     --runner cargo-xwin \
     --target x86_64-pc-windows-msvc
 

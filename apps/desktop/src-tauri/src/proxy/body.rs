@@ -13,6 +13,11 @@ use std::task::{Context, Poll};
 /// Maximum body size to capture (10MB)
 pub const MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
 
+/// Maximum decompressed body size (32MB) to protect against zip bombs when
+/// decoding upstream `gzip` / `deflate` / `br` / `zstd` payloads for body
+/// rewriting, debug injection, and UI / MCP inspection.
+pub const MAX_DECOMPRESSED_BODY_SIZE: usize = 32 * 1024 * 1024;
+
 /// Upper bound on speculative pre-allocation derived from `Content-Length`
 /// hints so a malicious/inflated header can't force a giant eager allocation.
 const MAX_PREALLOC_HINT: usize = 512 * 1024;
@@ -155,6 +160,88 @@ impl CapturedBody {
 
 pub fn capture_bytes(data: &Bytes) -> Bytes {
     data.slice(..data.len().min(MAX_BODY_SIZE))
+}
+
+fn read_bounded<R: std::io::Read>(reader: R, max_output_bytes: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    let limit = (max_output_bytes as u64).saturating_add(1);
+    reader.take(limit).read_to_end(&mut out)?;
+    if out.len() > max_output_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decompressed payload exceeds maximum allowed size",
+        ));
+    }
+    Ok(out)
+}
+
+fn decompress_single_encoding(
+    input: &[u8],
+    encoding: &str,
+    max_output_bytes: usize,
+) -> Option<Vec<u8>> {
+    match encoding {
+        "" | "identity" => None,
+        "gzip" | "x-gzip" => {
+            read_bounded(flate2::read::GzDecoder::new(input), max_output_bytes).ok()
+        }
+        "deflate" => {
+            // RFC 9110 specifies zlib-wrapped deflate, while some legacy servers
+            // emit raw RFC 1951 deflate streams; accept both seamlessly.
+            read_bounded(flate2::read::ZlibDecoder::new(input), max_output_bytes)
+                .or_else(|_| {
+                    read_bounded(flate2::read::DeflateDecoder::new(input), max_output_bytes)
+                })
+                .ok()
+        }
+        "br" => {
+            read_bounded(brotli::Decompressor::new(input, 4096), max_output_bytes).ok()
+        }
+        "zstd" => zstd::stream::read::Decoder::new(input)
+            .ok()
+            .and_then(|dec| read_bounded(dec, max_output_bytes).ok()),
+        _ => None,
+    }
+}
+
+/// Decompress `data` according to an HTTP `Content-Encoding` header value
+/// (`gzip`, `x-gzip`, `deflate`, `br`, `zstd`, or comma-separated chains),
+/// bounded to `max_output_bytes` to prevent zip-bomb memory exhaustion.
+///
+/// Returns `Some(decoded_bytes)` only when at least one non-identity encoding
+/// was present and successfully decoded within `max_output_bytes`; returns
+/// `None` if uncompressed, unknown encoding, truncated/corrupt, or oversized.
+pub fn decompress_body_bounded(
+    data: &Bytes,
+    content_encoding: Option<&str>,
+    max_output_bytes: usize,
+) -> Option<Bytes> {
+    let raw_ce = content_encoding?.trim();
+    if raw_ce.is_empty() || raw_ce.eq_ignore_ascii_case("identity") {
+        return None;
+    }
+
+    let encodings: Vec<String> = raw_ce
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity")
+        .collect();
+    if encodings.is_empty() {
+        return None;
+    }
+    if data.is_empty() {
+        return Some(Bytes::new());
+    }
+
+    let mut current: Option<Vec<u8>> = None;
+    // RFC 9110 §8.4: multiple content-codings are decoded in reverse order.
+    for enc in encodings.iter().rev() {
+        let slice: &[u8] = current.as_deref().unwrap_or(data.as_ref());
+        current = Some(decompress_single_encoding(slice, enc, max_output_bytes)?);
+    }
+
+    current.map(Bytes::from)
 }
 
 /// Collect a complete body for forwarding while recording whether it exceeds
@@ -419,43 +506,50 @@ impl BodyStorage {
         let new_size = body.data.len();
         let key = id.to_string();
 
-        let mut idx = self.index.lock();
-        let seq = idx.next_seq;
-        idx.next_seq = idx.next_seq.wrapping_add(1);
+        let mut evicted_bodies: Vec<CapturedBody> = Vec::new();
+        {
+            let mut idx = self.index.lock();
+            let seq = idx.next_seq;
+            idx.next_seq = idx.next_seq.wrapping_add(1);
 
-        if let Some((_, old)) = map.insert(key.clone(), (seq, body)) {
-            idx.total_bytes = idx
-                .total_bytes
-                .saturating_sub(old.data.len())
-                .saturating_add(new_size);
-        } else {
-            idx.total_entries = idx.total_entries.saturating_add(1);
-            idx.total_bytes = idx.total_bytes.saturating_add(new_size);
-        }
-        idx.order.push_back((seq, is_request, key));
-
-        while idx.total_entries > self.max_entries || idx.total_bytes > self.max_total_bytes {
-            let Some((ev_seq, ev_req, ev_key)) = idx.order.pop_front() else {
-                idx.total_entries = self.request_bodies.len() + self.response_bodies.len();
-                if idx.total_entries == 0 {
-                    idx.total_bytes = 0;
-                }
-                break;
-            };
-            let ev_map = if ev_req {
-                &self.request_bodies
+            if let Some((_, old)) = map.insert(key.clone(), (seq, body)) {
+                idx.total_bytes = idx
+                    .total_bytes
+                    .saturating_sub(old.data.len())
+                    .saturating_add(new_size);
+                evicted_bodies.push(old);
             } else {
-                &self.response_bodies
-            };
-            if let Some((_, (_, evicted))) =
-                ev_map.remove_if(&ev_key, |_, (entry_seq, _)| *entry_seq == ev_seq)
-            {
-                idx.total_bytes = idx.total_bytes.saturating_sub(evicted.data.len());
-                idx.total_entries = idx.total_entries.saturating_sub(1);
+                idx.total_entries = idx.total_entries.saturating_add(1);
+                idx.total_bytes = idx.total_bytes.saturating_add(new_size);
             }
-        }
+            idx.order.push_back((seq, is_request, key));
 
-        self.total_bytes.store(idx.total_bytes, Ordering::Relaxed);
+            while idx.total_entries > self.max_entries || idx.total_bytes > self.max_total_bytes {
+                let Some((ev_seq, ev_req, ev_key)) = idx.order.pop_front() else {
+                    idx.total_entries = self.request_bodies.len() + self.response_bodies.len();
+                    if idx.total_entries == 0 {
+                        idx.total_bytes = 0;
+                    }
+                    break;
+                };
+                let ev_map = if ev_req {
+                    &self.request_bodies
+                } else {
+                    &self.response_bodies
+                };
+                if let Some((_, (_, evicted))) =
+                    ev_map.remove_if(&ev_key, |_, (entry_seq, _)| *entry_seq == ev_seq)
+                {
+                    idx.total_bytes = idx.total_bytes.saturating_sub(evicted.data.len());
+                    idx.total_entries = idx.total_entries.saturating_sub(1);
+                    evicted_bodies.push(evicted);
+                }
+            }
+
+            self.total_bytes.store(idx.total_bytes, Ordering::Relaxed);
+        }
+        // Deallocate multi-MB evicted buffers outside `self.index` mutex.
+        drop(evicted_bodies);
     }
 
     pub fn store_request_body_sync(&self, id: &str, body: CapturedBody) {
@@ -694,5 +788,72 @@ mod tests {
             storage.get_request_body("post-clear").await.unwrap().data,
             Bytes::from_static(b"alive")
         );
+    }
+
+    #[test]
+    fn decompresses_gzip_deflate_brotli_zstd_and_blocks_zip_bombs() {
+        use std::io::Write;
+
+        let plain = b"<html><head></head><body>Hello Compressed PostGate!</body></html>";
+
+        // 1. gzip
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(plain).unwrap();
+        let gz_bytes = Bytes::from(gz.finish().unwrap());
+        assert_eq!(
+            decompress_body_bounded(&gz_bytes, Some("gzip"), 1024)
+                .unwrap()
+                .as_ref(),
+            plain
+        );
+
+        // 2. zlib deflate + raw deflate
+        let mut zl = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zl.write_all(plain).unwrap();
+        let zl_bytes = Bytes::from(zl.finish().unwrap());
+        assert_eq!(
+            decompress_body_bounded(&zl_bytes, Some("deflate"), 1024)
+                .unwrap()
+                .as_ref(),
+            plain
+        );
+
+        let mut raw_df =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        raw_df.write_all(plain).unwrap();
+        let raw_df_bytes = Bytes::from(raw_df.finish().unwrap());
+        assert_eq!(
+            decompress_body_bounded(&raw_df_bytes, Some("deflate"), 1024)
+                .unwrap()
+                .as_ref(),
+            plain
+        );
+
+        // 3. brotli
+        let mut br_out = Vec::new();
+        {
+            let mut br_enc = brotli::CompressorWriter::new(&mut br_out, 4096, 5, 22);
+            br_enc.write_all(plain).unwrap();
+        }
+        let br_bytes = Bytes::from(br_out);
+        assert_eq!(
+            decompress_body_bounded(&br_bytes, Some("br"), 1024)
+                .unwrap()
+                .as_ref(),
+            plain
+        );
+
+        // 4. zstd
+        let zstd_bytes = Bytes::from(zstd::stream::encode_all(&plain[..], 3).unwrap());
+        assert_eq!(
+            decompress_body_bounded(&zstd_bytes, Some("zstd"), 1024)
+                .unwrap()
+                .as_ref(),
+            plain
+        );
+
+        // 5. Zip-bomb cap returns None safely instead of overflowing memory
+        assert!(decompress_body_bounded(&gz_bytes, Some("gzip"), 16).is_none());
+        assert!(decompress_body_bounded(&Bytes::from_static(plain), Some("identity"), 1024).is_none());
     }
 }

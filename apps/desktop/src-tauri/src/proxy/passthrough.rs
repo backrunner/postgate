@@ -9,7 +9,9 @@
 
 use crate::proxy::body::{BodyStorage, BoundedBodyAccumulator, CapturedBody, MAX_BODY_SIZE};
 use crate::rules::ResponseModification;
-use crate::state::{AppState, CapturedRequestData, CapturedRequestEvent, RequestEventType};
+use crate::state::{
+    AppState, CapturedRequestData, CapturedRequestEvent, RequestEventType, RequestTiming,
+};
 use bytes::Bytes;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use std::collections::HashMap;
@@ -67,22 +69,46 @@ pub fn finalize_response_headers(
     }
 
     // If the body was replaced in the buffering path, the upstream's
-    // length/encoding headers are stale.
+    // length/encoding headers are stale — even when the replacement happens
+    // to match the upstream `Content-Length` byte-for-byte.
+    let _ = upstream_headers;
     if let Some(len) = new_body_len {
-        // Only override content-length if the body actually changed. Callers
-        // pass the final length; if they only want to emit streaming we
-        // pass None.
-        let upstream_len = upstream_headers
-            .get("content-length")
-            .and_then(|v| v.parse::<usize>().ok());
-        if upstream_len != Some(len) {
-            final_headers.remove("content-encoding");
-            final_headers.remove("transfer-encoding");
-            final_headers.insert("content-length".to_string(), len.to_string());
-        }
+        final_headers.remove("content-encoding");
+        final_headers.remove("transfer-encoding");
+        final_headers.insert("content-length".to_string(), len.to_string());
     }
 
     final_headers
+}
+
+/// Microsecond timing snapshot captured up to response headers arrival so
+/// `PassthroughCapturingBody` / `pump_incoming_into_h2` can compute exact
+/// per-phase timings (`ruleMatchMs`, `connectMs`, `waitMs`, `receiveMs`,
+/// `totalMs`) upon stream completion.
+#[derive(Clone)]
+pub struct PassthroughTimingBase {
+    pub rule_match_us: u64,
+    pub connect_tls_us: u64,
+    pub wait_us: u64,
+    pub headers_received_at: std::time::Instant,
+    pub connection_reused: bool,
+}
+
+impl PassthroughTimingBase {
+    pub fn build_timing(&self, start_time: std::time::Instant) -> RequestTiming {
+        let total_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+        let receive_ms = self.headers_received_at.elapsed().as_secs_f64() * 1000.0;
+        let connect_ms = self.connect_tls_us as f64 / 1000.0;
+        let wait_ms = (self.wait_us.saturating_sub(self.connect_tls_us)) as f64 / 1000.0;
+        RequestTiming {
+            rule_match_ms: Some(self.rule_match_us as f64 / 1000.0),
+            connect_ms: Some(connect_ms),
+            wait_ms: Some(wait_ms),
+            receive_ms: Some(receive_ms),
+            total_ms,
+            connection_reused: self.connection_reused,
+        }
+    }
 }
 
 /// Metadata carried alongside the streaming body so we can emit a proper
@@ -103,8 +129,10 @@ pub struct PassthroughMeta {
     pub content_type: Option<String>,
     pub request_size: Arc<AtomicU64>,
     pub start_time: std::time::Instant,
+    pub timing_base: Option<PassthroughTimingBase>,
     pub persistence_enabled: bool,
     pub tls_version: Option<String>,
+    pub remote_addr: Option<String>,
     /// Whether whistle `disable://capture` is NOT set, i.e. the UI / storage
     /// should still receive the Completed event. When false the streaming
     /// body wrapper proxies bytes normally but doesn't emit.
@@ -143,7 +171,7 @@ impl PassthroughCapturingBody {
         }
     }
 
-    fn finish(&mut self, emit: bool) {
+    fn finish(&mut self, error: Option<String>) {
         if self.ended {
             return;
         }
@@ -151,7 +179,7 @@ impl PassthroughCapturingBody {
         let Some(meta) = self.meta.take() else {
             return;
         };
-        if !emit || !meta.capture {
+        if !meta.capture {
             return;
         }
 
@@ -174,10 +202,21 @@ impl PassthroughCapturingBody {
 
         let request_id_for_body = persist_body.as_ref().map(|_| meta.request_id.clone());
 
+        let timing = meta
+            .timing_base
+            .as_ref()
+            .map(|tb| tb.build_timing(meta.start_time));
+
+        let event_type = if error.is_some() {
+            RequestEventType::Error
+        } else {
+            RequestEventType::Completed
+        };
+
         // Move all metadata fields (Strings, HashMaps, Vec) directly with zero clones.
         self.app_state.emit_request_event_owned(CapturedRequestEvent {
             id: meta.request_id.clone(),
-            event_type: RequestEventType::Completed,
+            event_type,
             data: CapturedRequestData {
                 id: meta.request_id,
                 timestamp: meta.timestamp,
@@ -194,8 +233,10 @@ impl PassthroughCapturingBody {
                 content_type: meta.content_type,
                 request_size: meta.request_size.load(Ordering::Relaxed),
                 response_size: Some(response_size),
+                error,
                 tls_version: meta.tls_version,
-                ..Default::default()
+                remote_addr: meta.remote_addr,
+                timing,
             },
         });
 
@@ -228,11 +269,11 @@ impl Body for PassthroughCapturingBody {
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(e))) => {
-                self.finish(false);
+                self.finish(Some(e.to_string()));
                 Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(None) => {
-                self.finish(true);
+                self.finish(None);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -251,7 +292,7 @@ impl Body for PassthroughCapturingBody {
 impl Drop for PassthroughCapturingBody {
     fn drop(&mut self) {
         if !self.ended {
-            self.finish(true);
+            self.finish(None);
         }
     }
 }

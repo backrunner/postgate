@@ -1,6 +1,10 @@
-use super::types::{MatchTarget, Rule, RuleAction, RuleGroup};
+use super::types::{
+    compile_whistle_wildcard, CompiledUrlFilters, FilterContext, MatchTarget, Pattern,
+    PatternMatchResult, Rule, RuleAction, RuleGroup,
+};
 use dashmap::DashMap;
 use parking_lot::{Mutex, RwLock};
+use regex::Regex;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +20,9 @@ pub struct RuleEngine {
     /// `match_request_with_client_ip` returns immediately without acquiring
     /// the RwLock or allocating.
     has_active_rules: AtomicBool,
+    /// Lock-free indicator of whether any stored rule group uses external `@`
+    /// rule includes, avoiding 1s watcher group cloning when unused.
+    has_external_includes: AtomicBool,
     /// Serializes `rebuild_cache` mutations so concurrent group edits / file
     /// watcher reloads can never overwrite `compiled_rules` with a stale
     /// snapshot or desynchronize `has_active_rules`. Never touched on request
@@ -37,6 +44,18 @@ struct CompiledRule {
     /// Shared reference to the owning group's inline value definitions.
     /// `Arc` so cloning into a `MatchedRule` is cheap.
     inline_values: Arc<HashMap<String, String>>,
+    /// Pre-compiled regex for multi-star `Pattern::Wildcard` (avoids global
+    /// `WILDCARD_CACHE` lookups and `Regex::clone` on every request).
+    wildcard_regex: Option<Regex>,
+    /// Pre-compiled `includeFilter` / `excludeFilter` URL matchers (avoids
+    /// global `FILTER_CACHE` lookups and `Regex::clone` on every request).
+    compiled_url_filters: Option<CompiledUrlFilters>,
+    /// Whether `matches_host` can ever succeed for this pattern (false for
+    /// path-bearing URLs, scheme wildcards, PathPrefix, Port).
+    can_match_host_fallback: bool,
+    /// Whether this rule contains any response-stage actions (so response-capable
+    /// `ct:` / `headers` filters must be deferred past request prefiltering).
+    has_response_actions: bool,
 }
 
 /// Result of matching a rule, includes the rule and match details
@@ -58,6 +77,7 @@ impl RuleEngine {
             groups: DashMap::new(),
             compiled_rules: RwLock::new(CompiledRuleSet::default()),
             has_active_rules: AtomicBool::new(false),
+            has_external_includes: AtomicBool::new(false),
             rebuild_lock: Mutex::new(()),
         }
     }
@@ -119,7 +139,16 @@ impl RuleEngine {
         });
 
         let mut has_debug_rules = false;
+        let mut any_external_includes = false;
         for group in groups {
+            if !any_external_includes
+                && group
+                    .raw_content
+                    .lines()
+                    .any(|line| line.trim_start().starts_with('@'))
+            {
+                any_external_includes = true;
+            }
             if !group.enabled {
                 continue;
             }
@@ -138,9 +167,30 @@ impl RuleEngine {
                 {
                     has_debug_rules = true;
                 }
+                let wildcard_regex = match &rule.pattern {
+                    Pattern::Wildcard(pat) if pat.contains("**") => compile_whistle_wildcard(pat),
+                    _ => None,
+                };
+                let compiled_url_filters = rule
+                    .filters
+                    .as_ref()
+                    .and_then(CompiledUrlFilters::from_filters);
+                let can_match_host_fallback = match &rule.pattern {
+                    Pattern::PathPrefix(_) | Pattern::Port(_) => false,
+                    Pattern::Exact(s) if s.contains("://") || s.contains('/') => false,
+                    Pattern::Url { path: Some(_), .. }
+                    | Pattern::NoSchema { path: Some(_), .. } => false,
+                    Pattern::Wildcard(pat) if pat.contains("://") || pat.contains('/') => false,
+                    _ => true,
+                };
+                let has_response_actions = rule.actions.iter().any(RuleAction::is_response_action);
                 compiled.push(CompiledRule {
                     rule: Arc::new((*rule).clone()),
                     inline_values: Arc::clone(&inline),
+                    wildcard_regex,
+                    compiled_url_filters,
+                    can_match_host_fallback,
+                    has_response_actions,
                 });
             }
         }
@@ -167,6 +217,20 @@ impl RuleEngine {
             has_debug_rules,
         };
         self.has_active_rules.store(has_active, Ordering::Release);
+        self.has_external_includes
+            .store(any_external_includes, Ordering::Release);
+    }
+
+    /// Lock-free fast check for whether any rule group references `@file` external includes.
+    #[inline]
+    pub fn has_external_includes(&self) -> bool {
+        self.has_external_includes.load(Ordering::Acquire)
+    }
+
+    /// Lock-free fast check for whether any enabled rules exist at all.
+    #[inline]
+    pub fn has_active_rules(&self) -> bool {
+        self.has_active_rules.load(Ordering::Acquire)
     }
 
     /// Match a request against all rules
@@ -327,9 +391,24 @@ impl RuleEngine {
         for &cr_idx in candidates {
             let cr = &compiled.rules[cr_idx];
 
-            // Check pattern match and get remaining path
-            let match_result = cr.rule.pattern.match_with_target(&target);
-            let host_match = if !match_result.matched {
+            // Fast pre-compiled multi-star wildcard path (zero cache lookup / zero Regex clone)
+            let match_result = if let Some(ref re) = cr.wildcard_regex {
+                if re.is_match(target.url) {
+                    PatternMatchResult {
+                        matched: true,
+                        remaining_path: target.path_and_query.to_string(),
+                    }
+                } else {
+                    PatternMatchResult {
+                        matched: false,
+                        remaining_path: String::new(),
+                    }
+                }
+            } else {
+                cr.rule.pattern.match_with_target(&target)
+            };
+
+            let host_match = if !match_result.matched && cr.can_match_host_fallback {
                 // Try host-only match (bare normalized host and authority with port)
                 cr.rule.pattern.matches_host(norm_str)
                     || (authority.as_ref() != norm_str && cr.rule.pattern.matches_host(&authority))
@@ -348,12 +427,27 @@ impl RuleEngine {
                 continue;
             }
 
-            // Check filter conditions if present
+            // Check filter conditions using pre-compiled URL filter regexes when present
             if let Some(filters) = &cr.rule.filters {
-                if !filters
-                    .matches_request(method, protocol, port, headers, &url, client_ip, None)
-                {
+                let ctx = FilterContext {
+                    method,
+                    protocol,
+                    port,
+                    request_headers: headers,
+                    response_headers: None,
+                    url: &url,
+                    client_ip,
+                    status_code: None,
+                    body: None,
+                    content_type: headers.get("content-type").map(String::as_str),
+                };
+                if !filters.matches_engine_prefilter(&ctx, cr.has_response_actions) {
                     continue;
+                }
+                if let Some(ref url_filters) = cr.compiled_url_filters {
+                    if !url_filters.matches_url(&url) {
+                        continue;
+                    }
                 }
             }
 
@@ -392,11 +486,24 @@ fn indexed_pattern_host(pattern: &super::types::Pattern) -> Option<String> {
     use super::types::Pattern;
 
     match pattern {
-        Pattern::Domain(host) => Some(normalize_index_host_cow(host).into_owned()),
-        Pattern::Url { host, .. } | Pattern::NoSchema { host, .. }
-            if !host.contains(['*', '?']) =>
-        {
-            Some(normalize_index_host_cow(host).into_owned())
+        Pattern::Domain(host) => extract_indexable_host_suffix(host),
+        Pattern::Url { host, .. } | Pattern::NoSchema { host, .. } => {
+            extract_indexable_host_suffix(host)
+        }
+        Pattern::Wildcard(pat) => {
+            // Strip optional leading whistle exact-match `^`, scheme, and path/query
+            // to find a concrete domain suffix (e.g. `^https://**.static.example.com/assets/**`
+            // -> `static.example.com`).
+            let s = pat.strip_prefix('^').unwrap_or(pat.as_str());
+            let after_scheme = if let Some((_, rest)) = s.split_once("://") {
+                rest
+            } else if let Some(rest) = s.strip_prefix("//") {
+                rest
+            } else {
+                s
+            };
+            let host_part = after_scheme.split(['/', '?', '#']).next()?;
+            extract_indexable_host_suffix(host_part)
         }
         Pattern::Exact(url) => {
             let parsed = url::Url::parse(url).ok()?;
@@ -404,6 +511,39 @@ fn indexed_pattern_host(pattern: &super::types::Pattern) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Extract a concrete lowercase host or trailing dot-separated domain suffix
+/// safe to index in `host_index`.
+///
+/// Examples:
+/// * `api.example.com` -> `Some("api.example.com")`
+/// * `*.api.example.com` -> `Some("api.example.com")`
+/// * `**.static.example.com` -> `Some("static.example.com")`
+/// * `***.example.com` -> `Some("example.com")`
+/// * `example.*` or `*` -> `None` (must remain in fallback)
+fn extract_indexable_host_suffix(raw_host: &str) -> Option<String> {
+    let norm = normalize_index_host_cow(raw_host);
+    let host = norm.as_ref();
+    if host.is_empty() {
+        return None;
+    }
+    if !host.contains(['*', '?']) {
+        return Some(host.to_string());
+    }
+    // Find the last wildcard character; everything after the next `.` is a
+    // concrete suffix that `match_request_with_client_ip` visits when walking
+    // dot-suffixes of the request host!
+    let last_wc = host.rfind(['*', '?'])?;
+    let tail = &host[last_wc + 1..];
+    let suffix = tail.strip_prefix('.')?;
+    if suffix.is_empty() || suffix.contains(['*', '?']) {
+        return None;
+    }
+    // Require at least one dot in the suffix (e.g. `example.com`, not bare TLD `com`)
+    // so generic `*.com` doesn't over-bucket; single-label `*.localhost` is ok only if no dot?
+    // Wait: indexing `com` is still strictly narrower than `fallback` (which runs on ALL domains)!
+    Some(suffix.to_string())
 }
 
 fn normalize_index_host_cow(host: &str) -> Cow<'_, str> {

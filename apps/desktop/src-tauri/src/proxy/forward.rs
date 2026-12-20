@@ -35,12 +35,28 @@ impl ForwardTarget {
     /// Parse a target URL string and remaining path into ForwardTarget
     ///
     /// # Arguments
-    /// * `target` - Target URL like "http://127.0.0.1:3000/browser" or "127.0.0.1:3000"
+    /// * `target` - Target URL like "http://127.0.0.1:3000/browser", "[::1]:8080", or "127.0.0.1:3000"
     /// * `remaining_path` - Remaining path from pattern match (e.g., "/page/1?id=123")
-    /// * `original_scheme` - Original request scheme (http/https) as fallback
+    /// * `original_scheme` - Original request scheme (http/https/ws/wss) as fallback
     pub fn parse(target: &str, remaining_path: &str, original_scheme: &str) -> Result<Self> {
-        // Check if target is a full URL
-        if target.starts_with("http://") || target.starts_with("https://") {
+        let target = target.trim();
+        if target.is_empty()
+            || target
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '{' | '}'))
+        {
+            return Err(PostGateError::Proxy(format!(
+                "Invalid target host/URL: '{}'",
+                target
+            )));
+        }
+
+        // Check if target is a full URL (http/https/ws/wss)
+        if target.starts_with("http://")
+            || target.starts_with("https://")
+            || target.starts_with("ws://")
+            || target.starts_with("wss://")
+        {
             let url = Url::parse(target)
                 .map_err(|e| PostGateError::Proxy(format!("Invalid target URL: {}", e)))?;
 
@@ -49,10 +65,17 @@ impl ForwardTarget {
                 .host_str()
                 .ok_or_else(|| PostGateError::Proxy("Missing host in target URL".into()))?
                 .to_string();
-            let port = url
-                .port()
-                .unwrap_or(if scheme == "https" { 443 } else { 80 });
-            let path = url.path().to_string();
+            let default_port = if matches!(scheme.as_str(), "https" | "wss") {
+                443
+            } else {
+                80
+            };
+            let port = url.port().unwrap_or(default_port);
+            let path = if url.path() == "/" && !target[scheme.len() + 3..].contains('/') {
+                String::new()
+            } else {
+                url.path().to_string()
+            };
 
             Ok(ForwardTarget {
                 scheme,
@@ -62,46 +85,132 @@ impl ForwardTarget {
                 remaining_path: remaining_path.to_string(),
             })
         } else {
-            // Target is just host:port or host (no scheme specified)
-            // Whistle behavior: bare host:port defaults to HTTP, not the original scheme.
-            // Only when no port is specified AND original was HTTPS, keep HTTPS.
-            let (host, port, scheme) = if target.contains(':') {
-                let parts: Vec<&str> = target.rsplitn(2, ':').collect();
-                let port: u16 = parts[0].parse().map_err(|_| {
-                    PostGateError::Proxy(format!("Invalid port in target: {}", target))
+            // Bare target: `host`, `host:port`, `[::1]`, `[::1]:8080`, or `host:port/subpath`.
+            let (authority, subpath) = match target.find('/') {
+                Some(idx) => (&target[..idx], &target[idx..]),
+                None => (target, ""),
+            };
+            if authority.is_empty() {
+                return Err(PostGateError::Proxy(format!(
+                    "Missing host in target: {}",
+                    target
+                )));
+            }
+
+            let is_ws = matches!(original_scheme, "ws" | "wss");
+            let orig_secure = matches!(original_scheme, "https" | "wss");
+
+            let (host, port, scheme) = if let Some(rest) = authority.strip_prefix('[') {
+                let (ipv6_str, after_bracket) = rest.split_once(']').ok_or_else(|| {
+                    PostGateError::Proxy(format!("Unclosed IPv6 bracket in target: {}", target))
                 })?;
-                // Bare host:port → default to HTTP (user explicitly specified a port,
-                // likely a local dev server). Use HTTPS only for port 443.
-                let scheme = if port == 443 { "https" } else { "http" };
-                (parts[1].to_string(), port, scheme.to_string())
+                if ipv6_str.parse::<std::net::Ipv6Addr>().is_err() {
+                    return Err(PostGateError::Proxy(format!(
+                        "Invalid IPv6 address in target: {}",
+                        target
+                    )));
+                }
+                let host = format!("[{}]", ipv6_str);
+                if after_bracket.is_empty() {
+                    let port = if orig_secure { 443 } else { 80 };
+                    (host, port, original_scheme.to_string())
+                } else if let Some(port_str) = after_bracket.strip_prefix(':') {
+                    let port: u16 = port_str.parse().map_err(|_| {
+                        PostGateError::Proxy(format!("Invalid port in target: {}", target))
+                    })?;
+                    let scheme = match (is_ws, port == 443) {
+                        (true, true) => "wss",
+                        (true, false) => "ws",
+                        (false, true) => "https",
+                        (false, false) => "http",
+                    };
+                    (host, port, scheme.to_string())
+                } else {
+                    return Err(PostGateError::Proxy(format!(
+                        "Invalid authority after IPv6 bracket in target: {}",
+                        target
+                    )));
+                }
+            } else if let Some((host_part, port_str)) = authority.rsplit_once(':') {
+                if host_part.contains(':') {
+                    // Unbracketed IPv6 literal like `::1` (no port)
+                    if authority.parse::<std::net::Ipv6Addr>().is_ok() {
+                        let port = if orig_secure { 443 } else { 80 };
+                        (
+                            format!("[{}]", authority),
+                            port,
+                            original_scheme.to_string(),
+                        )
+                    } else {
+                        return Err(PostGateError::Proxy(format!(
+                            "Invalid IPv6/port target: {}",
+                            target
+                        )));
+                    }
+                } else {
+                    let port: u16 = port_str.parse().map_err(|_| {
+                        PostGateError::Proxy(format!("Invalid port in target: {}", target))
+                    })?;
+                    // Bare host:port → default to HTTP/WS (local dev server), HTTPS/WSS only for 443.
+                    let scheme = match (is_ws, port == 443) {
+                        (true, true) => "wss",
+                        (true, false) => "ws",
+                        (false, true) => "https",
+                        (false, false) => "http",
+                    };
+                    (host_part.to_string(), port, scheme.to_string())
+                }
             } else {
-                let port = if original_scheme == "https" { 443 } else { 80 };
-                (target.to_string(), port, original_scheme.to_string())
+                let port = if orig_secure { 443 } else { 80 };
+                (authority.to_string(), port, original_scheme.to_string())
             };
 
-            Ok(ForwardTarget {
+            let candidate = ForwardTarget {
                 scheme,
                 host,
                 port,
-                path: String::new(),
+                path: subpath.to_string(),
                 remaining_path: remaining_path.to_string(),
-            })
+            };
+            // Validate constructed URL upfront so invalid hostnames never panic hyper::Request::builder.
+            Url::parse(&candidate.build_url()).map_err(|e| {
+                PostGateError::Proxy(format!("Invalid forward target '{}': {}", target, e))
+            })?;
+            Ok(candidate)
         }
     }
 
-    /// Build the final URL for the request
-    ///
-    /// Whistle-compatible path joining:
-    /// - Target: http://127.0.0.1:3000/browser
-    /// - Remaining: /page/1?id=123
-    /// - Result: http://127.0.0.1:3000/browser/page/1?id=123
+    /// Build the final URL for the request (omitting default `:80` / `:443`
+    /// ports so HTTP `Host` / H2 `:authority` / request signatures match standard clients).
     pub fn build_url(&self) -> String {
-        let base = format!("{}://{}:{}", self.scheme, self.host, self.port);
+        let formatted_host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let is_default_port = (matches!(self.scheme.as_str(), "http" | "ws") && self.port == 80)
+            || (matches!(self.scheme.as_str(), "https" | "wss") && self.port == 443);
+
+        let base = if is_default_port {
+            format!("{}://{}", self.scheme, formatted_host)
+        } else {
+            format!("{}://{}:{}", self.scheme, formatted_host, self.port)
+        };
 
         // Join target path and remaining path
         let full_path = join_paths(&self.path, &self.remaining_path);
 
         format!("{}{}", base, full_path)
+    }
+
+    /// Parse IP literal from `self.host` (stripping `[` `]` brackets if IPv6).
+    pub fn target_ip(&self) -> Option<std::net::IpAddr> {
+        let bare = self
+            .host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&self.host);
+        bare.parse().ok()
     }
 
     /// Build the path for HTTP/1.1 requests (just path, no host)
@@ -507,5 +616,26 @@ mod tests {
                 .unwrap();
 
         assert_eq!(url, "https://example.com/api");
+    }
+
+    #[test]
+    fn test_forward_target_ipv6_default_ports_and_validation() {
+        let v6_no_port = ForwardTarget::parse("[::1]", "/v1", "http").unwrap();
+        assert_eq!(v6_no_port.host, "[::1]");
+        assert_eq!(v6_no_port.port, 80);
+        assert_eq!(v6_no_port.build_url(), "http://[::1]/v1");
+
+        let v6_port = ForwardTarget::parse("[::1]:8080/sub", "/v1", "https").unwrap();
+        assert_eq!(v6_port.scheme, "http");
+        assert_eq!(v6_port.host, "[::1]");
+        assert_eq!(v6_port.port, 8080);
+        assert_eq!(v6_port.build_url(), "http://[::1]:8080/sub/v1");
+
+        let https_default = ForwardTarget::parse("example.com", "/api", "https").unwrap();
+        assert_eq!(https_default.build_url(), "https://example.com/api");
+
+        // Unexpanded `{var}` or whitespace must return Err instead of panicking Request::builder
+        assert!(ForwardTarget::parse("{unset_host}", "/api", "http").is_err());
+        assert!(ForwardTarget::parse("bad host:80", "/api", "http").is_err());
     }
 }

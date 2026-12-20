@@ -67,9 +67,15 @@ pub struct RuleFilters {
     /// Match requests with specific headers
     #[serde(default)]
     pub headers: HashMap<String, String>,
-    /// Match requests with specific content types
+    /// Match requests/responses with specific content types (ct:, contentType:)
     #[serde(default)]
     pub content_types: Vec<String>,
+    /// Match request-only content types (reqContentType:)
+    #[serde(default)]
+    pub req_content_types: Vec<String>,
+    /// Match response-only content types (resContentType:)
+    #[serde(default)]
+    pub res_content_types: Vec<String>,
     /// Exclude patterns (for excludeFilter) - supports regex
     #[serde(default)]
     pub exclude: Vec<String>,
@@ -111,6 +117,8 @@ impl RuleFilters {
             && self.ports.is_empty()
             && self.headers.is_empty()
             && self.content_types.is_empty()
+            && self.req_content_types.is_empty()
+            && self.res_content_types.is_empty()
             && self.exclude.is_empty()
             && self.include.is_empty()
             && self.client_ips.is_empty()
@@ -182,8 +190,32 @@ impl RuleFilters {
         })
     }
 
-    pub fn matches_context(&self, ctx: FilterContext<'_>) -> bool {
-        // Check method filter
+    /// Check all non-URL-pattern filters (method, protocol, port, headers,
+    /// content-type, client IP, status code, hosts) — used alongside
+    /// [`CompiledUrlFilters`] on the hot path so regexes are evaluated directly
+    /// from pre-compiled `Regex` objects without cache lookups.
+    pub(crate) fn matches_non_url_context(&self, ctx: &FilterContext<'_>) -> bool {
+        self.matches_non_url_context_inner(ctx, false)
+    }
+
+    /// Request-stage prefilter used by [`RuleEngine::match_request_with_client_ip`].
+    /// When `defer_response_filters` is true (because the rule has response-stage
+    /// actions), `content_types` and `headers` are deferred to the applicator so
+    /// body-less `GET` requests with `ct:json` / `resContentType:html` /
+    /// response header filters still reach `apply_response_rules`.
+    pub(crate) fn matches_engine_prefilter(
+        &self,
+        ctx: &FilterContext<'_>,
+        defer_response_filters: bool,
+    ) -> bool {
+        self.matches_non_url_context_inner(ctx, defer_response_filters)
+    }
+
+    fn matches_non_url_context_inner(
+        &self,
+        ctx: &FilterContext<'_>,
+        defer_response_filters: bool,
+    ) -> bool {
         if !self.methods.is_empty()
             && !self
                 .methods
@@ -192,8 +224,6 @@ impl RuleFilters {
         {
             return false;
         }
-
-        // Check protocol filter
         if !self.protocols.is_empty()
             && !self
                 .protocols
@@ -202,36 +232,56 @@ impl RuleFilters {
         {
             return false;
         }
-
-        // Check port filter
         if !self.ports.is_empty() && !self.ports.contains(&ctx.port) {
             return false;
         }
-
-        // Check header filters
-        for (key, expected_value) in &self.headers {
-            let value = if key.bytes().all(|b| !b.is_ascii_uppercase()) {
-                ctx.request_headers.get(key.as_str()).or_else(|| {
-                    ctx.response_headers
-                        .and_then(|headers| headers.get(key.as_str()))
-                })
-            } else {
-                let key_lower = key.to_ascii_lowercase();
-                ctx.request_headers.get(&key_lower).or_else(|| {
-                    ctx.response_headers
-                        .and_then(|headers| headers.get(&key_lower))
-                })
-            };
-            match value {
-                Some(value) if header_value_matches(value, expected_value) => {}
-                _ => return false,
+        if !(defer_response_filters && ctx.response_headers.is_none()) {
+            for (key, expected_value) in &self.headers {
+                let value = if key.bytes().all(|b| !b.is_ascii_uppercase()) {
+                    ctx.request_headers.get(key.as_str()).or_else(|| {
+                        ctx.response_headers
+                            .and_then(|headers| headers.get(key.as_str()))
+                    })
+                } else {
+                    let key_lower = key.to_ascii_lowercase();
+                    ctx.request_headers.get(&key_lower).or_else(|| {
+                        ctx.response_headers
+                            .and_then(|headers| headers.get(&key_lower))
+                    })
+                };
+                match value {
+                    Some(value) if header_value_matches(value, expected_value) => {}
+                    _ => return false,
+                }
             }
         }
-
-        // Check content type filter. Once a content-type filter is present, a
-        // missing Content-Type should not match; otherwise `ct:json` becomes a
-        // broad rule for body-less GETs and unrelated responses.
-        if !self.content_types.is_empty() {
+        if !self.req_content_types.is_empty() {
+            let Some(req_ct) = ctx.request_headers.get("content-type").map(String::as_str) else {
+                return false;
+            };
+            if !self
+                .req_content_types
+                .iter()
+                .any(|t| contains_ignore_ascii_case(req_ct, t))
+            {
+                return false;
+            }
+        }
+        if !self.res_content_types.is_empty() && ctx.status_code.is_some() {
+            let Some(res_ct) = ctx.content_type else {
+                return false;
+            };
+            if !self
+                .res_content_types
+                .iter()
+                .any(|t| contains_ignore_ascii_case(res_ct, t))
+            {
+                return false;
+            }
+        }
+        if !self.content_types.is_empty()
+            && !(defer_response_filters && ctx.status_code.is_none())
+        {
             let Some(ct) = ctx.content_type else {
                 return false;
             };
@@ -243,10 +293,6 @@ impl RuleFilters {
                 return false;
             }
         }
-
-        // Check client IP filter when the caller has IP context. Some internal
-        // unit paths and response-only checks don't, and request matching has
-        // already applied the IP filter before response rules run.
         if !self.client_ips.is_empty() {
             if let Some(client_ip) = ctx.client_ip {
                 if !self.client_ips.iter().any(|pattern| {
@@ -258,10 +304,6 @@ impl RuleFilters {
                 }
             }
         }
-
-        // Status is only known during response rule application. During request
-        // matching we deliberately defer it so `s:404 resBody://...` can still
-        // reach the response phase and decide there.
         if !self.status_codes.is_empty() {
             if let Some(status_code) = ctx.status_code {
                 if !self.status_codes.contains(&status_code) {
@@ -269,15 +311,6 @@ impl RuleFilters {
                 }
             }
         }
-
-        if let Some(body) = ctx.body {
-            // Body filters are not yet parsed into their own field, but this
-            // hook keeps context evaluation extensible without another call-site
-            // rewrite.
-            let _ = body;
-        }
-
-        // Check host filter (ASCII case-insensitive)
         if !self.hosts.is_empty() {
             if let Some(h) = extract_url_host_fast(ctx.url) {
                 let h_lower: std::borrow::Cow<'_, str> =
@@ -299,7 +332,13 @@ impl RuleFilters {
                 }
             }
         }
+        true
+    }
 
+    pub fn matches_context(&self, ctx: FilterContext<'_>) -> bool {
+        if !self.matches_non_url_context(&ctx) {
+            return false;
+        }
         // Check exclude patterns (supports regex)
         // Whistle: if ANY exclude matches → reject
         for pattern in &self.exclude {
@@ -311,6 +350,72 @@ impl RuleFilters {
         // Check include patterns (supports regex)
         // Whistle: if include is specified, at least ONE must match
         self.include.is_empty() || self.include.iter().any(|p| pattern_matches(p, ctx.url))
+    }
+}
+
+/// Pre-compiled include/exclude URL filter matchers stored on `CompiledRule`
+/// so hot-path matching evaluates regexes directly with zero cache lookups.
+pub(crate) enum CompiledFilterEntry {
+    Regex(Regex),
+    Literal(String),
+}
+
+impl CompiledFilterEntry {
+    fn compile(pattern: &str) -> Self {
+        let looks_like_regex = pattern.starts_with('/')
+            || pattern.starts_with('^')
+            || pattern.contains(".*")
+            || pattern.ends_with('$');
+        if !looks_like_regex {
+            return Self::Literal(pattern.to_string());
+        }
+        match compile_filter_pattern(pattern) {
+            CachedFilterPattern::Regex(re) => Self::Regex(re),
+            CachedFilterPattern::Literal => Self::Literal(pattern.to_string()),
+        }
+    }
+
+    #[inline]
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Regex(re) => re.is_match(text),
+            Self::Literal(s) => text.contains(s.as_str()),
+        }
+    }
+}
+
+pub(crate) struct CompiledUrlFilters {
+    exclude: Vec<CompiledFilterEntry>,
+    include: Vec<CompiledFilterEntry>,
+}
+
+impl CompiledUrlFilters {
+    pub(crate) fn from_filters(filters: &RuleFilters) -> Option<Self> {
+        if filters.exclude.is_empty() && filters.include.is_empty() {
+            return None;
+        }
+        Some(Self {
+            exclude: filters
+                .exclude
+                .iter()
+                .map(|p| CompiledFilterEntry::compile(p))
+                .collect(),
+            include: filters
+                .include
+                .iter()
+                .map(|p| CompiledFilterEntry::compile(p))
+                .collect(),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn matches_url(&self, url: &str) -> bool {
+        for entry in &self.exclude {
+            if entry.is_match(url) {
+                return false;
+            }
+        }
+        self.include.is_empty() || self.include.iter().any(|entry| entry.is_match(url))
     }
 }
 
@@ -372,6 +477,26 @@ fn extract_url_host_fast(url: &str) -> Option<&str> {
     .filter(|h| !h.is_empty())
 }
 
+mod regex_serde {
+    use regex::Regex;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(regex: &Regex, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(regex.as_str())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Regex, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Regex::new(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Pattern for matching requests
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value")]
@@ -381,7 +506,7 @@ pub enum Pattern {
     /// Wildcard pattern (e.g., *.example.com)
     Wildcard(String),
     /// Regular expression
-    #[serde(skip)]
+    #[serde(with = "regex_serde")]
     Regex(Regex),
     /// Path prefix match (starts with /)
     PathPrefix(String),
@@ -811,7 +936,9 @@ impl Pattern {
     /// Check if pattern matches host (fallback for host-only matching)
     pub fn matches_host(&self, host: &str) -> bool {
         match self {
-            Pattern::Exact(s) => host == s || s.contains(host),
+            Pattern::Exact(s) => {
+                !s.contains("://") && !s.contains('/') && host.eq_ignore_ascii_case(s)
+            }
             Pattern::Wildcard(pattern) => wildcard_match(pattern, host),
             Pattern::Regex(re) => re.is_match(host),
             Pattern::PathPrefix(_) => false,
@@ -909,6 +1036,15 @@ pub(crate) fn cached_regex(pattern: &str) -> Option<Regex> {
     compiled
 }
 
+pub(crate) fn cached_replace_regex(pattern: &str) -> Option<Regex> {
+    if pattern.starts_with('/') {
+        if let Some(converted) = parse_regex_with_flags(pattern) {
+            return cached_regex(&converted);
+        }
+    }
+    cached_regex(pattern)
+}
+
 /// Whistle-compatible wildcard matching for URL patterns.
 /// Compiles a whistle wildcard URL pattern to a cached regex and matches.
 ///
@@ -917,9 +1053,21 @@ pub(crate) fn cached_regex(pattern: &str) -> Option<Regex> {
 /// - Path: `*` = single segment `[^?/]*`, `**` = any path `[^?]*`, `***` = anything `.*`
 /// - Query: `*` = single param `[^&]*`, `**` = rest `.*`
 fn whistle_wildcard_match(pattern: &str, text: &str) -> bool {
-    // If pattern has no multi-star sequences, use simple wildcard match
+    // If pattern has no multi-star sequences and specifies a scheme (or has no
+    // domain/path structure), fast-path through glob matching while stripping
+    // the URL scheme when the pattern omitted one.
     if !pattern.contains("**") {
-        return wildcard_match(pattern, text);
+        let candidate = if !pattern.contains("://") && !pattern.starts_with("//") {
+            text.split_once("://").map(|(_, rest)| rest).unwrap_or(text)
+        } else if let Some(stripped) = pattern.strip_prefix("//") {
+            return wildcard_match(
+                stripped,
+                text.split_once("://").map(|(_, rest)| rest).unwrap_or(text),
+            );
+        } else {
+            text
+        };
+        return wildcard_match(pattern, candidate);
     }
 
     static WILDCARD_CACHE: OnceLock<Cache<String, Option<Regex>>> = OnceLock::new();
@@ -940,7 +1088,7 @@ fn whistle_wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 /// Compile a whistle wildcard pattern to a Regex
-fn compile_whistle_wildcard(pattern: &str) -> Option<Regex> {
+pub(crate) fn compile_whistle_wildcard(pattern: &str) -> Option<Regex> {
     // Split into protocol, domain, path, query parts
     let (proto_part, rest) = if let Some(idx) = pattern.find("://") {
         (&pattern[..idx + 3], &pattern[idx + 3..])
@@ -967,10 +1115,7 @@ fn compile_whistle_wildcard(pattern: &str) -> Option<Regex> {
     let mut regex = String::from("^");
 
     // Protocol part
-    if proto_part.is_empty() {
-        // No protocol specified — this shouldn't typically happen for wildcard patterns
-        // but handle gracefully
-    } else if proto_part == "//" {
+    if proto_part.is_empty() || proto_part == "//" {
         regex.push_str("[a-z]+://");
     } else {
         regex.push_str(&regex::escape(proto_part));
@@ -979,6 +1124,9 @@ fn compile_whistle_wildcard(pattern: &str) -> Option<Regex> {
     // Domain part — whistle domain wildcard rules
     let domain_regex = domain_to_regexp(domain);
     regex.push_str(&domain_regex);
+    if !domain.contains(':') {
+        regex.push_str("(?::\\d+)?");
+    }
 
     // Path part
     if let Some(p) = path {
@@ -1087,11 +1235,49 @@ fn query_to_regexp(query: &str) -> String {
     result
 }
 
+/// Check whether a `/body/flags` token is a valid delimited regex literal
+/// (no unescaped `/` outside `[...]` in `body`, and only valid flags).
+pub fn is_delimited_regex(pattern: &str) -> bool {
+    parse_regex_with_flags(pattern).is_some()
+}
+
+fn unescape_regex_slashes(regex_body: &str) -> Option<String> {
+    let mut out = String::with_capacity(regex_body.len());
+    let mut chars = regex_body.chars().peekable();
+    let mut in_char_class = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('/') => out.push('/'),
+                Some(next) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                None => return None,
+            }
+            continue;
+        }
+        if ch == '[' && !in_char_class {
+            in_char_class = true;
+            out.push(ch);
+        } else if ch == ']' && in_char_class {
+            in_char_class = false;
+            out.push(ch);
+        } else if ch == '/' && !in_char_class {
+            // Unescaped `/` inside `/.../` means this is a URL path, not a regex literal.
+            return None;
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
 /// Parse a whistle-style regex pattern like `/regex/flags` and return the Rust regex string.
 /// Whistle supports flags: i (case-insensitive), u (unicode, default in Rust).
 /// We also support m (multiline) and s (dotall) for extended compat.
 pub fn parse_regex_with_flags(pattern: &str) -> Option<String> {
-    if !pattern.starts_with('/') {
+    if !pattern.starts_with('/') || pattern.len() < 3 {
         return None;
     }
 
@@ -1099,7 +1285,7 @@ pub fn parse_regex_with_flags(pattern: &str) -> Option<String> {
     let body_start = 1;
     if let Some(last_slash) = pattern[body_start..].rfind('/') {
         let last_slash = last_slash + body_start;
-        if last_slash > 0 {
+        if last_slash > body_start {
             let regex_body = &pattern[body_start..last_slash];
             let flags_str = &pattern[last_slash + 1..];
 
@@ -1107,22 +1293,36 @@ pub fn parse_regex_with_flags(pattern: &str) -> Option<String> {
                 return None;
             }
 
-            // Convert flags to Rust inline flags
+            // Convert flags to Rust inline flags; reject non-flag suffixes
             let mut inline_flags = String::new();
             for ch in flags_str.chars() {
                 match ch {
-                    'i' => inline_flags.push('i'),
-                    'm' => inline_flags.push('m'),
-                    's' => inline_flags.push('s'),
+                    'i' => {
+                        if !inline_flags.contains('i') {
+                            inline_flags.push('i');
+                        }
+                    }
+                    'm' => {
+                        if !inline_flags.contains('m') {
+                            inline_flags.push('m');
+                        }
+                    }
+                    's' => {
+                        if !inline_flags.contains('s') {
+                            inline_flags.push('s');
+                        }
+                    }
                     'u' | 'g' => {} // u is default in Rust, g not meaningful
-                    _ => {}
+                    _ => return None,
                 }
             }
 
+            let unescaped_body = unescape_regex_slashes(regex_body)?;
+
             if inline_flags.is_empty() {
-                return Some(regex_body.to_string());
+                return Some(unescaped_body);
             } else {
-                return Some(format!("(?{}){}", inline_flags, regex_body));
+                return Some(format!("(?{}){}", inline_flags, unescaped_body));
             }
         }
     }
@@ -1462,6 +1662,51 @@ pub enum RuleAction {
     ResponseFor { value: String },
 }
 
+impl RuleAction {
+    /// Whether this action has any effect during the response stage.
+    pub fn is_response_action(&self) -> bool {
+        match self {
+            RuleAction::ResponseHeaders { .. }
+            | RuleAction::ResponseBody { .. }
+            | RuleAction::ResponseMerge { .. }
+            | RuleAction::ResponseReplace { .. }
+            | RuleAction::ResponseCookies { .. }
+            | RuleAction::ResponseType { .. }
+            | RuleAction::ResponseCharset { .. }
+            | RuleAction::Attachment { .. }
+            | RuleAction::Cache { .. }
+            | RuleAction::ResponseCors { .. }
+            | RuleAction::StatusCode { .. }
+            | RuleAction::HtmlBody { .. }
+            | RuleAction::JsBody { .. }
+            | RuleAction::CssBody { .. }
+            | RuleAction::HtmlAppend { .. }
+            | RuleAction::HtmlPrepend { .. }
+            | RuleAction::JsAppend { .. }
+            | RuleAction::JsPrepend { .. }
+            | RuleAction::CssAppend { .. }
+            | RuleAction::CssPrepend { .. }
+            | RuleAction::ResponsePrepend { .. }
+            | RuleAction::ResponseAppend { .. }
+            | RuleAction::ResponseWrite { .. }
+            | RuleAction::ResponseFor { .. }
+            | RuleAction::Debug { .. }
+            | RuleAction::JsonBody { .. }
+            | RuleAction::DeleteHeaders { .. }
+            | RuleAction::Echo
+            | RuleAction::Mock { .. }
+            | RuleAction::HtmlReplace { .. }
+            | RuleAction::JsReplace { .. }
+            | RuleAction::CssReplace { .. }
+            | RuleAction::Plugin { .. }
+            | RuleAction::Log { .. } => true,
+            RuleAction::Delay { response_ms, .. } => response_ms.is_some(),
+            RuleAction::Speed { response_kbps, .. } => response_kbps.is_some(),
+            _ => false,
+        }
+    }
+}
+
 /// Proxy authentication
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyAuth {
@@ -1483,6 +1728,8 @@ pub struct HeaderModifications {
     pub set: HashMap<String, String>,
     pub remove: Vec<String>,
     pub append: HashMap<String, String>,
+    #[serde(default)]
+    pub value_refs: Vec<String>,
 }
 
 /// Cookie options for response cookies

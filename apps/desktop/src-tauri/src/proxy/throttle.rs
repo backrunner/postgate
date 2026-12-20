@@ -3,6 +3,8 @@
 //! Implements bandwidth limiting for proxy traffic to simulate slow connections.
 
 use bytes::Bytes;
+use hyper::body::{Body, Frame, SizeHint};
+use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -21,10 +23,11 @@ pub struct ThrottleConfig {
 impl ThrottleConfig {
     /// Create from kbps (kilobits per second)
     pub fn from_kbps(kbps: u64) -> Self {
+        let bytes_per_second = kbps.saturating_mul(125);
         Self {
-            // kbps to bytes per second: kbps * 1000 / 8
-            bytes_per_second: kbps * 125,
-            min_chunk_size: 1024, // 1KB minimum chunk
+            // kbps to bytes per second: kbps * 1000 / 8 (saturating to prevent u64 overflow)
+            bytes_per_second,
+            min_chunk_size: 1024, // 1KB preferred chunk ceiling for fast links
         }
     }
 
@@ -111,13 +114,16 @@ impl ThrottledBody {
             }
         }
 
-        // Calculate how much we can send
+        // Calculate how much we can send without ever exceeding `remaining_bandwidth`
+        // (fixing the 8.2x overshoot at low speeds like `speed://1` = 125 B/s),
+        // while slicing into ~100ms chunks so streaming clients observe smooth progress.
         let remaining_bandwidth = self.config.bytes_per_second - self.bytes_sent_this_second;
         let remaining_data = self.inner.len() - self.position;
-        let chunk_size = remaining_bandwidth
-            .min(remaining_data as u64)
-            .max(self.config.min_chunk_size as u64) as usize;
-        let chunk_size = chunk_size.min(remaining_data);
+        let slice_budget = (self.config.bytes_per_second / 10)
+            .max(self.config.min_chunk_size as u64)
+            .min(remaining_bandwidth)
+            .max(1);
+        let chunk_size = slice_budget.min(remaining_data as u64) as usize;
 
         // Get the chunk
         let end = self.position + chunk_size;
@@ -131,6 +137,30 @@ impl ThrottledBody {
     /// Check if there's more data
     pub fn is_end(&self) -> bool {
         self.position >= self.inner.len()
+    }
+}
+
+impl Body for ThrottledBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.poll_chunk(cx) {
+            Poll::Ready(Some(chunk)) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.is_end()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact((self.inner.len().saturating_sub(self.position)) as u64)
     }
 }
 
@@ -158,6 +188,11 @@ impl ThrottledSender {
         }
 
         std::future::poll_fn(|cx| self.body.poll_chunk(cx)).await
+    }
+
+    /// Check if all bytes have been emitted
+    pub fn is_end(&self) -> bool {
+        self.body.is_end()
     }
 
     /// Consume all chunks and return them combined
@@ -210,5 +245,21 @@ mod tests {
         let body = Bytes::from("Hello, World!");
         let result = apply_throttle(body.clone(), None).await;
         assert_eq!(result, body);
+    }
+
+    #[test]
+    fn test_kbps_overflow_and_low_speed_budget() {
+        let huge = ThrottleConfig::from_kbps(u64::MAX);
+        assert_eq!(huge.bytes_per_second, u64::MAX);
+
+        let mut slow = ThrottledBody::new(Bytes::from(vec![b'a'; 500]), ThrottleConfig::from_kbps(1));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        if let Poll::Ready(Some(first_chunk)) = slow.poll_chunk(&mut cx) {
+            // At 1 kbps (125 B/s), a single second must NEVER burst 500/1024 bytes!
+            assert_eq!(first_chunk.len(), 125);
+        } else {
+            panic!("expected first throttled chunk");
+        }
     }
 }

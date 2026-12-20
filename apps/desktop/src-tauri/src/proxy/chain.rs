@@ -1,35 +1,157 @@
-//! Upstream proxy chaining.
+//! Upstream proxy chaining with connection pooling, streaming responses,
+//! proper HTTPS-proxy TLS wrapping, and pipelined CONNECT byte preservation.
 //!
-//! Supports whistle's `proxy://`, `http-proxy://`, `https-proxy://` and
-//! `socks://` rules. Requests matching such a rule bypass the shared hyper
-//! client (since it wouldn't know how to route through another proxy) and
-//! use a one-shot forwarder that either:
-//!
-//! * opens a TCP connection to the proxy and sends a plain-text HTTP/1.1
-//!   request with an absolute-form URI (HTTP targets via HTTP proxy), or
-//! * opens a TCP connection to the proxy, sends HTTP CONNECT to tunnel, and
-//!   does TLS / plain-HTTP over the tunnel (HTTPS targets via HTTP proxy).
-//!
-//! SOCKS4/5 targets perform the corresponding handshake and then forward
-//! HTTP/1.1 bytes through the tunneled stream.
+//! Supports whistle's `proxy://`, `http-proxy://`, `https-proxy://`, and
+//! `socks://` (SOCKS4/SOCKS5) rules.
 
 use crate::error::{PostGateError, Result};
 use crate::proxy::body::{collect_body, CapturedBody, MAX_BODY_SIZE};
+use crate::proxy::dns::CachingDnsResolver;
 use crate::proxy::tls::{create_tls_connector_with_alpn, parse_server_name};
+use crate::proxy::upstream::UpstreamBody;
 use crate::rules::{ProxyCreds, UpstreamProxy, UpstreamProxyKind};
 use bytes::Bytes;
-use http_body_util::Full;
+use dashmap::DashMap;
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1::SendRequest;
+use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
-use std::collections::HashMap;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::pin::Pin;
+use std::sync::OnceLock;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use url::Url;
 
-/// Forward a request through an upstream HTTP/HTTPS proxy and collect the
-/// response body. Returns the same shape as `upstream::forward_collect` so
-/// callers can swap them based on whether a proxy rule matched.
+const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const CHAIN_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const CHAIN_POOL_MAX_PER_KEY: usize = 8;
+
+/// An async stream that yields buffered prefix bytes (read past `\r\n\r\n`
+/// during a CONNECT handshake) before delegating reads to `inner`.
+struct PrefixedStream<S> {
+    prefix: Bytes,
+    inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let take = self.prefix.len().min(buf.remaining());
+            let chunk = self.prefix.split_to(take);
+            buf.put_slice(&chunk);
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Pooled keep-alive HTTP/1.1 sender through a specific chained proxy + origin.
+struct PooledChainSender {
+    sender: SendRequest<UpstreamBody>,
+    last_used: Instant,
+}
+
+#[derive(Hash, PartialEq, Eq, Clone)]
+struct ChainPoolKey {
+    kind: u8,
+    proxy_host: String,
+    proxy_port: u16,
+    proxy_auth: Option<(String, String)>,
+    /// Empty for plain-HTTP absolute-form requests (which share the proxy socket).
+    target_authority: String,
+    target_is_https: bool,
+}
+
+fn chain_pool() -> &'static DashMap<ChainPoolKey, VecDeque<PooledChainSender>> {
+    static POOL: OnceLock<DashMap<ChainPoolKey, VecDeque<PooledChainSender>>> = OnceLock::new();
+    POOL.get_or_init(DashMap::new)
+}
+
+fn proxy_kind_id(kind: &UpstreamProxyKind) -> u8 {
+    match kind {
+        UpstreamProxyKind::Http => 1,
+        UpstreamProxyKind::Https => 2,
+        UpstreamProxyKind::Socks4 => 3,
+        UpstreamProxyKind::Socks5 => 4,
+    }
+}
+
+fn make_pool_key(proxy: &UpstreamProxy, target_authority: String, target_is_https: bool) -> ChainPoolKey {
+    ChainPoolKey {
+        kind: proxy_kind_id(&proxy.kind),
+        proxy_host: proxy.host.to_ascii_lowercase(),
+        proxy_port: proxy.port,
+        proxy_auth: proxy
+            .auth
+            .as_ref()
+            .map(|c| (c.username.clone(), c.password.clone())),
+        target_authority,
+        target_is_https,
+    }
+}
+
+fn checkout_pooled_sender(key: &ChainPoolKey) -> Option<SendRequest<UpstreamBody>> {
+    let mut entry = chain_pool().get_mut(key)?;
+    let now = Instant::now();
+    while let Some(item) = entry.pop_front() {
+        if now.duration_since(item.last_used) <= CHAIN_POOL_IDLE_TTL && !item.sender.is_closed() {
+            return Some(item.sender);
+        }
+    }
+    None
+}
+
+fn return_pooled_sender(key: ChainPoolKey, sender: SendRequest<UpstreamBody>) {
+    if sender.is_closed() {
+        return;
+    }
+    let mut entry = chain_pool().entry(key).or_default();
+    let now = Instant::now();
+    while entry
+        .front()
+        .is_some_and(|item| now.duration_since(item.last_used) > CHAIN_POOL_IDLE_TTL)
+    {
+        entry.pop_front();
+    }
+    if entry.len() < CHAIN_POOL_MAX_PER_KEY {
+        entry.push_back(PooledChainSender {
+            sender,
+            last_used: now,
+        });
+    }
+}
+
+/// Forward a request through an upstream HTTP/HTTPS/SOCKS proxy and collect
+/// the response body.
 pub async fn forward_via_proxy(
+    dns: &CachingDnsResolver,
     method: hyper::Method,
     absolute_url: &str,
     headers: &HashMap<String, String>,
@@ -37,9 +159,35 @@ pub async fn forward_via_proxy(
     proxy: &UpstreamProxy,
     timeout_ms: Option<u64>,
 ) -> Result<(Response<()>, CapturedBody)> {
-    let fut = forward_via_proxy_inner(method, absolute_url, headers, body, proxy);
+    let mut header_map = HeaderMap::with_capacity(headers.len());
+    for (k, v) in headers {
+        if let (Ok(name), Ok(val)) = (
+            HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            header_map.append(name, val);
+        }
+    }
+    let upstream_body: UpstreamBody = Full::new(body).map_err(|_| unreachable!()).boxed();
+
+    let fut = async {
+        let (parts, incoming) = forward_via_proxy_stream_inner(
+            dns,
+            method,
+            absolute_url,
+            &header_map,
+            upstream_body,
+            proxy,
+        )
+        .await?;
+        let captured = collect_body(incoming, MAX_BODY_SIZE)
+            .await
+            .map_err(|e| PostGateError::Proxy(format!("Failed to read proxied response: {}", e)))?;
+        Ok((Response::from_parts(parts, ()), captured))
+    };
+
     match timeout_ms {
-        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
             Ok(r) => r,
             Err(_) => Err(PostGateError::Proxy(format!(
                 "Upstream request timed out after {} ms",
@@ -50,105 +198,217 @@ pub async fn forward_via_proxy(
     }
 }
 
-async fn forward_via_proxy_inner(
+/// Streaming chained-proxy forwarder: reuses keep-alive proxy tunnels when
+/// available and returns `(Parts, Incoming)` immediately on response headers.
+pub async fn forward_via_proxy_stream(
+    dns: &CachingDnsResolver,
     method: hyper::Method,
     absolute_url: &str,
-    headers: &HashMap<String, String>,
-    body: Bytes,
+    headers: &HeaderMap,
+    body: UpstreamBody,
     proxy: &UpstreamProxy,
-) -> Result<(Response<()>, CapturedBody)> {
+    timeout_ms: Option<u64>,
+) -> Result<(hyper::http::response::Parts, hyper::body::Incoming)> {
+    let fut = forward_via_proxy_stream_inner(dns, method, absolute_url, headers, body, proxy);
+    match timeout_ms {
+        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
+            Ok(r) => r,
+            Err(_) => Err(PostGateError::Proxy(format!(
+                "Upstream request timed out after {} ms",
+                ms
+            ))),
+        },
+        None => fut.await,
+    }
+}
+
+async fn forward_via_proxy_stream_inner(
+    dns: &CachingDnsResolver,
+    method: hyper::Method,
+    absolute_url: &str,
+    headers: &HeaderMap,
+    body: UpstreamBody,
+    proxy: &UpstreamProxy,
+) -> Result<(hyper::http::response::Parts, hyper::body::Incoming)> {
+    let parsed = Url::parse(absolute_url)
+        .map_err(|e| PostGateError::Proxy(format!("Invalid upstream URL: {}", e)))?;
+    let target_is_https = parsed.scheme() == "https";
+    let target_host = parsed
+        .host_str()
+        .ok_or_else(|| PostGateError::Proxy("Missing host in URL".into()))?
+        .to_string();
+    let target_port = parsed
+        .port()
+        .unwrap_or(if target_is_https { 443 } else { 80 });
+
+    let use_absolute_form =
+        matches!(proxy.kind, UpstreamProxyKind::Http | UpstreamProxyKind::Https) && !target_is_https;
+    let pool_key = make_pool_key(
+        proxy,
+        if use_absolute_form {
+            String::new()
+        } else {
+            format!("{}:{}", target_host.to_ascii_lowercase(), target_port)
+        },
+        target_is_https,
+    );
+
+    let req = if use_absolute_form {
+        build_absolute_form_request(method, absolute_url, headers, body, proxy)?
+    } else {
+        build_origin_form_request(method, &parsed, headers, body)?
+    };
+
+    // Fast path: reuse an idle keep-alive sender if one is ready.
+    if let Some(mut sender) = checkout_pooled_sender(&pool_key) {
+        if sender.ready().await.is_ok() {
+            match sender.send_request(req).await {
+                Ok(resp) => {
+                    return_pooled_sender(pool_key, sender);
+                    return Ok(resp.into_parts());
+                }
+                Err(err) => {
+                    // Pooled connection went stale — callers cannot re-send a
+                    // consumed streaming body, so surface the error cleanly.
+                    return Err(PostGateError::Proxy(format!(
+                        "Pooled chained proxy request failed: {}",
+                        err
+                    )));
+                }
+            }
+        }
+    }
+
+    // Cold path: open a fresh connection to the proxy (cached DNS + Happy Eyeballs + TCP_NODELAY)
+    let mut sender = establish_chained_sender(
+        dns,
+        proxy,
+        &target_host,
+        target_port,
+        target_is_https,
+        use_absolute_form,
+    )
+    .await?;
+
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| PostGateError::Proxy(format!("Chained proxy request failed: {}", e)))?;
+    return_pooled_sender(pool_key, sender);
+    Ok(resp.into_parts())
+}
+
+async fn establish_chained_sender(
+    dns: &CachingDnsResolver,
+    proxy: &UpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+    target_is_https: bool,
+    use_absolute_form: bool,
+) -> Result<SendRequest<UpstreamBody>> {
+    let tcp = dns
+        .connect_tcp(&proxy.host, proxy.port, PROXY_CONNECT_TIMEOUT)
+        .await
+        .map_err(|e| PostGateError::Proxy(format!("Proxy connect error: {}", e)))?;
+
     match proxy.kind {
         UpstreamProxyKind::Socks4 | UpstreamProxyKind::Socks5 => {
-            let parsed = Url::parse(absolute_url)
-                .map_err(|e| PostGateError::Proxy(format!("Invalid upstream URL: {}", e)))?;
-            let target_is_https = parsed.scheme() == "https";
-            let target_host = parsed
-                .host_str()
-                .ok_or_else(|| PostGateError::Proxy("Missing host in URL".into()))?
-                .to_string();
-            let target_port = parsed
-                .port()
-                .unwrap_or(if target_is_https { 443 } else { 80 });
-
-            // Open a SOCKS connection that, once completed, tunnels transparent
-            // bytes to target_host:target_port.
-            let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
-            let tcp = TcpStream::connect(&proxy_addr)
-                .await
-                .map_err(|e| PostGateError::Proxy(format!("SOCKS connect: {}", e)))?;
-            let _ = tcp.set_nodelay(true);
-
             let tunneled = match proxy.kind {
                 UpstreamProxyKind::Socks5 => {
-                    socks5_handshake(tcp, &target_host, target_port, proxy.auth.as_ref()).await?
+                    socks5_handshake(tcp, target_host, target_port, proxy.auth.as_ref()).await?
                 }
                 UpstreamProxyKind::Socks4 => {
-                    socks4_handshake(tcp, &target_host, target_port, proxy.auth.as_ref()).await?
+                    socks4_handshake(tcp, target_host, target_port, proxy.auth.as_ref()).await?
                 }
                 _ => unreachable!(),
             };
-
             if target_is_https {
                 let connector = create_tls_connector_with_alpn(&[b"http/1.1"])?;
-                let server_name = parse_server_name(&target_host)?;
+                let server_name = parse_server_name(target_host)?;
                 let tls = connector
                     .connect(server_name, tunneled)
                     .await
                     .map_err(|e| PostGateError::Proxy(format!("TLS over SOCKS failed: {}", e)))?;
-                send_http1_and_collect(TokioIo::new(tls), method, &parsed, headers, body).await
+                handshake_http1(TokioIo::new(tls)).await
             } else {
-                send_http1_and_collect(TokioIo::new(tunneled), method, &parsed, headers, body).await
+                handshake_http1(TokioIo::new(tunneled)).await
             }
         }
-        UpstreamProxyKind::Http | UpstreamProxyKind::Https => {
-            let parsed = Url::parse(absolute_url)
-                .map_err(|e| PostGateError::Proxy(format!("Invalid upstream URL: {}", e)))?;
-            let target_is_https = parsed.scheme() == "https";
-
-            // Connect to the proxy. For HTTPS proxies we additionally TLS-wrap
-            // the connection to the proxy itself.
-            let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
-            let tcp = TcpStream::connect(&proxy_addr)
-                .await
-                .map_err(|e| PostGateError::Proxy(format!("Proxy connect error: {}", e)))?;
-            let _ = tcp.set_nodelay(true);
-
-            if target_is_https {
-                // HTTPS target: use HTTP CONNECT to tunnel, then TLS to the
-                // origin server inside the tunnel.
-                let target_host = parsed
-                    .host_str()
-                    .ok_or_else(|| PostGateError::Proxy("Missing host in URL".into()))?
-                    .to_string();
-                let target_port = parsed.port().unwrap_or(443);
-                let tunneled = connect_tunnel(tcp, proxy, &target_host, target_port).await?;
-
-                // TLS inside the CONNECT tunnel.
+        UpstreamProxyKind::Http => {
+            if use_absolute_form {
+                handshake_http1(TokioIo::new(tcp)).await
+            } else {
+                let tunneled = connect_tunnel(tcp, proxy, target_host, target_port).await?;
                 let connector = create_tls_connector_with_alpn(&[b"http/1.1"])?;
-                let server_name = parse_server_name(&target_host)?;
+                let server_name = parse_server_name(target_host)?;
                 let tls = connector
                     .connect(server_name, tunneled)
                     .await
                     .map_err(|e| PostGateError::Proxy(format!("TLS over proxy failed: {}", e)))?;
+                handshake_http1(TokioIo::new(tls)).await
+            }
+        }
+        UpstreamProxyKind::Https => {
+            // Wrap the leg to the HTTPS proxy itself in TLS!
+            let proxy_connector = create_tls_connector_with_alpn(&[b"http/1.1"])?;
+            let proxy_server_name = parse_server_name(&proxy.host)?;
+            let proxy_tls = proxy_connector
+                .connect(proxy_server_name, tcp)
+                .await
+                .map_err(|e| PostGateError::Proxy(format!("TLS to HTTPS proxy failed: {}", e)))?;
 
-                send_http1_and_collect(TokioIo::new(tls), method, &parsed, headers, body).await
+            if use_absolute_form {
+                handshake_http1(TokioIo::new(proxy_tls)).await
             } else {
-                // HTTP target via HTTP proxy: send an absolute-form request
-                // to the proxy directly. No CONNECT needed.
-                send_http_via_absolute_form(tcp, proxy, method, absolute_url, headers, body).await
+                let tunneled = connect_tunnel(proxy_tls, proxy, target_host, target_port).await?;
+                let target_connector = create_tls_connector_with_alpn(&[b"http/1.1"])?;
+                let target_server_name = parse_server_name(target_host)?;
+                let target_tls = target_connector
+                    .connect(target_server_name, tunneled)
+                    .await
+                    .map_err(|e| {
+                        PostGateError::Proxy(format!("TLS over HTTPS proxy failed: {}", e))
+                    })?;
+                handshake_http1(TokioIo::new(target_tls)).await
             }
         }
     }
 }
 
-/// Open an HTTP CONNECT tunnel through the proxy to `host:port`.
-async fn connect_tunnel(
-    mut stream: TcpStream,
+async fn handshake_http1<T>(io: TokioIo<T>) -> Result<SendRequest<UpstreamBody>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (sender, conn) = hyper::client::conn::http1::handshake::<_, UpstreamBody>(io)
+        .await
+        .map_err(|e| PostGateError::Proxy(format!("Chained HTTP/1 handshake error: {}", e)))?;
+
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            tracing::debug!("Chained proxy connection ended: {}", e);
+        }
+    });
+
+    Ok(sender)
+}
+
+/// Open an HTTP CONNECT tunnel over any stream (plain TCP or TLS-to-HTTPS-proxy)
+/// without discarding pipelined bytes received after `\r\n\r\n`.
+async fn connect_tunnel<S>(
+    mut stream: S,
     proxy: &UpstreamProxy,
     target_host: &str,
     target_port: u16,
-) -> Result<TcpStream> {
-    let authority = format!("{}:{}", target_host, target_port);
+) -> Result<PrefixedStream<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let formatted_host = if target_host.contains(':') && !target_host.starts_with('[') {
+        format!("[{}]", target_host)
+    } else {
+        target_host.to_string()
+    };
+    let authority = format!("{}:{}", formatted_host, target_port);
     let mut req = format!("CONNECT {} HTTP/1.1\r\nHost: {}\r\n", authority, authority);
     if let Some(ref creds) = proxy.auth {
         req.push_str(&proxy_auth_header(creds));
@@ -159,11 +419,14 @@ async fn connect_tunnel(
         .write_all(req.as_bytes())
         .await
         .map_err(|e| PostGateError::Proxy(format!("Proxy CONNECT write error: {}", e)))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| PostGateError::Proxy(format!("Proxy CONNECT flush error: {}", e)))?;
 
-    // Parse the response status line + headers. We read until \r\n\r\n.
     let mut buf = Vec::with_capacity(256);
     let mut tmp = [0u8; 256];
-    loop {
+    let header_end = loop {
         let n = stream
             .read(&mut tmp)
             .await
@@ -172,117 +435,77 @@ async fn connect_tunnel(
             return Err(PostGateError::Proxy("Proxy closed during CONNECT".into()));
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
         }
         if buf.len() > 8192 {
             return Err(PostGateError::Proxy(
                 "Proxy CONNECT response too large".into(),
             ));
         }
-    }
+    };
 
-    let head = String::from_utf8_lossy(&buf);
+    let head = String::from_utf8_lossy(&buf[..header_end]);
     let status_line = head.lines().next().unwrap_or("");
-    if !status_line.contains(" 200 ") {
+    let status_code = status_line.split_whitespace().nth(1);
+    if status_code != Some("200") {
         return Err(PostGateError::Proxy(format!(
             "Proxy CONNECT rejected: {}",
             status_line
         )));
     }
 
-    Ok(stream)
+    let leftover = if header_end < buf.len() {
+        Bytes::copy_from_slice(&buf[header_end..])
+    } else {
+        Bytes::new()
+    };
+
+    Ok(PrefixedStream {
+        prefix: leftover,
+        inner: stream,
+    })
 }
 
-/// Send an HTTP/1.1 request in absolute-form (e.g. `GET http://host/path`)
-/// directly to the proxy. Used for plain-HTTP targets.
-async fn send_http_via_absolute_form(
-    stream: TcpStream,
-    proxy: &UpstreamProxy,
+fn build_absolute_form_request(
     method: hyper::Method,
     absolute_url: &str,
-    headers: &HashMap<String, String>,
-    body: Bytes,
-) -> Result<(Response<()>, CapturedBody)> {
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io)
-        .await
-        .map_err(|e| PostGateError::Proxy(format!("HTTP proxy handshake error: {}", e)))?;
-
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::debug!("HTTP proxy connection error: {}", e);
-        }
-    });
-
+    headers: &HeaderMap,
+    body: UpstreamBody,
+    proxy: &UpstreamProxy,
+) -> Result<Request<UpstreamBody>> {
     let mut builder = Request::builder().method(method).uri(absolute_url);
-    for (k, v) in headers {
-        let k_lower = k.to_lowercase();
+    for (name, value) in headers.iter() {
+        let key = name.as_str();
         if matches!(
-            k_lower.as_str(),
+            key,
             "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
         ) {
             continue;
         }
-        if let (Ok(name), Ok(value)) = (
-            hyper::header::HeaderName::from_bytes(k_lower.as_bytes()),
-            hyper::header::HeaderValue::from_str(v),
-        ) {
-            builder = builder.header(name, value);
-        }
+        builder = builder.header(name.clone(), value.clone());
     }
-    // Proxy auth
     if let Some(ref creds) = proxy.auth {
         let header_value = proxy_auth_header(creds);
         let header_value = header_value.trim_end_matches("\r\n");
-        // proxy_auth_header returns "Proxy-Authorization: ...\r\n"; strip
-        // the prefix for hyper's header API.
         if let Some(colon) = header_value.find(':') {
             let v = header_value[colon + 1..].trim();
-            if let Ok(val) = hyper::header::HeaderValue::from_str(v) {
+            if let Ok(val) = HeaderValue::from_str(v) {
                 builder = builder.header("proxy-authorization", val);
             }
         }
     }
-
-    let req = builder
-        .body(Full::new(body))
-        .map_err(|e| PostGateError::Proxy(format!("Failed to build proxy request: {}", e)))?;
-
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| PostGateError::Proxy(format!("HTTP via proxy failed: {}", e)))?;
-
-    let (parts, incoming) = resp.into_parts();
-    let body = collect_body(incoming, MAX_BODY_SIZE)
-        .await
-        .map_err(|e| PostGateError::Proxy(format!("Failed to read proxied response: {}", e)))?;
-    Ok((Response::from_parts(parts, ()), body))
+    builder
+        .body(body)
+        .map_err(|e| PostGateError::Proxy(format!("Failed to build proxy request: {}", e)))
 }
 
-/// Helper: send an HTTP/1.1 request over a pre-established stream (e.g.
-/// the TLS stream inside a CONNECT tunnel) and collect the response body.
-async fn send_http1_and_collect<T>(
-    io: TokioIo<T>,
+fn build_origin_form_request(
     method: hyper::Method,
     target_url: &Url,
-    headers: &HashMap<String, String>,
-    body: Bytes,
-) -> Result<(Response<()>, CapturedBody)>
-where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake::<_, Full<Bytes>>(io)
-        .await
-        .map_err(|e| PostGateError::Proxy(format!("Tunneled handshake error: {}", e)))?;
-
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::debug!("Tunneled connection error: {}", e);
-        }
-    });
-
+    headers: &HeaderMap,
+    body: UpstreamBody,
+) -> Result<Request<UpstreamBody>> {
     let path = target_url.path();
     let query = target_url
         .query()
@@ -297,47 +520,31 @@ where
 
     let mut builder = Request::builder().method(method).uri(&uri);
     let mut host_sent = false;
-    for (k, v) in headers {
-        let k_lower = k.to_lowercase();
+    for (name, value) in headers.iter() {
+        let key = name.as_str();
         if matches!(
-            k_lower.as_str(),
+            key,
             "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
         ) {
             continue;
         }
-        if k_lower == "host" {
-            if let Ok(val) = hyper::header::HeaderValue::from_str(&host_value) {
+        if key == "host" {
+            if let Ok(val) = HeaderValue::from_str(&host_value) {
                 builder = builder.header("host", val);
             }
             host_sent = true;
             continue;
         }
-        if let (Ok(name), Ok(value)) = (
-            hyper::header::HeaderName::from_bytes(k_lower.as_bytes()),
-            hyper::header::HeaderValue::from_str(v),
-        ) {
-            builder = builder.header(name, value);
-        }
+        builder = builder.header(name.clone(), value.clone());
     }
     if !host_sent {
-        if let Ok(val) = hyper::header::HeaderValue::from_str(&host_value) {
+        if let Ok(val) = HeaderValue::from_str(&host_value) {
             builder = builder.header("host", val);
         }
     }
-
-    let req = builder
-        .body(Full::new(body))
-        .map_err(|e| PostGateError::Proxy(format!("Failed to build request: {}", e)))?;
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| PostGateError::Proxy(format!("Tunneled request failed: {}", e)))?;
-
-    let (parts, incoming) = resp.into_parts();
-    let body = collect_body(incoming, MAX_BODY_SIZE)
-        .await
-        .map_err(|e| PostGateError::Proxy(format!("Failed to read tunneled response: {}", e)))?;
-    Ok((Response::from_parts(parts, ()), body))
+    builder
+        .body(body)
+        .map_err(|e| PostGateError::Proxy(format!("Failed to build tunneled request: {}", e)))
 }
 
 fn proxy_auth_header(creds: &ProxyCreds) -> String {
@@ -347,24 +554,12 @@ fn proxy_auth_header(creds: &ProxyCreds) -> String {
     format!("Proxy-Authorization: Basic {}\r\n", b64)
 }
 
-/// Perform a SOCKS5 handshake per RFC 1928 and return the tunneled stream
-/// ready to forward bytes to `target_host:target_port`.
-///
-/// Flow:
-/// 1. Greeting: advertise supported auth methods (No-auth + optionally
-///    User/Pass when creds are supplied).
-/// 2. Server picks a method; if User/Pass (0x02) was chosen, perform
-///    RFC 1929 sub-negotiation.
-/// 3. Send CONNECT request with domain ATYP (we let the SOCKS server do DNS).
-/// 4. Parse the CONNECT reply, validate REP==0x00.
 async fn socks5_handshake(
     mut stream: TcpStream,
     target_host: &str,
     target_port: u16,
     auth: Option<&ProxyCreds>,
 ) -> Result<TcpStream> {
-    // --- 1. Greeting ---
-    // Offer No-auth (0x00). Add User/Pass (0x02) when creds are provided.
     let greeting: Vec<u8> = if auth.is_some() {
         vec![0x05, 0x02, 0x00, 0x02]
     } else {
@@ -386,11 +581,9 @@ async fn socks5_handshake(
             method_reply[0]
         )));
     }
-    let chosen = method_reply[1];
-    match chosen {
-        0x00 => {} // No-auth accepted.
+    match method_reply[1] {
+        0x00 => {}
         0x02 => {
-            // RFC 1929 username/password sub-negotiation.
             let Some(creds) = auth else {
                 return Err(PostGateError::Proxy(
                     "SOCKS5 server required user/pass but no creds supplied".into(),
@@ -404,7 +597,7 @@ async fn socks5_handshake(
                 ));
             }
             let mut buf = Vec::with_capacity(3 + ubytes.len() + pbytes.len());
-            buf.push(0x01); // sub-negotiation version
+            buf.push(0x01);
             buf.push(ubytes.len() as u8);
             buf.extend_from_slice(ubytes);
             buf.push(pbytes.len() as u8);
@@ -439,26 +632,39 @@ async fn socks5_handshake(
         }
     }
 
-    // --- 3. CONNECT request ---
-    // We always send ATYP=domain so the SOCKS server resolves the target.
-    let host_bytes = target_host.as_bytes();
-    if host_bytes.len() > 255 {
-        return Err(PostGateError::Proxy("SOCKS5 target host >255 bytes".into()));
+    let bare_host = target_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(target_host);
+    let mut req = Vec::with_capacity(7 + bare_host.len().max(16));
+    req.push(0x05);
+    req.push(0x01);
+    req.push(0x00);
+    match bare_host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            let host_bytes = bare_host.as_bytes();
+            if host_bytes.len() > 255 {
+                return Err(PostGateError::Proxy("SOCKS5 target host >255 bytes".into()));
+            }
+            req.push(0x03);
+            req.push(host_bytes.len() as u8);
+            req.extend_from_slice(host_bytes);
+        }
     }
-    let mut req = Vec::with_capacity(7 + host_bytes.len());
-    req.push(0x05); // VER
-    req.push(0x01); // CMD = CONNECT
-    req.push(0x00); // RSV
-    req.push(0x03); // ATYP = DOMAIN
-    req.push(host_bytes.len() as u8);
-    req.extend_from_slice(host_bytes);
     req.extend_from_slice(&target_port.to_be_bytes());
     stream
         .write_all(&req)
         .await
         .map_err(|e| PostGateError::Proxy(format!("SOCKS5 connect write: {}", e)))?;
 
-    // --- 4. CONNECT reply ---
     let mut head = [0u8; 4];
     stream
         .read_exact(&mut head)
@@ -476,17 +682,16 @@ async fn socks5_handshake(
             head[1]
         )));
     }
-    // Drain BND.ADDR + BND.PORT so the stream is positioned at user payload.
     match head[3] {
         0x01 => {
-            let mut skip = [0u8; 4 + 2];
+            let mut skip = [0u8; 6];
             stream
                 .read_exact(&mut skip)
                 .await
                 .map_err(|e| PostGateError::Proxy(format!("SOCKS5 drain v4: {}", e)))?;
         }
         0x04 => {
-            let mut skip = [0u8; 16 + 2];
+            let mut skip = [0u8; 18];
             stream
                 .read_exact(&mut skip)
                 .await
@@ -515,15 +720,6 @@ async fn socks5_handshake(
     Ok(stream)
 }
 
-/// Perform a SOCKS4 / SOCKS4a handshake and return the tunneled stream.
-///
-/// SOCKS4 proper requires an IPv4 literal. We always use the SOCKS4a
-/// extension (DSTIP = 0.0.0.1 + trailing hostname) so the SOCKS server
-/// resolves the target — this also works transparently on servers that
-/// advertise SOCKS4 only but never receive raw IPv4 literals from us.
-///
-/// The `USERID` field is used as the username when creds are present; SOCKS4
-/// has no password field.
 async fn socks4_handshake(
     mut stream: TcpStream,
     target_host: &str,
@@ -532,26 +728,39 @@ async fn socks4_handshake(
 ) -> Result<TcpStream> {
     let userid = auth.map(|a| a.username.as_str()).unwrap_or("");
     let userid_bytes = userid.as_bytes();
-    let host_bytes = target_host.as_bytes();
+    let bare_host = target_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(target_host);
 
-    // VN=4, CD=1 (CONNECT), DSTPORT(2), DSTIP=0.0.0.1 (SOCKS4a sentinel),
-    // USERID, 0x00, HOSTNAME, 0x00.
-    let mut req = Vec::with_capacity(9 + userid_bytes.len() + host_bytes.len());
-    req.push(0x04); // VN
-    req.push(0x01); // CD = CONNECT
+    if bare_host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Err(PostGateError::Proxy(
+            "SOCKS4 does not support IPv6 targets; use socks5://".into(),
+        ));
+    }
+
+    let mut req = Vec::with_capacity(9 + userid_bytes.len() + bare_host.len());
+    req.push(0x04);
+    req.push(0x01);
     req.extend_from_slice(&target_port.to_be_bytes());
-    req.extend_from_slice(&[0, 0, 0, 1]); // SOCKS4a sentinel DSTIP
-    req.extend_from_slice(userid_bytes);
-    req.push(0x00);
-    req.extend_from_slice(host_bytes);
-    req.push(0x00);
+    if let Ok(v4) = bare_host.parse::<std::net::Ipv4Addr>() {
+        req.extend_from_slice(&v4.octets());
+        req.extend_from_slice(userid_bytes);
+        req.push(0x00);
+    } else {
+        // SOCKS4a domain extension
+        req.extend_from_slice(&[0, 0, 0, 1]);
+        req.extend_from_slice(userid_bytes);
+        req.push(0x00);
+        req.extend_from_slice(bare_host.as_bytes());
+        req.push(0x00);
+    }
 
     stream
         .write_all(&req)
         .await
         .map_err(|e| PostGateError::Proxy(format!("SOCKS4 write: {}", e)))?;
 
-    // Reply: VN(0x00) CD DSTPORT(2) DSTIP(4) — 8 bytes total.
     let mut reply = [0u8; 8];
     stream
         .read_exact(&mut reply)

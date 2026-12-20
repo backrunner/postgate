@@ -234,7 +234,29 @@ pub fn build_forward_request_headers(
     modified_flat: &HashMap<String, String>,
     headers_to_remove: &[String],
 ) -> HeaderMap {
-    let mut out = HeaderMap::with_capacity(original.len());
+    build_forward_request_headers_with_host(
+        original,
+        original_flat,
+        modified_flat,
+        headers_to_remove,
+        false,
+        None,
+    )
+}
+
+/// Variant of [`build_forward_request_headers`] for plain HTTP/1.1 / WebSocket
+/// upstream dispatches where an explicit `Host` header override (from
+/// `reqHeaders://(Host=...)` or a `/etc/hosts`-style `host://IP` rule) should
+/// be preserved instead of unconditionally stripped.
+pub fn build_forward_request_headers_with_host(
+    original: &HeaderMap,
+    original_flat: &HashMap<String, String>,
+    modified_flat: &HashMap<String, String>,
+    headers_to_remove: &[String],
+    allow_host_override: bool,
+    fallback_host: Option<&str>,
+) -> HeaderMap {
+    let mut out = HeaderMap::with_capacity(original.len() + 1);
 
     // 1. Start from the original multi-value map, minus removed / hop-by-hop.
     let removed: Option<HashSet<String>> = if headers_to_remove.is_empty() {
@@ -285,7 +307,8 @@ pub fn build_forward_request_headers(
         if removed.as_ref().is_some_and(|set| set.contains(key)) {
             continue;
         }
-        if is_hop_by_hop_request_header(key)
+        let is_explicit_host = allow_host_override && key == "host";
+        if (!is_explicit_host && is_hop_by_hop_request_header(key))
             || nominated.as_ref().is_some_and(|set| set.contains(key))
         {
             continue;
@@ -305,6 +328,17 @@ pub fn build_forward_request_headers(
         ) {
             // `insert` semantics: replace all existing values for this name.
             out.insert(name, value);
+        }
+    }
+
+    if allow_host_override
+        && !out.contains_key("host")
+        && !removed.as_ref().is_some_and(|set| set.contains("host"))
+    {
+        if let Some(host_val) = fallback_host {
+            if let Ok(value) = HeaderValue::from_str(host_val) {
+                out.insert(HeaderName::from_static("host"), value);
+            }
         }
     }
 
@@ -423,20 +457,16 @@ pub fn build_forward_response_headers(
         }
     }
 
-    // 4. Body-was-replaced hygiene: if the upstream declared a specific
-    //    length/encoding but we replaced the body, those headers are now
-    //    lying to the client.
+    // 4. Body-was-replaced hygiene: whenever the body was rewritten or
+    //    decompressed (`new_body_len` is `Some`), strip stale encoding/framing
+    //    headers unconditionally — even if the replacement plaintext happens
+    //    to match the compressed upstream `Content-Length` byte-for-byte.
     if let Some(len) = new_body_len {
-        let upstream_len = original_flat
-            .get("content-length")
-            .and_then(|v| v.parse::<usize>().ok());
-        if upstream_len != Some(len) {
-            out.remove("content-encoding");
-            out.remove("transfer-encoding");
-            out.remove("content-length");
-            if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
-                out.insert(HeaderName::from_static("content-length"), val);
-            }
+        out.remove("content-encoding");
+        out.remove("transfer-encoding");
+        out.remove("content-length");
+        if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+            out.insert(HeaderName::from_static("content-length"), val);
         }
     }
 
@@ -786,6 +816,15 @@ mod tests {
             Some("42")
         );
         assert!(out.get("content-encoding").is_none());
+
+        // Equal-length plaintext replacement must STILL strip Content-Encoding!
+        let out_same_len =
+            build_forward_response_headers(&orig, &orig_flat, &modification, Some(123));
+        assert_eq!(
+            out_same_len.get("content-length").and_then(|v| v.to_str().ok()),
+            Some("123")
+        );
+        assert!(out_same_len.get("content-encoding").is_none());
     }
 
     #[test]

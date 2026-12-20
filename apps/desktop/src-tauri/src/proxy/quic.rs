@@ -18,6 +18,9 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use quinn::crypto::rustls::QuicServerConfig;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey as RustlsCertifiedKey;
+use std::collections::HashSet;
 use std::error::Error;
 use std::future::Future;
 use std::io;
@@ -37,9 +40,55 @@ type LoopbackClient = Client<LoopbackConnector, LoopbackBody>;
 const H3_ALPN: &[u8] = b"h3";
 const MAX_H3_FIELD_SECTION_SIZE: u64 = 64 * 1024;
 
+/// Dynamic SNI certificate resolver for QUIC/HTTP/3 ingress, falling back to a
+/// localhost certificate (which covers `localhost`, `127.0.0.1`, and `::1`).
+struct DynamicQuicCertResolver {
+    ca: CertificateAuthority,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    fallback: Arc<RustlsCertifiedKey>,
+}
+
+impl std::fmt::Debug for DynamicQuicCertResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DynamicQuicCertResolver").finish()
+    }
+}
+
+impl DynamicQuicCertResolver {
+    fn to_rustls_certified_key(
+        provider: &rustls::crypto::CryptoProvider,
+        ck: &crate::cert::CertifiedKey,
+    ) -> Result<Arc<RustlsCertifiedKey>> {
+        let signing_key = provider
+            .key_provider
+            .load_private_key(ck.key.clone_key())
+            .map_err(|e| PostGateError::Proxy(format!("Failed to load QUIC signing key: {e}")))?;
+        Ok(Arc::new(RustlsCertifiedKey::new(
+            ck.cert_chain.clone(),
+            signing_key,
+        )))
+    }
+}
+
+impl ResolvesServerCert for DynamicQuicCertResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<RustlsCertifiedKey>> {
+        let Some(sni) = client_hello.server_name() else {
+            return Some(Arc::clone(&self.fallback));
+        };
+        if sni.eq_ignore_ascii_case("localhost") {
+            return Some(Arc::clone(&self.fallback));
+        }
+        self.ca
+            .get_cert_for_host(sni)
+            .ok()
+            .and_then(|ck| Self::to_rustls_certified_key(&self.provider, &ck).ok())
+            .or_else(|| Some(Arc::clone(&self.fallback)))
+    }
+}
+
 pub struct QuicServer {
     endpoint: quinn::Endpoint,
-    accept_task: tokio::task::JoinHandle<()>,
+    accept_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl QuicServer {
@@ -55,19 +104,19 @@ impl QuicServer {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
         let certified_key = ca.get_cert_for_host("localhost")?;
+        let fallback = DynamicQuicCertResolver::to_rustls_certified_key(&provider, &certified_key)?;
+        let resolver = Arc::new(DynamicQuicCertResolver {
+            ca: ca.clone(),
+            provider: Arc::clone(&provider),
+            fallback,
+        });
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|error| {
                 PostGateError::Proxy(format!("Failed to build QUIC TLS config: {error}"))
             })?
             .with_no_client_auth()
-            .with_single_cert(
-                certified_key.cert_chain.clone(),
-                certified_key.key.clone_key(),
-            )
-            .map_err(|error| {
-                PostGateError::Proxy(format!("Failed to build QUIC TLS config: {error}"))
-            })?;
+            .with_cert_resolver(resolver);
         tls.alpn_protocols = vec![H3_ALPN.to_vec()];
 
         let crypto = QuicServerConfig::try_from(tls).map_err(|error| {
@@ -121,7 +170,7 @@ impl QuicServer {
 
         Ok(Self {
             endpoint,
-            accept_task,
+            accept_task: Some(accept_task),
         })
     }
 
@@ -132,8 +181,19 @@ impl QuicServer {
     pub async fn shutdown(mut self) {
         self.endpoint.close(0_u32.into(), b"proxy shutdown");
         let _ = tokio::time::timeout(Duration::from_secs(1), self.endpoint.wait_idle()).await;
-        self.accept_task.abort();
-        let _ = (&mut self.accept_task).await;
+        if let Some(mut task) = self.accept_task.take() {
+            task.abort();
+            let _ = (&mut task).await;
+        }
+    }
+}
+
+impl Drop for QuicServer {
+    fn drop(&mut self) {
+        if let Some(task) = self.accept_task.take() {
+            self.endpoint.close(0_u32.into(), b"proxy dropped");
+            task.abort();
+        }
     }
 }
 
@@ -197,7 +257,8 @@ async fn bridge_request(
 
     let (mut parts, _) = request.into_parts();
     parts.version = hyper::Version::HTTP_11;
-    remove_hop_by_hop_headers(&mut parts.headers);
+    remove_hop_by_hop_headers(&mut parts.headers, false);
+    merge_h3_cookie_headers(&mut parts.headers);
     let request_body = H3IncomingBody::new(recv_stream).boxed_unsync();
     let loopback_request = Request::from_parts(parts, request_body);
 
@@ -222,7 +283,7 @@ async fn send_loopback_response(
     response: Response<Incoming>,
 ) -> std::result::Result<(), BoxError> {
     let (mut parts, mut body) = response.into_parts();
-    remove_hop_by_hop_headers(&mut parts.headers);
+    remove_hop_by_hop_headers(&mut parts.headers, true);
     stream
         .send_response(Response::from_parts(parts, ()))
         .await?;
@@ -233,7 +294,7 @@ async fn send_loopback_response(
             Ok(data) => stream.send_data(data).await?,
             Err(frame) => {
                 if let Ok(mut trailers) = frame.into_trailers() {
-                    remove_hop_by_hop_headers(&mut trailers);
+                    remove_hop_by_hop_headers(&mut trailers, true);
                     stream.send_trailers(trailers).await?;
                 }
             }
@@ -261,7 +322,52 @@ async fn send_error_response(
     Ok(())
 }
 
-fn remove_hop_by_hop_headers(headers: &mut hyper::HeaderMap) {
+/// RFC 9114 §4.2.1: HTTP/3 clients may split `cookie` across multiple header
+/// fields; when translating to HTTP/1.1 they MUST be concatenated with `"; "`.
+fn merge_h3_cookie_headers(headers: &mut hyper::HeaderMap) {
+    let mut cookies = Vec::new();
+    for val in headers.get_all("cookie") {
+        if let Ok(s) = val.to_str() {
+            if !s.is_empty() {
+                cookies.push(s.to_string());
+            }
+        }
+    }
+    if cookies.len() > 1 {
+        let merged = cookies.join("; ");
+        headers.remove("cookie");
+        if let Ok(val) = hyper::header::HeaderValue::from_str(&merged) {
+            headers.insert(hyper::header::HeaderName::from_static("cookie"), val);
+        }
+    }
+}
+
+fn remove_hop_by_hop_headers(headers: &mut hyper::HeaderMap, is_h3_response: bool) {
+    let mut nominated: Option<HashSet<String>> = None;
+    for val in headers.get_all("connection") {
+        if let Ok(raw) = val.to_str() {
+            for tok in raw.split(',') {
+                let t = tok.trim();
+                if !t.is_empty()
+                    && !t.eq_ignore_ascii_case("keep-alive")
+                    && !t.eq_ignore_ascii_case("close")
+                    && !t.eq_ignore_ascii_case("upgrade")
+                {
+                    nominated
+                        .get_or_insert_with(HashSet::new)
+                        .insert(t.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if let Some(nominated) = nominated {
+        for name in nominated {
+            if let Ok(hn) = hyper::header::HeaderName::from_bytes(name.as_bytes()) {
+                headers.remove(hn);
+            }
+        }
+    }
+
     for name in [
         "connection",
         "keep-alive",
@@ -270,6 +376,25 @@ fn remove_hop_by_hop_headers(headers: &mut hyper::HeaderMap) {
         "upgrade",
     ] {
         headers.remove(name);
+    }
+
+    if is_h3_response {
+        // RFC 9114 §4.2: HTTP/3 forbids `host` and non-trailers `te`.
+        headers.remove("host");
+        if headers.contains_key("te") {
+            let all_trailers = headers.get_all("te").iter().all(|v| {
+                v.to_str()
+                    .map(|s| s.trim().eq_ignore_ascii_case("trailers"))
+                    .unwrap_or(false)
+            });
+            headers.remove("te");
+            if all_trailers {
+                headers.insert(
+                    hyper::header::HeaderName::from_static("te"),
+                    hyper::header::HeaderValue::from_static("trailers"),
+                );
+            }
+        }
     }
 }
 

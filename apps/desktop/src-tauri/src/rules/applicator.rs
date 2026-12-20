@@ -130,6 +130,23 @@ fn remote_resource_urls_for_response_with_context(
     matched_rules: &[MatchedRule],
     filter_ctx: Option<ResponseResourceFilterCtx<'_>>,
 ) -> Vec<String> {
+    // Fast zero-allocation exit when no matched rule has a response-stage
+    // resource action (`resBody://`, `resMerge://`, `mock://`).
+    let any_candidate = matched_rules.iter().any(|m| {
+        m.rule.enabled
+            && m.rule.actions.iter().any(|a| {
+                matches!(
+                    a,
+                    RuleAction::ResponseBody { .. }
+                        | RuleAction::ResponseMerge { .. }
+                        | RuleAction::Mock { .. }
+                )
+            })
+    });
+    if !any_candidate {
+        return Vec::new();
+    }
+
     let mut urls = Vec::new();
     let parsed_url = filter_ctx.and_then(|ctx| Url::parse(ctx.url).ok());
     for matched in matched_rules {
@@ -141,7 +158,7 @@ fn remote_resource_urls_for_response_with_context(
             let port = parsed_url
                 .as_ref()
                 .and_then(|u| u.port())
-                .unwrap_or(if protocol == "https" { 443 } else { 80 });
+                .unwrap_or(if matches!(protocol, "https" | "wss") { 443 } else { 80 });
 
             if !filters.matches_response(
                 ctx.method,
@@ -378,6 +395,196 @@ pub struct ResponseWriteContext<'a> {
     pub force: bool,
 }
 
+/// Check if matched rules actually require buffering the upstream response
+/// body **given the actual response status, headers, and Content-Type**.
+///
+/// Deciding this AFTER receiving upstream response headers (instead of before
+/// forwarding) eliminates the biggest TTFB killer in proxy pipelines: a domain
+/// rule like `example.com debug://` or `example.com htmlAppend://...` will now
+/// stream images, fonts, JS/CSS bundles, videos, and SSE streams immediately
+/// with zero buffering, and ONLY buffer actual HTML responses!
+#[allow(clippy::too_many_arguments)]
+pub fn rules_require_response_body_for_response(
+    matched_rules: &[MatchedRule],
+    url: &str,
+    method: &str,
+    request_headers: &HashMap<String, String>,
+    response_headers: &HashMap<String, String>,
+    status_code: u16,
+    content_type: Option<&str>,
+) -> bool {
+    if matched_rules.is_empty() || !has_response_body(method, status_code) {
+        return false;
+    }
+
+    // Never buffer Server-Sent Events streams — collecting an infinite SSE
+    // response would stall forever and exhaust RAM.
+    if crate::proxy::sse::is_sse_response(content_type) {
+        return false;
+    }
+
+    let mut parsed_url: Option<Url> = None;
+    let mut effective_ct: Option<String> = content_type.map(str::to_string);
+
+    for matched in matched_rules {
+        let rule = &matched.rule;
+        if !rule.enabled {
+            continue;
+        }
+
+        if let Some(filters) = &rule.filters {
+            let parsed = parsed_url.get_or_insert_with(|| Url::parse(url).unwrap_or_else(|_| {
+                Url::parse("http://localhost/").expect("static fallback url")
+            }));
+            let protocol = parsed.scheme();
+            let port = parsed
+                .port()
+                .unwrap_or(if matches!(protocol, "https" | "wss") { 443 } else { 80 });
+            if !filters.matches_response(
+                method,
+                protocol,
+                port,
+                request_headers,
+                response_headers,
+                url,
+                status_code,
+                effective_ct.as_deref(),
+            ) {
+                continue;
+            }
+        }
+
+        for action in &rule.actions {
+            match action {
+                RuleAction::ResponseType { content_type: ct } => {
+                    effective_ct = Some(ct.clone());
+                }
+                RuleAction::ResponseHeaders { modifications } => {
+                    for (k, v) in &modifications.set {
+                        if k.eq_ignore_ascii_case("content-type") {
+                            effective_ct = Some(v.clone());
+                        }
+                    }
+                }
+                RuleAction::Debug { .. }
+                | RuleAction::HtmlBody { .. }
+                | RuleAction::HtmlAppend { .. }
+                | RuleAction::HtmlPrepend { .. }
+                | RuleAction::HtmlReplace { .. } => {
+                    if is_html(effective_ct.as_deref()) {
+                        return true;
+                    }
+                }
+                RuleAction::JsBody { .. }
+                | RuleAction::JsAppend { .. }
+                | RuleAction::JsPrepend { .. } => {
+                    let ct = effective_ct.as_deref();
+                    if is_html(ct) || is_js(ct) {
+                        return true;
+                    }
+                }
+                RuleAction::JsReplace { .. } => {
+                    if is_js(effective_ct.as_deref()) {
+                        return true;
+                    }
+                }
+                RuleAction::CssBody { .. }
+                | RuleAction::CssAppend { .. }
+                | RuleAction::CssPrepend { .. } => {
+                    let ct = effective_ct.as_deref();
+                    if is_html(ct) || is_css(ct) {
+                        return true;
+                    }
+                }
+                RuleAction::CssReplace { .. } => {
+                    if is_css(effective_ct.as_deref()) {
+                        return true;
+                    }
+                }
+                RuleAction::ResponseBody { .. }
+                | RuleAction::ResponseMerge { .. }
+                | RuleAction::JsonBody { .. }
+                | RuleAction::ResponseReplace { .. }
+                | RuleAction::ResponsePrepend { .. }
+                | RuleAction::ResponseAppend { .. }
+                | RuleAction::Echo
+                | RuleAction::Mock { .. }
+                | RuleAction::ResponseWrite { .. }
+                | RuleAction::Plugin { .. } => return true,
+                RuleAction::Speed { response_kbps, .. } if response_kbps.is_some() => return true,
+                _ => {}
+            }
+        }
+    }
+
+    false
+}
+
+/// Returns true if any matched rule has a response-stage action (headers,
+/// status, cookies, delay, body rewrite, debug, plugin, etc.). When false
+/// (e.g. pure `host://` or `reqHeaders://` forwarding rules), the streaming
+/// response path can forward the upstream `HeaderMap` with zero cloning.
+pub fn rules_have_response_actions(matched_rules: &[MatchedRule]) -> bool {
+    for matched in matched_rules {
+        if !matched.rule.enabled {
+            continue;
+        }
+        for action in &matched.rule.actions {
+            match action {
+                RuleAction::ResponseHeaders { .. }
+                | RuleAction::ResponseBody { .. }
+                | RuleAction::ResponseMerge { .. }
+                | RuleAction::ResponseReplace { .. }
+                | RuleAction::ResponseCookies { .. }
+                | RuleAction::ResponseType { .. }
+                | RuleAction::ResponseCharset { .. }
+                | RuleAction::Attachment { .. }
+                | RuleAction::Cache { .. }
+                | RuleAction::ResponseCors { .. }
+                | RuleAction::StatusCode { .. }
+                | RuleAction::HtmlBody { .. }
+                | RuleAction::JsBody { .. }
+                | RuleAction::CssBody { .. }
+                | RuleAction::HtmlAppend { .. }
+                | RuleAction::HtmlPrepend { .. }
+                | RuleAction::JsAppend { .. }
+                | RuleAction::JsPrepend { .. }
+                | RuleAction::CssAppend { .. }
+                | RuleAction::CssPrepend { .. }
+                | RuleAction::ResponsePrepend { .. }
+                | RuleAction::ResponseAppend { .. }
+                | RuleAction::ResponseWrite { .. }
+                | RuleAction::Debug { .. }
+                | RuleAction::JsonBody { .. }
+                | RuleAction::DeleteHeaders { .. }
+                | RuleAction::Echo
+                | RuleAction::Mock { .. }
+                | RuleAction::HtmlReplace { .. }
+                | RuleAction::JsReplace { .. }
+                | RuleAction::CssReplace { .. }
+                | RuleAction::Plugin { .. }
+                | RuleAction::Log { .. } => return true,
+                RuleAction::Delay { response_ms, .. } if response_ms.is_some() => return true,
+                RuleAction::Speed { response_kbps, .. } if response_kbps.is_some() => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Fast check: could any matched rule reference `{value}` or `` `{template}` ``
+/// placeholders? When false (the vast majority of simple `host://` / header
+/// rules), proxy handlers skip `ensure_values_loaded()`, query parsing, and
+/// cookie parsing entirely.
+pub fn rules_may_use_values(matched_rules: &[MatchedRule]) -> bool {
+    matched_rules.iter().any(|m| {
+        !m.inline_values.is_empty()
+            || m.rule.raw_line.contains('{')
+            || m.rule.raw_line.contains('`')
+    })
+}
+
 /// Does the set of matched rules require buffering the upstream response body
 /// before sending to the client?
 ///
@@ -490,6 +697,20 @@ pub mod feature {
     /// Allow resMerge:// to process response bodies up to Whistle's 16 MiB
     /// expanded limit instead of the default 2 MiB cap.
     pub const RES_MERGE_BIG_DATA: &str = "resmergebigdata";
+    /// Skip HTTPS MITM interception and tunnel raw TCP bytes directly (`disable://intercept` / `disable://https`).
+    pub const INTERCEPT: &str = "intercept";
+    pub const HTTPS: &str = "https";
+    /// Explicit opt-in alias for raw TLS passthrough (`enable://passthrough`).
+    pub const PASSTHROUGH: &str = "passthrough";
+}
+
+/// Returns true if a CONNECT tunnel should bypass MITM TLS termination and
+/// splice raw TCP bytes directly to upstream (`disable://intercept`,
+/// `disable://https`, or `enable://passthrough`).
+pub fn should_passthrough_tls(modification: &RequestModification) -> bool {
+    modification.disabled_features.iter().any(|f| {
+        f.eq_ignore_ascii_case(feature::INTERCEPT) || f.eq_ignore_ascii_case(feature::HTTPS)
+    }) || is_enabled(modification, feature::PASSTHROUGH)
 }
 
 /// Returns true if `feature` is not in the modification's `disabled_features`.
@@ -556,8 +777,24 @@ pub fn apply_request_rules_with_values(
         ..Default::default()
     };
 
-    // Parse URL for query parameter modifications
-    let parsed_url = Url::parse(url).ok();
+    // Parse URL lazily only when a matched rule has filters or URL param modifications
+    let needs_url_parse = matched_rules.iter().any(|m| {
+        m.rule.enabled
+            && (m.rule.filters.is_some()
+                || m.rule.actions.iter().any(|a| {
+                    matches!(
+                        a,
+                        RuleAction::UrlParams { .. }
+                            | RuleAction::PathReplace { .. }
+                            | RuleAction::Redirect { .. }
+                    )
+                }))
+    });
+    let parsed_url = if needs_url_parse {
+        Url::parse(url).ok()
+    } else {
+        None
+    };
 
     for matched in matched_rules {
         let rule = &matched.rule;
@@ -568,11 +805,16 @@ pub fn apply_request_rules_with_values(
 
         // Check filters if present
         if let Some(filters) = &rule.filters {
+            if (!filters.status_codes.is_empty() || !filters.res_content_types.is_empty())
+                && rule.actions.iter().any(RuleAction::is_response_action)
+            {
+                continue;
+            }
             let protocol = parsed_url.as_ref().map(|u| u.scheme()).unwrap_or("http");
             let port = parsed_url
                 .as_ref()
                 .and_then(|u| u.port())
-                .unwrap_or(if protocol == "https" { 443 } else { 80 });
+                .unwrap_or(if matches!(protocol, "https" | "wss") { 443 } else { 80 });
 
             if !filters.matches(method, protocol, port, headers, url) {
                 continue;
@@ -590,13 +832,11 @@ pub fn apply_request_rules_with_values(
                 RuleAction::RequestHeaders { modifications } => {
                     apply_header_modifications_with_values(
                         &mut modification.headers,
+                        &mut modification.headers_to_remove,
                         modifications,
                         inline,
                         res,
                     );
-                    modification
-                        .headers_to_remove
-                        .extend(modifications.remove.clone());
                 }
 
                 RuleAction::RequestBody { content } => {
@@ -635,16 +875,21 @@ pub fn apply_request_rules_with_values(
                     replacement,
                 } => {
                     if let Some(ref url) = parsed_url {
-                        let path = url.path();
-                        let new_path = if pattern.starts_with('/') || pattern.starts_with('^') {
+                        let current_path = modification
+                            .path
+                            .as_deref()
+                            .unwrap_or_else(|| url.path());
+                        let new_path = if super::types::is_delimited_regex(pattern)
+                            || pattern.starts_with('^')
+                        {
                             // Regex replacement (cached)
-                            if let Some(re) = super::types::cached_regex(pattern) {
-                                re.replace_all(path, replacement.as_str()).to_string()
+                            if let Some(re) = super::types::cached_replace_regex(pattern) {
+                                re.replace_all(current_path, replacement.as_str()).to_string()
                             } else {
-                                path.replace(pattern, replacement)
+                                current_path.replace(pattern, replacement)
                             }
                         } else {
-                            path.replace(pattern, replacement)
+                            current_path.replace(pattern, replacement)
                         };
                         modification.path = Some(new_path);
                     }
@@ -724,7 +969,7 @@ pub fn apply_request_rules_with_values(
                     if let Some(ref body) = modification.body {
                         let body_str = String::from_utf8_lossy(body);
                         let new_body = if *regex {
-                            if let Some(re) = super::types::cached_regex(pattern) {
+                            if let Some(re) = super::types::cached_replace_regex(pattern) {
                                 re.replace_all(&body_str, replacement.as_str()).to_string()
                             } else {
                                 body_str.replace(pattern, replacement)
@@ -1006,7 +1251,7 @@ pub fn apply_response_rules_with_values(
             let port = parsed_url
                 .as_ref()
                 .and_then(|u| u.port())
-                .unwrap_or(if protocol == "https" { 443 } else { 80 });
+                .unwrap_or(if matches!(protocol, "https" | "wss") { 443 } else { 80 });
 
             if !filters.matches_response(
                 method,
@@ -1027,13 +1272,11 @@ pub fn apply_response_rules_with_values(
                 RuleAction::ResponseHeaders { modifications } => {
                     apply_header_modifications_with_values(
                         &mut modification.headers,
+                        &mut modification.headers_to_remove,
                         modifications,
                         inline,
                         res,
                     );
-                    modification
-                        .headers_to_remove
-                        .extend(modifications.remove.clone());
                 }
 
                 RuleAction::ResponseBody { content } if can_modify_body => {
@@ -1066,7 +1309,7 @@ pub fn apply_response_rules_with_values(
                     if let Some(ref body) = modification.body {
                         let body_str = String::from_utf8_lossy(body);
                         let new_body = if *regex {
-                            if let Some(re) = super::types::cached_regex(pattern) {
+                            if let Some(re) = super::types::cached_replace_regex(pattern) {
                                 re.replace_all(&body_str, replacement.as_str()).to_string()
                             } else {
                                 body_str.replace(pattern, replacement)
@@ -1476,16 +1719,14 @@ pub fn persist_request_writes(targets: &[BodyWriteTarget], ctx: RequestWriteCont
         } else {
             ctx.body.clone()
         };
-        if let Err(e) =
-            write_body_file(&target.path, &target.remaining_path, &data, ctx.force, None)
-        {
-            tracing::warn!(
-                "{} request write failed for {}: {}",
-                if target.raw { "raw" } else { "body" },
-                target.path,
-                e
-            );
-        }
+        dispatch_body_file_write(
+            target.path.clone(),
+            target.remaining_path.clone(),
+            data,
+            ctx.force,
+            None,
+            if target.raw { "raw request" } else { "body request" },
+        );
     }
 }
 
@@ -1499,20 +1740,35 @@ pub fn persist_response_writes(targets: &[BodyWriteTarget], ctx: ResponseWriteCo
         } else {
             ctx.body.clone()
         };
-        if let Err(e) = write_body_file(
-            &target.path,
-            &target.remaining_path,
-            &data,
+        dispatch_body_file_write(
+            target.path.clone(),
+            target.remaining_path.clone(),
+            data,
             ctx.force,
             Some(ctx.status),
-        ) {
-            tracing::warn!(
-                "{} response write failed for {}: {}",
-                if target.raw { "raw" } else { "body" },
-                target.path,
-                e
-            );
-        }
+            if target.raw { "raw response" } else { "body response" },
+        );
+    }
+}
+
+/// Persist `reqWrite://` / `reqWriteRaw://` outputs off the async worker
+/// thread pool when running under Tokio so disk I/O never stalls proxy tasks.
+fn dispatch_body_file_write(
+    path: String,
+    remaining_path: String,
+    body: Bytes,
+    force: bool,
+    response_status: Option<u16>,
+    label: &'static str,
+) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            if let Err(e) = write_body_file(&path, &remaining_path, &body, force, response_status) {
+                tracing::warn!("{} write failed for {}: {}", label, path, e);
+            }
+        });
+    } else if let Err(e) = write_body_file(&path, &remaining_path, &body, force, response_status) {
+        tracing::warn!("{} write failed for {}: {}", label, path, e);
     }
 }
 
@@ -1547,7 +1803,13 @@ fn normalize_write_path(
         return None;
     }
 
-    let mut path = join_write_path(raw_path, remaining_path);
+    let expanded = expand_home(std::path::Path::new(raw_path));
+    let mut expanded_str = expanded.to_string_lossy().into_owned();
+    if path_ends_with_separator(raw_path) && !path_ends_with_separator(&expanded_str) {
+        expanded_str.push(std::path::MAIN_SEPARATOR);
+    }
+
+    let mut path = join_write_path(&expanded_str, remaining_path);
     if let Some(status) = response_status {
         if status != 200 {
             path = PathBuf::from(format!("{}.{}", path.display(), status));
@@ -1766,13 +2028,39 @@ fn apply_header_modifications(
 /// values resolver so `{name}` references are expanded per whistle.
 fn apply_header_modifications_with_values(
     headers: &mut HashMap<String, String>,
+    headers_to_remove: &mut Vec<String>,
     modifications: &HeaderModifications,
     inline: &HashMap<String, String>,
     res: &ResolveCtx<'_>,
 ) {
+    for value_ref in &modifications.value_refs {
+        let resolved_block = resolve_ref(value_ref, inline, res);
+        if !resolved_block.is_empty() {
+            if let Ok(parsed) = super::parser::parse_header_modifications(&resolved_block) {
+                for key in &parsed.remove {
+                    headers.remove(&key.to_lowercase());
+                }
+                headers_to_remove.extend(parsed.remove);
+                for (key, value) in &parsed.set {
+                    headers.insert(key.to_lowercase(), resolve_ref(value, inline, res));
+                }
+                for (key, value) in &parsed.append {
+                    let resolved = resolve_ref(value, inline, res);
+                    let key_lower = key.to_lowercase();
+                    if let Some(existing) = headers.get_mut(&key_lower) {
+                        existing.push_str(", ");
+                        existing.push_str(&resolved);
+                    } else {
+                        headers.insert(key_lower, resolved);
+                    }
+                }
+            }
+        }
+    }
     for key in &modifications.remove {
         headers.remove(&key.to_lowercase());
     }
+    headers_to_remove.extend(modifications.remove.iter().cloned());
     for (key, value) in &modifications.set {
         let resolved = resolve_ref(value, inline, res);
         headers.insert(key.to_lowercase(), resolved);
@@ -2275,14 +2563,58 @@ fn resolve_file_content(
         return (body, ct);
     }
 
-    let resolved_path = resolve_local_file_path(path, remaining_path);
-    let body = std::fs::read(&resolved_path)
-        .map(Bytes::from)
-        .unwrap_or_default();
+    let Some(resolved_path) = resolve_local_file_path(path, remaining_path) else {
+        return (Bytes::new(), content_type_for_text());
+    };
+    let body = read_cached_local_file(&resolved_path).unwrap_or_default();
     let ct = mime_guess::from_path(&resolved_path)
         .first_or_octet_stream()
         .to_string();
     (body, ct)
+}
+
+#[derive(Clone)]
+struct CachedLocalFile {
+    modified: Option<SystemTime>,
+    len: u64,
+    bytes: Bytes,
+}
+
+fn read_cached_local_file(path: &std::path::Path) -> Option<Bytes> {
+    use moka::sync::Cache;
+    use std::sync::OnceLock;
+
+    static FILE_CACHE: OnceLock<Cache<PathBuf, CachedLocalFile>> = OnceLock::new();
+    let cache = FILE_CACHE.get_or_init(|| {
+        Cache::builder()
+            .max_capacity(256)
+            .time_to_live(Duration::from_secs(5))
+            .build()
+    });
+
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok();
+    let len = meta.len();
+
+    if let Some(entry) = cache.get(path) {
+        if entry.modified == modified && entry.len == len {
+            return Some(entry.bytes);
+        }
+    }
+
+    let bytes = Bytes::from(std::fs::read(path).ok()?);
+    // Only cache files up to 4 MiB so giant local assets don't bloat memory.
+    if bytes.len() <= 4 * 1024 * 1024 {
+        cache.insert(
+            path.to_path_buf(),
+            CachedLocalFile {
+                modified,
+                len,
+                bytes: bytes.clone(),
+            },
+        );
+    }
+    Some(bytes)
 }
 
 fn remote_resource(url: &str, res: &ResolveCtx<'_>) -> Option<ResolvedResource> {
@@ -2332,12 +2664,12 @@ fn content_type_for_resource_url(url: &str) -> String {
         .unwrap_or_else(|| "application/octet-stream".to_string())
 }
 
-fn resolve_local_file_path(path: &std::path::Path, remaining_path: &str) -> PathBuf {
+fn resolve_local_file_path(path: &std::path::Path, remaining_path: &str) -> Option<PathBuf> {
     let base = expand_home(path);
     if path_ends_with_separator(&base.to_string_lossy()) || base.is_dir() {
         return join_file_path(&base, remaining_path);
     }
-    base
+    Some(base)
 }
 
 fn expand_home(path: &std::path::Path) -> PathBuf {
@@ -2351,17 +2683,40 @@ fn expand_home(path: &std::path::Path) -> PathBuf {
     path.to_path_buf()
 }
 
-fn join_file_path(base: &std::path::Path, remaining_path: &str) -> PathBuf {
-    let rest = remaining_path
+fn join_file_path(base: &std::path::Path, remaining_path: &str) -> Option<PathBuf> {
+    let raw_rest = remaining_path
         .split(['?', '#'])
         .next()
-        .unwrap_or(remaining_path)
-        .trim_start_matches(['/', '\\']);
-    if rest.is_empty() {
-        base.to_path_buf()
-    } else {
-        base.join(rest)
+        .unwrap_or(remaining_path);
+    let decoded = urlencoding::decode(raw_rest)
+        .map(|cow| cow.into_owned())
+        .unwrap_or_else(|_| raw_rest.to_string());
+    let rest = decoded.trim_start_matches(['/', '\\']);
+
+    let mut candidate = base.to_path_buf();
+    if !rest.is_empty() {
+        for component in std::path::Path::new(rest).components() {
+            match component {
+                std::path::Component::Normal(part) => candidate.push(part),
+                std::path::Component::CurDir => {}
+                // Reject path traversal (`..`), absolute roots, or Windows drive prefixes
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
     }
+
+    if let Ok(canonical_base) = std::fs::canonicalize(base) {
+        if let Ok(canonical_target) = std::fs::canonicalize(&candidate) {
+            if !canonical_target.starts_with(&canonical_base) {
+                return None;
+            }
+            return Some(canonical_target);
+        }
+    }
+
+    Some(candidate)
 }
 
 /// String- or regex-replace inside a response body. Used by resReplace,
@@ -2371,7 +2726,7 @@ fn apply_body_replace(body: &mut Option<Bytes>, pattern: &str, replacement: &str
     if let Some(current) = body.as_ref() {
         let body_str = String::from_utf8_lossy(current);
         let new_body = if regex {
-            match super::types::cached_regex(pattern) {
+            match super::types::cached_replace_regex(pattern) {
                 Some(re) => re.replace_all(&body_str, replacement).to_string(),
                 None => body_str.replace(pattern, replacement),
             }
@@ -2387,13 +2742,14 @@ fn append_to_html(body: Option<&Bytes>, content: &str, prepend: bool) -> Bytes {
     let html = body
         .map(|b| String::from_utf8_lossy(b).to_string())
         .unwrap_or_default();
+    let lower = html.to_ascii_lowercase();
 
     let new_html = if prepend {
         // Insert after <head> if exists, otherwise at beginning
-        if let Some(pos) = html.to_lowercase().find("<head>") {
+        if let Some(pos) = lower.find("<head>") {
             let insert_pos = pos + 6;
             format!("{}{}{}", &html[..insert_pos], content, &html[insert_pos..])
-        } else if let Some(pos) = html.to_lowercase().find("<html>") {
+        } else if let Some(pos) = lower.find("<html>") {
             let insert_pos = pos + 6;
             format!("{}{}{}", &html[..insert_pos], content, &html[insert_pos..])
         } else {
@@ -2401,9 +2757,9 @@ fn append_to_html(body: Option<&Bytes>, content: &str, prepend: bool) -> Bytes {
         }
     } else {
         // Insert before </body> if exists, otherwise at end
-        if let Some(pos) = html.to_lowercase().rfind("</body>") {
+        if let Some(pos) = lower.rfind("</body>") {
             format!("{}{}{}", &html[..pos], content, &html[pos..])
-        } else if let Some(pos) = html.to_lowercase().rfind("</html>") {
+        } else if let Some(pos) = lower.rfind("</html>") {
             format!("{}{}{}", &html[..pos], content, &html[pos..])
         } else {
             format!("{}{}", html, content)
@@ -2493,6 +2849,7 @@ mod tests {
                 .collect(),
             remove: vec!["x-custom".to_string()],
             append: HashMap::new(),
+            ..Default::default()
         };
 
         apply_header_modifications(&mut headers, &mods);
@@ -3578,5 +3935,162 @@ mod tests {
                 action
             );
         }
+    }
+
+    #[test]
+    fn test_regression_regex_serde_utf8_html_append_whistle_matching_and_dir_traversal() {
+        use crate::rules::{parse_rules, RuleEngine, RuleGroup};
+
+        // 1. Pattern::Regex serde round-trip (P0 #1)
+        let parsed = parse_rules("^https://api\\.example\\.com/v1/.*$ statusCode://201").unwrap();
+        let json = serde_json::to_string(&parsed).expect("Pattern::Regex must serialize");
+        let restored: Vec<Rule> =
+            serde_json::from_str(&json).expect("Pattern::Regex must deserialize");
+        assert_eq!(restored.len(), 1);
+
+        // 2. statusCode:// range validation (P0 #5)
+        assert!(parse_rules("example.com statusCode://0").unwrap().is_empty());
+        assert!(parse_rules("example.com statusCode://1000").unwrap().is_empty());
+        assert_eq!(parse_rules("example.com statusCode://201").unwrap().len(), 1);
+
+        // 3. append_to_html with Unicode length-changing lowercase ('İ' -> "i\u{307}") + CJK (P0 #4)
+        let tricky_html = Bytes::from_static(
+            "<html><head><title>İstanbul İİİ 中文标题</title></head><body>正文内容</body></html>"
+                .as_bytes(),
+        );
+        let appended = append_to_html(Some(&tricky_html), "<script>1</script>", false);
+        assert!(std::str::from_utf8(&appended)
+            .unwrap()
+            .contains("<script>1</script></body>"));
+        let prepended = append_to_html(Some(&tricky_html), "<meta name=a>", true);
+        assert!(std::str::from_utf8(&prepended)
+            .unwrap()
+            .contains("<head><meta name=a>"));
+
+        // 4. Whistle matching regressions (P1 #13):
+        // - `$url` exact match must NOT fallback-match other paths on the same host
+        // - `^https://...$` anchored URL regex must match
+        // - `*.example.com/**` and `sub-*.example.com/*` scheme-less wildcards must match
+        // - `resContentType:html` / `ct:json` must NOT reject GET requests at request-match stage
+        let raw_rules = r#"
+$https://api.example.com/v1/only resHeaders://(X-Exact=1)
+^https://api.example.com/v2/items$ resHeaders://(X-Anchored=1)
+*.example.com/** resHeaders://(X-Wild=1)
+api.example.com resContentType:html htmlAppend://<!--ok-->
+api.example.com pathReplace:///\/legacy\//i->/modern/
+api.example.com pathReplace:///api/v1.0/users(1)->/api/v2/users
+"#;
+        let engine = RuleEngine::new();
+        engine.upsert_group(RuleGroup {
+            id: "reg".into(),
+            name: "reg".into(),
+            folder: None,
+            enabled: true,
+            priority: 0,
+            rules: parse_rules(raw_rules).unwrap(),
+            raw_content: raw_rules.into(),
+            created_at: 0,
+            updated_at: 0,
+            inline_values: HashMap::new(),
+        });
+
+        let m_other =
+            engine.match_request("GET", "api.example.com", "/v1/other", "https", 443, &HashMap::new());
+        assert!(
+            !m_other
+                .iter()
+                .any(|m| m.rule.raw_line.contains("X-Exact")),
+            "$exact_url must not match /v1/other"
+        );
+        assert!(
+            m_other
+                .iter()
+                .any(|m| m.rule.raw_line.contains("X-Wild")),
+            "*.example.com/** must match https://api.example.com/v1/other"
+        );
+        assert!(
+            m_other
+                .iter()
+                .any(|m| m.rule.raw_line.contains("resContentType:html")),
+            "resContentType:html must defer past GET request stage"
+        );
+
+        let m_anchored = engine.match_request(
+            "GET",
+            "api.example.com",
+            "/v2/items",
+            "https",
+            443,
+            &HashMap::new(),
+        );
+        assert!(m_anchored
+            .iter()
+            .any(|m| m.rule.raw_line.contains("X-Anchored")));
+
+        // 5. Delimited `/regex/i` replace vs literal `/path(1)` replace
+        let req_mod_regex = apply_request_rules(
+            &m_other,
+            "https://api.example.com/LEGACY/list",
+            "GET",
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(req_mod_regex.path.as_deref(), Some("/modern/list"));
+
+        let req_mod_lit = apply_request_rules(
+            &m_other,
+            "https://api.example.com/api/v1.0/users(1)",
+            "GET",
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(req_mod_lit.path.as_deref(), Some("/api/v2/users"));
+
+        // 6. Directory traversal protection in `file://` (P1 #14)
+        let dir = tempfile::tempdir().unwrap();
+        let pub_dir = dir.path().join("public");
+        fs::create_dir_all(&pub_dir).unwrap();
+        fs::write(dir.path().join("secret.txt"), "TOP_SECRET").unwrap();
+        fs::write(pub_dir.join("hello world.txt"), "PUBLIC_OK").unwrap();
+
+        let traversal_rule = matched_rule_with_actions_filters_and_remainder(
+            vec![RuleAction::File {
+                path: pub_dir.clone(),
+            }],
+            None,
+            "/../secret.txt",
+        );
+        let traversal_mod = apply_request_rules(
+            &[traversal_rule],
+            "https://example.com/static/../secret.txt",
+            "GET",
+            &HashMap::new(),
+            None,
+        );
+        assert_ne!(
+            traversal_mod
+                .short_circuit
+                .map(|r| r.body)
+                .unwrap_or_default(),
+            Bytes::from_static(b"TOP_SECRET"),
+            "file:// directory mapping must block ../ traversal"
+        );
+
+        let pct_rule = matched_rule_with_actions_filters_and_remainder(
+            vec![RuleAction::File { path: pub_dir }],
+            None,
+            "/hello%20world.txt",
+        );
+        let pct_mod = apply_request_rules(
+            &[pct_rule],
+            "https://example.com/static/hello%20world.txt",
+            "GET",
+            &HashMap::new(),
+            None,
+        );
+        assert_eq!(
+            pct_mod.short_circuit.unwrap().body,
+            Bytes::from_static(b"PUBLIC_OK")
+        );
     }
 }

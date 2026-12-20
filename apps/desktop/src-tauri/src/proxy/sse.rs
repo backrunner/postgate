@@ -3,6 +3,10 @@
 //! This module handles SSE streams, forwarding events in real-time while
 //! capturing each event for the capture panel.
 
+/// Maximum retained bytes per SSE line buffer or event payload (2 MiB) so an
+/// unbounded non-newline stream cannot exhaust process memory.
+const MAX_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
+
 /// Check if a response is an SSE stream based on Content-Type header
 pub fn is_sse_response(content_type: Option<&str>) -> bool {
     content_type
@@ -134,10 +138,23 @@ impl SseParser {
             } else if let Some(value) = line.strip_prefix("event:") {
                 self.current_event.event_type = Some(value.trim().to_string());
             } else if let Some(value) = line.strip_prefix("data:") {
-                if !self.current_event.data.is_empty() {
-                    self.current_event.data.push('\n');
+                if self.current_event.data.len() < MAX_SSE_EVENT_BYTES {
+                    if !self.current_event.data.is_empty() {
+                        self.current_event.data.push('\n');
+                    }
+                    let trimmed = value.trim_start();
+                    let remaining =
+                        MAX_SSE_EVENT_BYTES.saturating_sub(self.current_event.data.len());
+                    if trimmed.len() <= remaining {
+                        self.current_event.data.push_str(trimmed);
+                    } else {
+                        let mut end = remaining;
+                        while end > 0 && !trimmed.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        self.current_event.data.push_str(&trimmed[..end]);
+                    }
                 }
-                self.current_event.data.push_str(value.trim_start());
             } else if let Some(value) = line.strip_prefix("id:") {
                 self.current_event.id = Some(value.trim().to_string());
             } else if let Some(value) = line.strip_prefix("retry:") {
@@ -152,6 +169,11 @@ impl SseParser {
             self.buffer.clear();
         } else if cursor > 0 {
             self.buffer.drain(..cursor);
+        }
+
+        // Prevent unbounded line buffer growth if a broken stream omits newlines.
+        if self.buffer.len() > MAX_SSE_EVENT_BYTES {
+            self.buffer.clear();
         }
 
         events

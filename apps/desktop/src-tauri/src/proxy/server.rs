@@ -1,17 +1,21 @@
 use crate::cert::CertificateAuthority;
 use crate::error::{PostGateError, Result};
+use crate::proxy::dns::CachingDnsResolver;
 use crate::proxy::handler::{handle_connection, ProxyContext};
 use crate::proxy::resource::RemoteResourceCache;
-use crate::proxy::upstream::build_upstream_client;
+use crate::proxy::upstream::build_upstream_client_with_dns;
 use crate::proxy::BodyStorage;
 use crate::rules::RuleEngine;
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use socket2::{Domain, Protocol, SockAddr, Socket, TcpKeepalive, Type};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+
+const LISTEN_BACKLOG: i32 = 1024;
 
 /// Proxy server configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,12 +93,44 @@ pub enum ProxyStatus {
     Error,
 }
 
+/// Bind a high-backlog non-blocking TCP listener (`listen(1024)`) with
+/// `SO_REUSEADDR` (and `IPV6_V6ONLY` for IPv6 sockets so v4 and v6 can coexist
+/// on the same loopback port without conflict).
+fn bind_tuned_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    if addr.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&SockAddr::from(addr))?;
+    socket.listen(LISTEN_BACKLOG)?;
+    let std_listener: std::net::TcpListener = socket.into();
+    TcpListener::from_std(std_listener)
+}
+
+fn configure_client_socket(stream: &TcpStream) {
+    // Disable Nagle's algorithm so small HTTP/TLS/H2 frames are never delayed
+    // 40-200ms waiting for TCP delayed ACKs.
+    let _ = stream.set_nodelay(true);
+    let sock_ref = socket2::SockRef::from(stream);
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+}
+
 /// MITM Proxy Server
 pub struct ProxyServer {
     config: ProxyConfig,
     ctx: Arc<ProxyContext>,
     running: Arc<AtomicBool>,
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    shutdown_tx: Option<tokio::sync::watch::Sender<bool>>,
     #[cfg(feature = "quic")]
     quic_server: Option<super::quic::QuicServer>,
 }
@@ -108,21 +144,23 @@ impl ProxyServer {
         body_storage: Arc<BodyStorage>,
         app_state: Arc<AppState>,
     ) -> Self {
-        // Build the shared upstream client once — its connection pool is what
-        // makes the proxy fast. See proxy/upstream.rs.
-        let upstream_client = build_upstream_client(
+        let dns_resolver = CachingDnsResolver::new();
+        let upstream_client = build_upstream_client_with_dns(
             config.enable_http2,
             config.max_connections_per_host.max(1),
             Duration::from_secs(config.connection_idle_timeout.max(1)),
+            dns_resolver.clone(),
         );
 
         let ctx = Arc::new(ProxyContext {
-            ca: Arc::new(ca),
+            ca: parking_lot::RwLock::new(Arc::new(ca)),
+            listen_port: std::sync::atomic::AtomicU16::new(config.port),
             rule_engine,
             body_storage,
             app_state,
             enable_http2: config.enable_http2,
             upstream_client,
+            dns_resolver,
             remote_resource_cache: RemoteResourceCache::new(),
         });
 
@@ -152,24 +190,39 @@ impl ProxyServer {
             ));
         }
 
-        let addr: SocketAddr = format!("127.0.0.1:{}", self.config.port)
-            .parse()
-            .map_err(|e| PostGateError::Proxy(format!("Invalid address: {}", e)))?;
+        let addr_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, self.config.port));
+        let listener_v4 = bind_tuned_listener(addr_v4)
+            .map_err(|e| PostGateError::Proxy(format!("Failed to bind to {}: {}", addr_v4, e)))?;
+        if let Ok(bound) = listener_v4.local_addr() {
+            self.ctx.listen_port.store(bound.port(), Ordering::Relaxed);
+        }
 
-        let listener = TcpListener::bind(addr)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Failed to bind to {}: {}", addr, e)))?;
+        // Best-effort IPv6 loopback listener so clients configured with
+        // `localhost:<port>` connect immediately via ::1 on macOS instead of
+        // paying an IPv6 ECONNREFUSED fallback round-trip.
+        let addr_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, self.config.port));
+        let listener_v6 = match bind_tuned_listener(addr_v6) {
+            Ok(l) => {
+                tracing::info!("Proxy server also listening on {}", addr_v6);
+                Some(l)
+            }
+            Err(e) => {
+                tracing::debug!("IPv6 loopback bind {} skipped: {}", addr_v6, e);
+                None
+            }
+        };
 
         #[cfg(feature = "quic")]
         if self.config.enable_quic {
             let quic_addr = SocketAddr::from((
-                std::net::Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST,
                 self.config.quic_port.unwrap_or(self.config.port),
             ));
+            let active_ca = self.ctx.ca.read().clone();
             self.quic_server = Some(super::quic::QuicServer::start(
                 quic_addr,
-                addr,
-                &self.ctx.ca,
+                addr_v4,
+                &active_ca,
                 self.config.max_connections_per_host,
                 Duration::from_secs(self.config.connection_idle_timeout.max(1)),
             )?);
@@ -178,40 +231,57 @@ impl ProxyServer {
             }
         }
 
-        tracing::info!("Proxy server listening on {}", addr);
+        tracing::info!("Proxy server listening on {}", addr_v4);
 
         self.running.store(true, Ordering::SeqCst);
 
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         self.shutdown_tx = Some(shutdown_tx);
 
-        let running = self.running.clone();
-        let ctx = self.ctx.clone();
+        // Spawn IPv4 accept loop
+        {
+            let running = self.running.clone();
+            let ctx = self.ctx.clone();
+            let mut rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = Self::accept_loop(listener_v4, ctx, running.clone()) => {
+                        tracing::info!("IPv4 accept loop ended");
+                    }
+                    _ = rx.changed() => {
+                        tracing::info!("IPv4 accept loop received shutdown signal");
+                    }
+                }
+                running.store(false, Ordering::SeqCst);
+            });
+        }
 
-        // Spawn the accept loop
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = Self::accept_loop(listener, ctx, running.clone()) => {
-                    tracing::info!("Accept loop ended");
+        // Spawn IPv6 accept loop if bound
+        if let Some(listener_v6) = listener_v6 {
+            let running = self.running.clone();
+            let ctx = self.ctx.clone();
+            let mut rx = shutdown_rx;
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = Self::accept_loop(listener_v6, ctx, running) => {
+                        tracing::debug!("IPv6 accept loop ended");
+                    }
+                    _ = rx.changed() => {
+                        tracing::debug!("IPv6 accept loop received shutdown signal");
+                    }
                 }
-                _ = shutdown_rx => {
-                    tracing::info!("Received shutdown signal");
-                }
-            }
-            running.store(false, Ordering::SeqCst);
-        });
+            });
+        }
 
         Ok(())
     }
 
-    /// Accept loop for incoming connections
+    /// Accept loop for incoming connections with transient-error backoff.
     async fn accept_loop(listener: TcpListener, ctx: Arc<ProxyContext>, running: Arc<AtomicBool>) {
-        while running.load(Ordering::SeqCst) {
+        while running.load(Ordering::Relaxed) {
             match listener.accept().await {
                 Ok((stream, peer_addr)) => {
-                    // Disable Nagle's algorithm so small HTTP/TLS/H2 frames
-                    // aren't delayed 40-200ms waiting for TCP delayed ACKs.
-                    let _ = stream.set_nodelay(true);
+                    configure_client_socket(&stream);
                     let ctx = ctx.clone();
 
                     tokio::spawn(async move {
@@ -221,8 +291,10 @@ impl ProxyServer {
                     });
                 }
                 Err(e) => {
-                    if running.load(Ordering::SeqCst) {
+                    if running.load(Ordering::Relaxed) {
                         tracing::error!("Failed to accept connection: {}", e);
+                        // Avoid 100% CPU spin on EMFILE / ENFILE descriptor exhaustion.
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
                 }
             }
@@ -240,7 +312,7 @@ impl ProxyServer {
         self.running.store(false, Ordering::SeqCst);
 
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
         }
 
         #[cfg(feature = "quic")]
@@ -248,8 +320,8 @@ impl ProxyServer {
             server.shutdown().await;
         }
 
-        // Give connections time to close
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+        // Give listeners a brief moment to drop before returning
+        tokio::time::sleep(Duration::from_millis(20)).await;
 
         tracing::info!("Proxy server stopped");
         Ok(())
@@ -272,6 +344,17 @@ impl ProxyServer {
     /// Get the configuration
     pub fn config(&self) -> &ProxyConfig {
         &self.config
+    }
+
+    /// Clear cached DNS entries on the active proxy server.
+    pub fn clear_dns_cache(&self) {
+        self.ctx.dns_resolver.clear();
+    }
+
+    /// Hot-swap the active Certificate Authority for subsequent TLS tunnels
+    /// without dropping existing connections (used on CA regeneration / profile import).
+    pub fn update_ca(&self, ca: CertificateAuthority) {
+        *self.ctx.ca.write() = Arc::new(ca);
     }
 }
 

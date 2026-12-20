@@ -11,8 +11,8 @@
 //! - host://127.0.0.1:8080 example.com (reverse syntax)
 
 use super::types::{
-    parse_regex_with_flags, BodyContent, CookieOptions, HeaderModifications, Pattern, ProxyAuth,
-    Rule, RuleAction, RuleFilters, UrlParamModifications,
+    is_delimited_regex, parse_regex_with_flags, BodyContent, CookieOptions, HeaderModifications,
+    Pattern, ProxyAuth, Rule, RuleAction, RuleFilters, UrlParamModifications,
 };
 use crate::error::{PostGateError, Result};
 use regex::Regex;
@@ -339,19 +339,7 @@ fn is_pattern_token(token: &str) -> bool {
 
 /// Check if token is a regex pattern: /something/[flags]
 fn is_regex_pattern(s: &str) -> bool {
-    if !s.starts_with('/') || s.len() < 3 {
-        return false;
-    }
-    // Must have a closing /
-    if let Some(end) = s[1..].rfind('/') {
-        let end = end + 1;
-        // After closing /, only valid flags
-        let flags = &s[end + 1..];
-        return flags
-            .chars()
-            .all(|c| matches!(c, 'i' | 'u' | 'g' | 'm' | 's'));
-    }
-    false
+    is_delimited_regex(s)
 }
 
 /// Check if token is a port pattern: :1234 or !:1234
@@ -624,18 +612,30 @@ fn parse_pattern(s: &str) -> Result<(bool, Pattern)> {
         let caret_count = s.chars().take_while(|&c| c == '^').count();
         let rest = &s[caret_count..];
         let case_insensitive = caret_count == 1;
+        let has_raw_regex_syntax = rest.contains('\\')
+            || rest.contains('(')
+            || rest.contains('|')
+            || (rest.contains('[') && !rest.starts_with('['));
 
-        // Check if this is a simple regex (contains typical regex metacharacters after ^)
-        // vs a whistle regex URL (domain-like with wildcards)
-        if rest.contains("://") || rest.contains('.') || rest.contains('*') {
+        // Check if this is a raw regex (e.g. ^https://.*\.example\.com$)
+        // vs a whistle regex URL (domain-like with * wildcards)
+        if !has_raw_regex_syntax && (rest.contains("://") || rest.contains('.') || rest.contains('*'))
+        {
+            let end_anchored = rest.ends_with('$');
+            let clean_rest = if end_anchored {
+                &rest[..rest.len() - 1]
+            } else {
+                rest
+            };
             // Whistle regex URL pattern — compile with wildcard expansion
-            let regex_str = compile_regex_url_pattern(rest, case_insensitive, s.ends_with('$'));
+            let regex_str = compile_regex_url_pattern(clean_rest, case_insensitive, end_anchored);
             let regex = Regex::new(&regex_str)
                 .map_err(|e| PostGateError::RuleParse(format!("Invalid regex URL: {}", e)))?;
             return Ok((negated, Pattern::Regex(regex)));
         } else {
-            // Simple regex: ^pattern$
-            let full = format!("^{}", rest);
+            // Raw regex: ^pattern
+            let prefix = if case_insensitive { "(?i)^" } else { "^" };
+            let full = format!("{}{}", prefix, rest);
             let regex = Regex::new(&full)
                 .map_err(|e| PostGateError::RuleParse(format!("Invalid regex: {}", e)))?;
             return Ok((negated, Pattern::Regex(regex)));
@@ -720,6 +720,7 @@ fn compile_regex_url_pattern(pattern: &str, case_insensitive: bool, end_anchored
     if case_insensitive {
         result.push_str("(?i)");
     }
+    result.push('^');
 
     // Split into protocol, domain, path, query
     let (proto, rest) = if let Some(idx) = pattern.find("://") {
@@ -966,33 +967,52 @@ fn parse_filter_token(s: &str, filters: &mut RuleFilters) -> Result<bool> {
 
     // Method filter: m:GET,POST or method:GET
     if let Some(value) = s.strip_prefix("m:").or_else(|| s.strip_prefix("method:")) {
-        filters.methods = value.split(',').map(|s| s.trim().to_uppercase()).collect();
+        filters
+            .methods
+            .extend(value.split(',').map(|s| s.trim().to_uppercase()));
         return Ok(true);
     }
 
     // Protocol filter: p:https,wss or protocol:https
     if let Some(value) = s.strip_prefix("p:").or_else(|| s.strip_prefix("protocol:")) {
-        filters.protocols = value.split(',').map(|s| s.trim().to_lowercase()).collect();
+        filters
+            .protocols
+            .extend(value.split(',').map(|s| s.trim().to_lowercase()));
         return Ok(true);
     }
 
     // Port filter: port:443,8080
     if let Some(value) = s.strip_prefix("port:") {
-        filters.ports = value
-            .split(',')
-            .filter_map(|s| s.trim().parse().ok())
-            .collect();
+        filters
+            .ports
+            .extend(value.split(',').filter_map(|s| s.trim().parse::<u16>().ok()));
         return Ok(true);
     }
 
-    // Content type filter
+    // Request-only content type filter
+    if let Some(value) = s.strip_prefix("reqContentType:") {
+        filters
+            .req_content_types
+            .extend(value.split(',').map(|s| s.trim().to_string()));
+        return Ok(true);
+    }
+
+    // Response-only content type filter
+    if let Some(value) = s.strip_prefix("resContentType:") {
+        filters
+            .res_content_types
+            .extend(value.split(',').map(|s| s.trim().to_string()));
+        return Ok(true);
+    }
+
+    // Generic content type filter
     if let Some(value) = s
         .strip_prefix("ct:")
         .or_else(|| s.strip_prefix("contentType:"))
-        .or_else(|| s.strip_prefix("reqContentType:"))
-        .or_else(|| s.strip_prefix("resContentType:"))
     {
-        filters.content_types = value.split(',').map(|s| s.trim().to_string()).collect();
+        filters
+            .content_types
+            .extend(value.split(',').map(|s| s.trim().to_string()));
         return Ok(true);
     }
 
@@ -1002,7 +1022,9 @@ fn parse_filter_token(s: &str, filters: &mut RuleFilters) -> Result<bool> {
         .or_else(|| s.strip_prefix("ip:"))
         .or_else(|| s.strip_prefix("clientIp:"))
     {
-        filters.client_ips = value.split(',').map(|s| s.trim().to_string()).collect();
+        filters
+            .client_ips
+            .extend(value.split(',').map(|s| s.trim().to_string()));
         return Ok(true);
     }
 
@@ -1012,7 +1034,9 @@ fn parse_filter_token(s: &str, filters: &mut RuleFilters) -> Result<bool> {
         .or_else(|| s.strip_prefix("host:"))
         .or_else(|| s.strip_prefix("hostname:"))
     {
-        filters.hosts = value.split(',').map(|s| s.trim().to_string()).collect();
+        filters
+            .hosts
+            .extend(value.split(',').map(|s| s.trim().to_string()));
         return Ok(true);
     }
 
@@ -1021,10 +1045,9 @@ fn parse_filter_token(s: &str, filters: &mut RuleFilters) -> Result<bool> {
         .strip_prefix("s:")
         .or_else(|| s.strip_prefix("statusCode:"))
     {
-        filters.status_codes = value
-            .split(',')
-            .filter_map(|s| s.trim().parse().ok())
-            .collect();
+        filters
+            .status_codes
+            .extend(value.split(',').filter_map(|s| s.trim().parse::<u16>().ok()));
         return Ok(true);
     }
 
@@ -1039,7 +1062,9 @@ fn parse_filter_value(value: &str, filters: &mut RuleFilters, _is_exclude: bool)
         .strip_prefix("m:")
         .or_else(|| value.strip_prefix("method:"))
     {
-        filters.methods = v.split(',').map(|s| s.trim().to_uppercase()).collect();
+        filters
+            .methods
+            .extend(v.split(',').map(|s| s.trim().to_uppercase()));
         return Ok(true);
     }
 
@@ -1048,7 +1073,9 @@ fn parse_filter_value(value: &str, filters: &mut RuleFilters, _is_exclude: bool)
         .strip_prefix("s:")
         .or_else(|| value.strip_prefix("statusCode:"))
     {
-        filters.status_codes = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        filters
+            .status_codes
+            .extend(v.split(',').filter_map(|s| s.trim().parse::<u16>().ok()));
         return Ok(true);
     }
 
@@ -1070,7 +1097,9 @@ fn parse_filter_value(value: &str, filters: &mut RuleFilters, _is_exclude: bool)
         .strip_prefix("i:")
         .or_else(|| value.strip_prefix("ip:"))
     {
-        filters.client_ips = v.split(',').map(|s| s.trim().to_string()).collect();
+        filters
+            .client_ips
+            .extend(v.split(',').map(|s| s.trim().to_string()));
         return Ok(true);
     }
 
@@ -1079,13 +1108,17 @@ fn parse_filter_value(value: &str, filters: &mut RuleFilters, _is_exclude: bool)
         .strip_prefix("p:")
         .or_else(|| value.strip_prefix("protocol:"))
     {
-        filters.protocols = v.split(',').map(|s| s.trim().to_lowercase()).collect();
+        filters
+            .protocols
+            .extend(v.split(',').map(|s| s.trim().to_lowercase()));
         return Ok(true);
     }
 
     // Port sub-filter: filter://port:443
     if let Some(v) = value.strip_prefix("port:") {
-        filters.ports = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        filters
+            .ports
+            .extend(v.split(',').filter_map(|s| s.trim().parse::<u16>().ok()));
         return Ok(true);
     }
 
@@ -1147,6 +1180,12 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
                 let code: u16 = value.parse().map_err(|_| {
                     PostGateError::RuleParse(format!("Invalid status code: {}", value))
                 })?;
+                if !(100..=999).contains(&code) {
+                    return Err(PostGateError::RuleParse(format!(
+                        "HTTP status code out of range (expected 100..=999): {}",
+                        code
+                    )));
+                }
                 RuleAction::StatusCode { code }
             }
 
@@ -1213,7 +1252,7 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
 
             "reqreplace" => {
                 let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = pattern.starts_with('/') || pattern.starts_with('^');
+                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
                 RuleAction::RequestReplace {
                     pattern,
                     replacement,
@@ -1249,7 +1288,7 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
 
             "resreplace" => {
                 let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = pattern.starts_with('/') || pattern.starts_with('^');
+                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
                 RuleAction::ResponseReplace {
                     pattern,
                     replacement,
@@ -1450,7 +1489,7 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
 
             "htmlreplace" => {
                 let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = pattern.starts_with('/') || pattern.starts_with('^');
+                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
                 RuleAction::HtmlReplace {
                     pattern,
                     replacement,
@@ -1460,7 +1499,7 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
 
             "jsreplace" => {
                 let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = pattern.starts_with('/') || pattern.starts_with('^');
+                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
                 RuleAction::JsReplace {
                     pattern,
                     replacement,
@@ -1470,7 +1509,7 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
 
             "cssreplace" => {
                 let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = pattern.starts_with('/') || pattern.starts_with('^');
+                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
                 RuleAction::CssReplace {
                     pattern,
                     replacement,
@@ -1618,37 +1657,54 @@ fn split_action_string(s: &str) -> Vec<String> {
     let mut current = String::new();
     let mut in_quotes = false;
     let mut quote_char = '"';
+    let mut escaped = false;
     let mut brace_depth: usize = 0;
     let mut bracket_depth: usize = 0;
+    let mut paren_depth: usize = 0;
 
     for ch in s.chars() {
+        if in_quotes {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote_char {
+                in_quotes = false;
+            }
+            continue;
+        }
         match ch {
-            '"' | '\'' if brace_depth == 0 && bracket_depth == 0 => {
-                if in_quotes && ch == quote_char {
-                    in_quotes = false;
-                } else if !in_quotes {
-                    in_quotes = true;
-                    quote_char = ch;
-                }
+            '"' | '\'' => {
+                in_quotes = true;
+                quote_char = ch;
                 current.push(ch);
             }
-            '{' if !in_quotes => {
+            '{' => {
                 brace_depth += 1;
                 current.push(ch);
             }
-            '}' if !in_quotes => {
+            '}' => {
                 brace_depth = brace_depth.saturating_sub(1);
                 current.push(ch);
             }
-            '[' if !in_quotes => {
+            '[' => {
                 bracket_depth += 1;
                 current.push(ch);
             }
-            ']' if !in_quotes => {
+            ']' => {
                 bracket_depth = bracket_depth.saturating_sub(1);
                 current.push(ch);
             }
-            ' ' | '\t' if !in_quotes && brace_depth == 0 && bracket_depth == 0 => {
+            '(' => {
+                paren_depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ' ' | '\t' if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
                 if !current.is_empty() {
                     parts.push(current.clone());
                     current.clear();
@@ -1671,10 +1727,37 @@ fn split_action_string(s: &str) -> Vec<String> {
 // Helper Parsers
 // =============================================================================
 
-/// Parse header modifications from JSON or key=value format
-fn parse_header_modifications(s: &str) -> Result<HeaderModifications> {
-    if s.starts_with('{') {
-        if let Ok(json) = serde_json::from_str::<HashMap<String, serde_json::Value>>(s) {
+/// Parse header modifications from JSON, `{value_ref}`, `{k: v}`, or `key=value` format
+/// Strip Whistle inline value parentheses `(content)` only when the opening `(`
+/// at byte 0 balances at the final byte (so `(a)->(b)` is preserved untouched).
+fn strip_whistle_inline_parens(s: &str) -> &str {
+    if !(s.starts_with('(') && s.ends_with(')') && s.len() >= 2) {
+        return s;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && idx + ch.len_utf8() < s.len() {
+                    return s;
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth == 0 {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+pub(crate) fn parse_header_modifications(s: &str) -> Result<HeaderModifications> {
+    let trimmed = strip_whistle_inline_parens(s.trim()).trim();
+    if trimmed.starts_with('{') {
+        if let Ok(json) = serde_json::from_str::<HashMap<String, serde_json::Value>>(trimmed) {
             let mut modifications = HeaderModifications::default();
             for (key, value) in json {
                 match value {
@@ -1694,11 +1777,32 @@ fn parse_header_modifications(s: &str) -> Result<HeaderModifications> {
     }
 
     let mut modifications = HeaderModifications::default();
+    let body = if let Some(inner) = trimmed.strip_prefix('{').and_then(|r| r.strip_suffix('}')) {
+        let inner_trimmed = inner.trim();
+        if !inner_trimmed.is_empty()
+            && !inner_trimmed.contains([':', '=', ',', '\n', ' ', '\t'])
+        {
+            modifications.value_refs.push(trimmed.to_string());
+            return Ok(modifications);
+        }
+        inner_trimmed
+    } else if let Some(inner) = trimmed.strip_prefix("`{").and_then(|r| r.strip_suffix("}`")) {
+        if !inner.trim().is_empty() {
+            modifications.value_refs.push(trimmed.to_string());
+            return Ok(modifications);
+        }
+        trimmed
+    } else {
+        trimmed
+    };
 
-    for pair in s.split(',') {
-        let pair = pair.trim();
+    for line in body.split(['\n', ',']) {
+        let pair = line.trim();
+        if pair.is_empty() || pair.starts_with('#') {
+            continue;
+        }
         if let Some(stripped) = pair.strip_prefix('-') {
-            modifications.remove.push(stripped.to_string());
+            modifications.remove.push(stripped.trim().to_string());
         } else if let Some(rest) = pair.strip_prefix('+') {
             if let Some(idx) = rest.find(['=', ':']) {
                 let key = rest[..idx].trim().to_string();
@@ -1717,6 +1821,7 @@ fn parse_header_modifications(s: &str) -> Result<HeaderModifications> {
 
 /// Parse body content from string
 fn parse_body_content(s: &str) -> Result<BodyContent> {
+    let s = strip_whistle_inline_parens(s);
     if s.starts_with('/')
         || s.starts_with("./")
         || s.starts_with("~/")
@@ -1755,6 +1860,7 @@ fn parse_feature_list(value: &str) -> Vec<String> {
 
 /// Parse URL parameter modifications
 fn parse_url_param_modifications(s: &str) -> Result<UrlParamModifications> {
+    let s = strip_whistle_inline_parens(s.trim()).trim();
     let mut modifications = UrlParamModifications::default();
 
     if s.starts_with('{') {
@@ -1834,6 +1940,7 @@ fn parse_auth(s: &str) -> Result<(String, String)> {
 
 /// Parse simple cookies (key=value format)
 fn parse_simple_cookies(s: &str) -> Result<HashMap<String, String>> {
+    let s = strip_whistle_inline_parens(s.trim()).trim();
     let mut cookies = HashMap::new();
 
     if s.starts_with('{') {
@@ -1856,6 +1963,7 @@ fn parse_simple_cookies(s: &str) -> Result<HashMap<String, String>> {
 
 /// Parse response cookies with options
 fn parse_response_cookies(s: &str) -> Result<HashMap<String, CookieOptions>> {
+    let s = strip_whistle_inline_parens(s.trim()).trim();
     let mut cookies = HashMap::new();
 
     if s.starts_with('{') {
@@ -1966,7 +2074,7 @@ fn parse_response_cors(s: &str) -> Result<RuleAction> {
     })
 }
 
-/// Parse proxy address (host:port or user:pass@host:port)
+/// Parse proxy address (host:port, [ipv6]:port, or user:pass@host:port)
 fn parse_proxy_address(s: &str) -> Result<(String, u16, Option<ProxyAuth>)> {
     let (auth, host_port) = if s.contains('@') {
         let parts: Vec<&str> = s.rsplitn(2, '@').collect();
@@ -1976,6 +2084,19 @@ fn parse_proxy_address(s: &str) -> Result<(String, u16, Option<ProxyAuth>)> {
     } else {
         (None, s)
     };
+
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6, port_str)) = rest.split_once("]:") else {
+            return Err(PostGateError::RuleParse(format!(
+                "Invalid IPv6 proxy address, expected [host]:port: {}",
+                s
+            )));
+        };
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| PostGateError::RuleParse(format!("Invalid port: {}", port_str)))?;
+        return Ok((format!("[{}]", ipv6), port, auth));
+    }
 
     let parts: Vec<&str> = host_port.rsplitn(2, ':').collect();
     if parts.len() != 2 {

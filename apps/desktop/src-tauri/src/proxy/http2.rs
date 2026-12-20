@@ -8,33 +8,41 @@
 //! all apply here too — otherwise ALPN-picked h2 silently bypasses the entire
 //! PostGate feature set.
 
-use crate::debug::ScriptInjector;
 use crate::error::{PostGateError, Result};
-use crate::plugin::{PluginRequest, PluginRequestContext, PluginResponse};
-use crate::proxy::body::{BodyStorage, BoundedBodyAccumulator, CapturedBody, MAX_BODY_SIZE};
-use crate::proxy::error_page::ProxyErrorKind;
-use crate::proxy::forward::{
-    apply_request_url_modifications, path_and_query_from_url, ForwardTarget,
+use crate::plugin::{PluginRequest, PluginRequestContext};
+use crate::proxy::body::{
+    collect_body, BodyStorage, BoundedBodyAccumulator, CapturedBody, MAX_BODY_SIZE,
 };
-use crate::proxy::handler::{prefetch_response_remote_resources, ProxyContext};
+use crate::proxy::dns::DNS_HOST_OVERRIDE;
+use crate::proxy::error_page::ProxyErrorKind;
+use crate::proxy::forward::path_and_query_from_url;
+use crate::proxy::handler::{
+    is_self_proxy_loop, prefetch_response_remote_resources, resolve_upstream_target, ProxyContext,
+    SseCompleteMeta,
+};
 use crate::proxy::headers::{
     apply_headers_to_response_builder_h2, apply_owned_headers_to_response_builder,
-    build_forward_request_headers, build_forward_response_headers, bytes_equal_fast,
-    flat_to_headermap, headermap_to_flat, strip_h2_forbidden_headers_in_place,
-    strip_hop_by_hop_request_headers, sync_request_body_headers,
+    build_forward_request_headers_with_host, build_forward_response_headers, headermap_to_flat,
+    strip_h2_forbidden_headers_in_place, strip_hop_by_hop_request_headers,
+    sync_request_body_headers,
 };
+use crate::proxy::passthrough::PassthroughTimingBase;
+use crate::proxy::sse;
+use crate::proxy::throttle::{ThrottleConfig, ThrottledSender};
+use crate::proxy::upstream::{UpstreamTimingSample, UPSTREAM_TIMING};
 use crate::rules::{
     apply_request_rules_with_values, apply_response_rules_with_values, feature, is_enabled,
-    persist_request_writes, persist_response_writes, remote_resource_urls_for_request,
-    rules_may_short_circuit_request, rules_require_request_body, RequestWriteContext, ResolveCtx,
-    ResolvedResources, ResponseWriteContext,
+    persist_request_writes, remote_resource_urls_for_request,
+    rules_have_response_actions, rules_may_short_circuit_request, rules_may_use_values,
+    rules_require_request_body, rules_require_response_body_for_response, RequestWriteContext,
+    ResolveCtx, ResolvedResources,
 };
 use crate::state::{AppState, CapturedRequestData, CapturedRequestEvent, RequestEventType};
 use crate::values::RequestCtx;
 use bytes::{Bytes, BytesMut};
 use h2::server::SendResponse;
 use h2::RecvStream;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Body, Frame, SizeHint};
 use hyper::{HeaderMap, Method, Request, Response};
 use std::collections::HashMap;
@@ -145,19 +153,11 @@ async fn handle_http2_request(
         format!("https://{}:{}{}", host, port, path)
     };
 
-    // Extract headers (lowercased, h2 has these in `:authority` / `:path` etc.)
-    //
-    // Preserve the original `HeaderMap`. HTTP/2 browsers routinely split
-    // cookies into one header per crumble (RFC 7540 §8.1.2.5) — flattening
-    // to a `HashMap` here would discard every crumble except the last,
-    // which is the exact failure mode users hit as "logged out after
-    // going through the proxy". See `build_forward_request_headers`.
-    let original_request_headers: HeaderMap = request.headers().clone();
-    let request_headers: HashMap<String, String> = headermap_to_flat(&original_request_headers);
-
+    let request_headers: HashMap<String, String> = headermap_to_flat(request.headers());
     let content_type = request_headers.get("content-type").cloned();
 
     // Match rules
+    let rule_match_start = std::time::Instant::now();
     let matched_rules = ctx.rule_engine.match_request_with_client_ip(
         &method_str,
         host,
@@ -167,16 +167,21 @@ async fn handle_http2_request(
         &request_headers,
         Some(client_ip),
     );
-    let matched_rule_ids: Vec<String> = matched_rules
-        .iter()
-        .map(|r| r.rule.raw_line.clone())
-        .collect();
+    let rule_match_us = rule_match_start.elapsed().as_micros() as u64;
+    let has_matched_rules = !matched_rules.is_empty();
+    let matched_rule_ids: Vec<String> = if has_matched_rules {
+        matched_rules
+            .iter()
+            .map(|r| r.rule.raw_line.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Buffer request body ONLY when a matched rule requires request bytes or
     // may short-circuit; otherwise stream the H2 RecvStream straight upstream
     // while capturing a bounded prefix (matching HTTP/1 & HTTPS streaming).
     let (parts, body) = request.into_parts();
-    let has_matched_rules = !matched_rules.is_empty();
     let buffer_request_body = has_matched_rules
         && (rules_require_request_body(&matched_rules)
             || rules_may_short_circuit_request(&matched_rules));
@@ -193,14 +198,20 @@ async fn handle_http2_request(
             .unwrap_or(0),
     ));
 
-    // Zero-rule fast path: skip values DB lookup, query/cookie parsing,
-    // remote resource fetch, and rule application when no rules matched.
+    // Zero-rule + lazy-values fast path
     let (query_map, cookie_map, now_ms, mut remote_resources, mut request_modification) =
         if has_matched_rules {
-            let _ = ctx.app_state.ensure_values_loaded().await;
-            let query_map = super::handler::tunnel_value_helpers::query_map(&url);
-            let cookie_map = super::handler::tunnel_value_helpers::cookie_map(&request_headers);
-            let now_ms = chrono::Utc::now().timestamp_millis();
+            let uses_values = rules_may_use_values(&matched_rules);
+            let (query_map, cookie_map, now_ms) = if uses_values {
+                let _ = ctx.app_state.ensure_values_loaded().await;
+                (
+                    super::handler::tunnel_value_helpers::query_map(&url),
+                    super::handler::tunnel_value_helpers::cookie_map(&request_headers),
+                    chrono::Utc::now().timestamp_millis(),
+                )
+            } else {
+                (HashMap::new(), HashMap::new(), timestamp)
+            };
             let values_ctx = RequestCtx {
                 url: &url,
                 method: &method_str,
@@ -210,16 +221,17 @@ async fn handle_http2_request(
                 req_cookies: &cookie_map,
                 now_ms,
             };
-            let remote_resources: ResolvedResources = ctx
-                .remote_resource_cache
-                .fetch_all(
-                    &ctx.upstream_client,
-                    &remote_resource_urls_for_request(&matched_rules),
-                )
-                .await;
+            let remote_urls = remote_resource_urls_for_request(&matched_rules);
+            let remote_resources: ResolvedResources = if remote_urls.is_empty() {
+                ResolvedResources::new()
+            } else {
+                ctx.remote_resource_cache
+                    .fetch_all(&ctx.upstream_client, &remote_urls)
+                    .await
+            };
             let resolve_ctx = ResolveCtx {
-                store: Some(&ctx.app_state.values_store),
-                ctx: Some(&values_ctx),
+                store: uses_values.then_some(&ctx.app_state.values_store),
+                ctx: uses_values.then_some(&values_ctx),
                 remote_resources: Some(&remote_resources),
             };
             let request_modification = apply_request_rules_with_values(
@@ -298,34 +310,10 @@ async fn handle_http2_request(
     let url_modified = request_modification.target_host.is_some()
         || request_modification.path.is_some()
         || request_modification.query_params.is_some();
-    let absolute_url: std::result::Result<String, PostGateError> = if url_modified {
-        let base_absolute_url: std::result::Result<String, PostGateError> =
-            if let Some(target_host) = &request_modification.target_host {
-                let remaining_path = request_modification.remaining_path.as_deref().unwrap_or("");
-                match ForwardTarget::parse(target_host, remaining_path, "https") {
-                    Ok(target) => {
-                        tracing::debug!(
-                            "[h2] Forwarding {} to {} (remaining: {})",
-                            url,
-                            target.build_url(),
-                            remaining_path
-                        );
-                        Ok(target.build_url())
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                Ok(url.clone())
-            };
-        base_absolute_url.and_then(|base_url| {
-            apply_request_url_modifications(
-                &base_url,
-                request_modification.path.as_deref(),
-                request_modification.query_params.as_deref(),
-            )
-        })
-    } else {
-        Ok(url.clone())
+    let resolved_target = resolve_upstream_target(&url, host, port, "https", &request_modification);
+    let (absolute_url, dns_override, fallback_host_header) = match resolved_target {
+        Ok(rt) => (Ok(rt.url), rt.dns_override, rt.fallback_host_header),
+        Err(e) => (Err(e), None, None),
     };
     let display_url = absolute_url.as_ref().cloned().unwrap_or_else(|e| {
         tracing::error!("Failed to apply h2 URL modifications for {}: {}", url, e);
@@ -336,14 +324,17 @@ async fn handle_http2_request(
     } else {
         path.clone()
     };
+    let target_is_plain_http = display_url.starts_with("http://");
 
     // Build the upstream HeaderMap: zero-rule path strips hop-by-hop in place.
     let forward_header_map: HeaderMap = if has_matched_rules {
-        build_forward_request_headers(
-            &original_request_headers,
+        build_forward_request_headers_with_host(
+            &parts.headers,
             &request_headers,
             &request_modification.headers,
             &request_modification.headers_to_remove,
+            target_is_plain_http,
+            fallback_host_header.as_deref(),
         )
     } else {
         let mut hm = parts.headers;
@@ -389,6 +380,7 @@ async fn handle_http2_request(
                 content_type: content_type.clone(),
                 matched_rules: matched_rule_ids.clone(),
                 tls_version: Some(tls_version.to_string()),
+                remote_addr: Some(client_ip.to_string()),
                 ..Default::default()
             },
         });
@@ -464,6 +456,7 @@ async fn handle_http2_request(
                     request_size: request_size.load(Ordering::Relaxed),
                     response_size: Some(final_response.body.len() as u64),
                     tls_version: Some(tls_version.to_string()),
+                    remote_addr: Some(client_ip.to_string()),
                     ..Default::default()
                 },
             });
@@ -474,6 +467,7 @@ async fn handle_http2_request(
             final_response.status,
             &final_response.headers,
             final_response.body,
+            None,
         )
         .await?;
         return Ok(());
@@ -507,11 +501,11 @@ async fn handle_http2_request(
             matched_pattern: display_url.clone(),
         };
 
-        let plugin_manager = ctx.app_state.plugin_manager.read().await;
-        match plugin_manager
-            .handle_request(&plugin_info.name, plugin_request, plugin_context)
-            .await
-        {
+        let plugin_handle = ctx.app_state.plugin_call_handle(&plugin_info.name).await;
+        match match plugin_handle {
+            Ok(handle) => handle.handle_request(plugin_request, plugin_context).await,
+            Err(e) => Err(e),
+        } {
             Ok(Some(modified)) => {
                 let decoded_body = if modified.body_base64 {
                     modified
@@ -597,6 +591,7 @@ async fn handle_http2_request(
                             request_size: request_size.load(Ordering::Relaxed),
                             response_size: Some(final_response.body.len() as u64),
                             tls_version: Some(tls_version.to_string()),
+                            remote_addr: Some(client_ip.to_string()),
                             ..Default::default()
                         },
                     });
@@ -607,6 +602,7 @@ async fn handle_http2_request(
                     final_response.status,
                     &final_response.headers,
                     final_response.body,
+                    None,
                 )
                 .await?;
                 return Ok(());
@@ -622,15 +618,50 @@ async fn handle_http2_request(
         }
     }
 
+    if let Ok(ref target_url) = absolute_url {
+        if is_self_proxy_loop(target_url, ctx.listen_port.load(Ordering::Relaxed)) {
+            let loop_msg = format!(
+                "Proxy loop detected: target '{}' resolves back to PostGate listener port",
+                target_url
+            );
+            if capture {
+                ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
+                    id: request_id.clone(),
+                    event_type: RequestEventType::Error,
+                    data: CapturedRequestData {
+                        id: request_id,
+                        timestamp,
+                        method: final_method_str,
+                        url: display_url,
+                        host: host.to_string(),
+                        path: display_path,
+                        request_headers: Some(request_headers),
+                        duration_ms: Some(start_time.elapsed().as_millis() as u64),
+                        matched_rules: matched_rule_ids,
+                        protocol: "h2".to_string(),
+                        request_size: request_size.load(Ordering::Relaxed),
+                        error: Some(loop_msg.clone()),
+                        tls_version: Some(tls_version.to_string()),
+                        remote_addr: Some(client_ip.to_string()),
+                        ..Default::default()
+                    },
+                });
+            }
+            let _ =
+                send_h2_error_response(&mut respond, 508, ProxyErrorKind::Request, &loop_msg).await;
+            return Ok(());
+        }
+    }
+
     // Apply request delay if specified
     if let Some(delay_ms) = request_modification.delay_ms {
         tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
     }
 
-    // Streaming path: no rule rewrites the body — pump bytes to the h2 client
-    // as they arrive instead of waiting for the full upstream body. This is
-    // the main TTFB lever.
-    let mut upstream_body: Option<super::upstream::UpstreamBody> = Some(match streaming_body {
+    let upstream_body: super::upstream::UpstreamBody = match streaming_body {
+        Some(body) if body.is_end_stream() => Empty::<Bytes>::new()
+            .map_err(|_: std::convert::Infallible| unreachable!())
+            .boxed(),
         Some(body) => H2RequestCapturingBody::new(
             body,
             request_id.clone(),
@@ -643,439 +674,72 @@ async fn handle_http2_request(
         None => Full::new(body_to_send.clone())
             .map_err(|_| unreachable!())
             .boxed(),
-    });
-
-    let buffer_response_body =
-        has_matched_rules && crate::rules::rules_require_response_body(&matched_rules);
-
-    if !buffer_response_body && request_modification.upstream_proxy.is_none() {
-        let stream_result = match absolute_url {
-            Ok(target_url) => {
-                super::upstream::forward_stream_owned_headermap_body(
-                    &ctx.upstream_client,
-                    final_method.clone(),
-                    &target_url,
-                    forward_header_map,
-                    upstream_body.take().expect("request body available"),
-                    request_modification.timeout_ms,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
-
-        match stream_result {
-            Ok((up_parts, up_body)) => {
-                let status = up_parts.status.as_u16();
-                let (final_status, final_header_map, final_headers, response_content_type) =
-                    if !has_matched_rules {
-                        let mut final_header_map = up_parts.headers;
-                        strip_h2_forbidden_headers_in_place(&mut final_header_map);
-                        let response_content_type = final_header_map
-                            .get("content-type")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        let final_headers = if capture {
-                            headermap_to_flat(&final_header_map)
-                        } else {
-                            HashMap::new()
-                        };
-                        (status, final_header_map, final_headers, response_content_type)
-                    } else {
-                        let original_resp_headers = up_parts.headers;
-                        let upstream_headers: HashMap<String, String> =
-                            headermap_to_flat(&original_resp_headers);
-                        let response_content_type = upstream_headers.get("content-type").cloned();
-                        prefetch_response_remote_resources(
-                            &ctx,
-                            &mut remote_resources,
-                            &matched_rules,
-                            &display_url,
-                            &final_method_str,
-                            &request_headers,
-                            &upstream_headers,
-                            status,
-                            response_content_type.as_deref(),
-                        )
-                        .await;
-                        let resolve_ctx = ResolveCtx {
-                            store: Some(&ctx.app_state.values_store),
-                            ctx: Some(&values_ctx),
-                            remote_resources: Some(&remote_resources),
-                        };
-                        let response_modification = apply_response_rules_with_values(
-                            &matched_rules,
-                            &display_url,
-                            &final_method_str,
-                            &request_headers,
-                            &upstream_headers,
-                            status,
-                            None,
-                            response_content_type.as_deref(),
-                            &resolve_ctx,
-                        );
-                        let final_status = response_modification.status_code.unwrap_or(status);
-                        let mut final_header_map: HeaderMap = build_forward_response_headers(
-                            &original_resp_headers,
-                            &upstream_headers,
-                            &response_modification,
-                            None,
-                        );
-                        let final_headers = headermap_to_flat(&final_header_map);
-                        strip_h2_forbidden_headers_in_place(&mut final_header_map);
-
-                        if let Some(delay_ms) = response_modification.delay_ms {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-                        }
-
-                        (
-                            final_status,
-                            final_header_map,
-                            final_headers,
-                            response_content_type,
-                        )
-                    };
-
-                let builder = Response::builder().status(final_status);
-                let builder = apply_owned_headers_to_response_builder(builder, final_header_map);
-                let h2_response = builder.body(()).map_err(|e| {
-                    PostGateError::Proxy(format!("Failed to build response: {}", e))
-                })?;
-                let already_end_stream = up_body.is_end_stream();
-                let mut send_stream = respond
-                    .send_response(h2_response, already_end_stream)
-                    .map_err(|e| {
-                        PostGateError::Proxy(format!("Failed to send h2 headers: {}", e))
-                    })?;
-
-                let pump_meta = super::passthrough::PassthroughMeta {
-                    request_id,
-                    timestamp,
-                    method: final_method_str,
-                    url: display_url,
-                    host: host.to_string(),
-                    path: display_path,
-                    request_headers,
-                    response_status: final_status,
-                    response_headers: final_headers,
-                    matched_rules: matched_rule_ids,
-                    protocol: "h2".to_string(),
-                    content_type: response_content_type,
-                    request_size: request_size.clone(),
-                    start_time,
-                    persistence_enabled: ctx.app_state.is_persistence_enabled(),
-                    tls_version: Some(tls_version.to_string()),
-                    capture,
-                };
-                pump_incoming_into_h2(
-                    up_body,
-                    &mut send_stream,
-                    already_end_stream,
-                    pump_meta,
-                    ctx.app_state.clone(),
-                    ctx.body_storage.clone(),
-                )
-                .await?;
-
-                return Ok(());
-            }
-            Err(e) => {
-                let duration = start_time.elapsed().as_millis() as u64;
-                tracing::error!("HTTP/2 forward error: {}", e);
-                if capture {
-                    ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
-                        id: request_id.clone(),
-                        event_type: RequestEventType::Error,
-                        data: CapturedRequestData {
-                            id: request_id,
-                            timestamp,
-                            method: final_method_str,
-                            url: display_url,
-                            host: host.to_string(),
-                            path: display_path,
-                            request_headers: Some(request_headers),
-                            duration_ms: Some(duration),
-                            matched_rules: matched_rule_ids,
-                            protocol: "h2".to_string(),
-                            request_size: request_size.load(Ordering::Relaxed),
-                            error: Some(e.to_string()),
-                            tls_version: Some(tls_version.to_string()),
-                            ..Default::default()
-                        },
-                    });
-                }
-
-                let _ = send_h2_error_response(
-                    &mut respond,
-                    502,
-                    ProxyErrorKind::Upstream,
-                    &e.to_string(),
-                )
-                .await;
-                return Ok(());
-            }
-        }
-    }
-
-    // Buffering path (rules rewrite the body)
-    let forward_result = match absolute_url {
-        Ok(absolute) => {
-            if let Some(proxy) = request_modification.upstream_proxy.as_ref() {
-                let flat_for_chain = headermap_to_flat(&forward_header_map);
-                super::upstream::forward_collect_with_proxy(
-                    &ctx.upstream_client,
-                    final_method.clone(),
-                    &absolute,
-                    &flat_for_chain,
-                    body_to_send.clone(),
-                    request_modification.timeout_ms,
-                    Some(proxy),
-                )
-                .await
-            } else {
-                super::upstream::forward_collect_owned_headermap_body(
-                    &ctx.upstream_client,
-                    final_method.clone(),
-                    &absolute,
-                    forward_header_map,
-                    upstream_body.take().expect("request body available"),
-                    request_modification.timeout_ms,
-                )
-                .await
-            }
-        }
-        Err(e) => Err(e),
     };
 
-    match forward_result {
-        Ok((resp, response_body)) => {
-            let status = resp.status().as_u16();
-            let original_resp_headers: HeaderMap = resp.headers().clone();
-            let upstream_headers: HashMap<String, String> =
-                headermap_to_flat(&original_resp_headers);
-
-            let response_content_type = upstream_headers.get("content-type").cloned();
-
-            prefetch_response_remote_resources(
-                &ctx,
-                &mut remote_resources,
-                &matched_rules,
-                &display_url,
-                &final_method_str,
-                &request_headers,
-                &upstream_headers,
-                status,
-                response_content_type.as_deref(),
-            )
-            .await;
-            let resolve_ctx = ResolveCtx {
-                store: Some(&ctx.app_state.values_store),
-                ctx: Some(&values_ctx),
-                remote_resources: Some(&remote_resources),
-            };
-            let response_modification = apply_response_rules_with_values(
-                &matched_rules,
-                &display_url,
-                &final_method_str,
-                &request_headers,
-                &upstream_headers,
-                status,
-                Some(&response_body.data),
-                response_content_type.as_deref(),
-                &resolve_ctx,
-            );
-
-            let (plugin_modified_body, plugin_modified_headers, plugin_modified_status) =
-                if let Some(ref plugin_info) = request_modification.plugin {
-                    let plugin_request = PluginRequest {
-                        id: request_id.clone(),
-                        method: final_method_str.clone(),
-                        url: display_url.clone(),
-                        host: host.to_string(),
-                        path: display_path.clone(),
-                        query: extract_query_params(&display_url),
-                        headers: request_headers.clone(),
-                        body: Some(base64::Engine::encode(
-                            &base64::engine::general_purpose::STANDARD,
-                            &body_to_send,
-                        )),
-                        body_base64: true,
-                        timestamp,
-                    };
-
-                    let plugin_response = PluginResponse {
-                        status,
-                        headers: upstream_headers.clone(),
-                        body: Some(base64::Engine::encode(
-                            &base64::engine::general_purpose::STANDARD,
-                            &response_body.data,
-                        )),
-                        body_base64: true,
-                    };
-
-                    let plugin_context = PluginRequestContext {
-                        rule_config: match &plugin_info.config {
-                            serde_json::Value::Object(map) => {
-                                map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
-                            }
-                            _ => std::collections::HashMap::new(),
-                        },
-                        matched_pattern: display_url.clone(),
-                    };
-
-                    let plugin_manager = ctx.app_state.plugin_manager.read().await;
-                    match plugin_manager
-                        .handle_response(
-                            &plugin_info.name,
-                            plugin_request,
-                            plugin_response,
-                            plugin_context,
-                        )
-                        .await
-                    {
-                        Ok(modified) => {
-                            let decoded_body = if modified.body_base64 {
-                                modified
-                                    .body
-                                    .as_ref()
-                                    .and_then(|b| {
-                                        base64::Engine::decode(
-                                            &base64::engine::general_purpose::STANDARD,
-                                            b,
-                                        )
-                                        .ok()
-                                    })
-                                    .map(Bytes::from)
-                            } else {
-                                modified.body.as_ref().map(|b| Bytes::from(b.clone()))
-                            };
-                            (decoded_body, Some(modified.headers), Some(modified.status))
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "Plugin handleResponse failed for {}: {}",
-                                plugin_info.name,
-                                e
-                            );
-                            (None, None, None)
-                        }
-                    }
+    // Always issue a streaming upstream request first, then inspect actual
+    // response `(status, headers, Content-Type)` before deciding whether to
+    // buffer the response body!
+    let forward_start = std::time::Instant::now();
+    let upstream_timing = UpstreamTimingSample::new();
+    let dispatch_fut = async {
+        match absolute_url {
+            Ok(target_url) => {
+                if let Some(proxy) = request_modification.upstream_proxy.as_ref() {
+                    super::upstream::forward_stream_via_proxy(
+                        &ctx.upstream_client,
+                        final_method.clone(),
+                        &target_url,
+                        &forward_header_map,
+                        upstream_body,
+                        proxy,
+                        request_modification.timeout_ms,
+                    )
+                    .await
                 } else {
-                    (None, None, None)
-                };
-
-            if let Some(delay_ms) = response_modification.delay_ms {
-                tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-            }
-
-            let final_status = plugin_modified_status
-                .or(response_modification.status_code)
-                .unwrap_or(status);
-            let mut final_body = plugin_modified_body
-                .or(response_modification.body.clone())
-                .unwrap_or(response_body.data.clone());
-            let plugin_replaced_headers = plugin_modified_headers.is_some();
-            let headers_source =
-                plugin_modified_headers.unwrap_or_else(|| response_modification.headers.clone());
-
-            if response_modification.inject_debug {
-                let injector = ScriptInjector::new(ctx.app_state.debug_port_for_injection().await);
-                if let Ok(html) = String::from_utf8(final_body.to_vec()) {
-                    if !ScriptInjector::is_already_injected(&html) {
-                        final_body = Bytes::from(injector.inject_into_html(&html));
-                    }
+                    super::upstream::forward_stream_owned_headermap_body(
+                        &ctx.upstream_client,
+                        final_method.clone(),
+                        &target_url,
+                        forward_header_map,
+                        upstream_body,
+                        request_modification.timeout_ms,
+                    )
+                    .await
                 }
             }
-
-            if let Some(speed_kbps) = response_modification.speed_kbps {
-                final_body = super::throttle::apply_throttle(final_body, Some(speed_kbps)).await;
-            }
-            let body_was_modified = !bytes_equal_fast(&final_body, &response_body.data);
-
-            let mut modified_for_finalize = crate::rules::ResponseModification {
-                headers: headers_source,
-                headers_to_remove: response_modification.headers_to_remove.clone(),
-                cookies: response_modification.cookies.clone(),
-                ..Default::default()
-            };
-            modified_for_finalize.status_code = response_modification.status_code;
-            let (base_headers, base_flat): (HeaderMap, HashMap<String, String>) =
-                if plugin_replaced_headers {
-                    let hm = flat_to_headermap(&modified_for_finalize.headers);
-                    let flat = modified_for_finalize.headers.clone();
-                    (hm, flat)
-                } else {
-                    (original_resp_headers.clone(), upstream_headers.clone())
-                };
-            let final_header_map: HeaderMap = build_forward_response_headers(
-                &base_headers,
-                &base_flat,
-                &modified_for_finalize,
-                if body_was_modified {
-                    Some(final_body.len())
-                } else {
-                    None
-                },
-            );
-            let final_headers = headermap_to_flat(&final_header_map);
-            persist_response_writes(
-                &response_modification.write_files,
-                ResponseWriteContext {
-                    method: &final_method_str,
-                    status: final_status,
-                    headers: &final_headers,
-                    body: &final_body,
-                    force: is_enabled(&request_modification, feature::FORCE_RES_WRITE),
-                },
-            );
-
-            let final_size = final_body.len() as u64;
-            let final_duration = start_time.elapsed().as_millis() as u64;
-
-            let stored_body = CapturedBody {
-                data: final_body.clone(),
-                size: final_body.len(),
-                truncated: response_body.truncated,
-            };
-            if capture {
-                ctx.body_storage
-                    .store_response_body(&request_id, stored_body.clone())
-                    .await;
-                ctx.app_state
-                    .persist_body(request_id.clone(), stored_body.capture_bytes(), false);
-
-                ctx.app_state.emit_request_event(&CapturedRequestEvent {
-                    id: request_id.clone(),
-                    event_type: RequestEventType::Completed,
-                    data: CapturedRequestData {
-                        id: request_id.clone(),
-                        timestamp,
-                        method: final_method_str.clone(),
-                        url: display_url.clone(),
-                        host: host.to_string(),
-                        path: display_path.clone(),
-                        request_headers: Some(request_headers.clone()),
-                        response_status: Some(final_status),
-                        response_headers: Some(final_headers.clone()),
-                        duration_ms: Some(final_duration),
-                        matched_rules: matched_rule_ids.clone(),
-                        protocol: "h2".to_string(),
-                        content_type: final_headers.get("content-type").cloned(),
-                        request_size: request_size.load(Ordering::Relaxed),
-                        response_size: Some(final_size),
-                        tls_version: Some(tls_version.to_string()),
-                        ..Default::default()
-                    },
-                });
-            }
-
-            send_h2_response_headermap(&mut respond, final_status, &final_header_map, final_body)
-                .await?;
+            Err(e) => Err(e),
         }
+    };
+    let stream_result = if let Some(ov) = dns_override {
+        UPSTREAM_TIMING
+            .scope(
+                Arc::clone(&upstream_timing),
+                DNS_HOST_OVERRIDE.scope(ov, dispatch_fut),
+            )
+            .await
+    } else {
+        UPSTREAM_TIMING
+            .scope(Arc::clone(&upstream_timing), dispatch_fut)
+            .await
+    };
+
+    let wait_us = forward_start.elapsed().as_micros() as u64;
+    let headers_received_at = std::time::Instant::now();
+    let connect_tls_us = upstream_timing.connect_tls_us.load(Ordering::Relaxed);
+    let connection_reused = upstream_timing.reused_connection.load(Ordering::Relaxed);
+    let timing_base = PassthroughTimingBase {
+        rule_match_us,
+        connect_tls_us,
+        wait_us,
+        headers_received_at,
+        connection_reused,
+    };
+
+    let (up_parts, up_body) = match stream_result {
+        Ok(pair) => pair,
         Err(e) => {
             let duration = start_time.elapsed().as_millis() as u64;
             tracing::error!("HTTP/2 forward error: {}", e);
-
             if capture {
                 ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
                     id: request_id.clone(),
@@ -1094,11 +758,11 @@ async fn handle_http2_request(
                         request_size: request_size.load(Ordering::Relaxed),
                         error: Some(e.to_string()),
                         tls_version: Some(tls_version.to_string()),
+                        remote_addr: Some(client_ip.to_string()),
                         ..Default::default()
                     },
                 });
             }
-
             let _ = send_h2_error_response(
                 &mut respond,
                 502,
@@ -1106,9 +770,408 @@ async fn handle_http2_request(
                 &e.to_string(),
             )
             .await;
+            return Ok(());
         }
+    };
+
+    let status = up_parts.status.as_u16();
+    let raw_response_ct = up_parts
+        .headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let has_response_rules = has_matched_rules && rules_have_response_actions(&matched_rules);
+
+    // 1. Live SSE streaming over HTTP/2
+    if sse::is_sse_response(raw_response_ct.as_deref()) {
+        let original_resp_headers = up_parts.headers;
+        let (final_status, mut final_header_map) = if has_response_rules {
+            let upstream_flat = headermap_to_flat(&original_resp_headers);
+            let resolve_ctx = ResolveCtx {
+                store: Some(&ctx.app_state.values_store),
+                ctx: Some(&values_ctx),
+                remote_resources: Some(&remote_resources),
+            };
+            let response_modification = apply_response_rules_with_values(
+                &matched_rules,
+                &display_url,
+                &final_method_str,
+                &request_headers,
+                &upstream_flat,
+                status,
+                None,
+                raw_response_ct.as_deref(),
+                &resolve_ctx,
+            );
+            if let Some(delay_ms) = response_modification.delay_ms {
+                tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+            }
+            let hm = build_forward_response_headers(
+                &original_resp_headers,
+                &upstream_flat,
+                &response_modification,
+                None,
+            );
+            (response_modification.status_code.unwrap_or(status), hm)
+        } else {
+            (status, original_resp_headers)
+        };
+        strip_h2_forbidden_headers_in_place(&mut final_header_map);
+        let response_headers = if capture {
+            headermap_to_flat(&final_header_map)
+        } else {
+            HashMap::new()
+        };
+        if capture {
+            ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
+                id: request_id.clone(),
+                event_type: RequestEventType::Started,
+                data: CapturedRequestData {
+                    id: request_id.clone(),
+                    timestamp,
+                    method: final_method_str.clone(),
+                    url: display_url.clone(),
+                    host: host.to_string(),
+                    path: display_path.clone(),
+                    request_headers: Some(request_headers.clone()),
+                    response_status: Some(final_status),
+                    response_headers: Some(response_headers.clone()),
+                    matched_rules: matched_rule_ids.clone(),
+                    protocol: "sse".to_string(),
+                    content_type: raw_response_ct.clone(),
+                    request_size: request_size.load(Ordering::Relaxed),
+                    tls_version: Some(tls_version.to_string()),
+                    remote_addr: Some(client_ip.to_string()),
+                    ..Default::default()
+                },
+            });
+        }
+        let builder = Response::builder().status(final_status);
+        let builder = apply_owned_headers_to_response_builder(builder, final_header_map);
+        let h2_response = builder
+            .body(())
+            .map_err(|e| PostGateError::Proxy(format!("Failed to build h2 SSE response: {e}")))?;
+        let already_end_stream = up_body.is_end_stream();
+        let mut send_stream = respond
+            .send_response(h2_response, already_end_stream)
+            .map_err(|e| PostGateError::Proxy(format!("Failed to send h2 SSE headers: {e}")))?;
+        let sse_meta = SseCompleteMeta {
+            timestamp,
+            method: final_method_str,
+            url: display_url,
+            host: host.to_string(),
+            path: display_path,
+            request_headers,
+            response_status: final_status,
+            response_headers,
+            matched_rules: matched_rule_ids,
+            content_type: raw_response_ct,
+            request_size,
+            tls_version: Some(tls_version.to_string()),
+            remote_addr: Some(client_ip.to_string()),
+            request_start: start_time,
+        };
+        pump_sse_into_h2(
+            up_body,
+            &mut send_stream,
+            already_end_stream,
+            request_id,
+            sse_meta,
+            ctx.app_state.clone(),
+            capture,
+        )
+        .await?;
+        return Ok(());
     }
 
+    // 2. Fast streaming path when no matched rule has response-stage actions
+    if !has_response_rules {
+        let mut final_header_map = up_parts.headers;
+        strip_h2_forbidden_headers_in_place(&mut final_header_map);
+        let final_headers = if capture {
+            headermap_to_flat(&final_header_map)
+        } else {
+            HashMap::new()
+        };
+        let builder = Response::builder().status(status);
+        let builder = apply_owned_headers_to_response_builder(builder, final_header_map);
+        let h2_response = builder
+            .body(())
+            .map_err(|e| PostGateError::Proxy(format!("Failed to build response: {}", e)))?;
+        let already_end_stream = up_body.is_end_stream();
+        let mut send_stream = respond
+            .send_response(h2_response, already_end_stream)
+            .map_err(|e| PostGateError::Proxy(format!("Failed to send h2 headers: {}", e)))?;
+
+        let pump_meta = super::passthrough::PassthroughMeta {
+            request_id,
+            timestamp,
+            method: final_method_str,
+            url: display_url,
+            host: host.to_string(),
+            path: display_path,
+            request_headers,
+            response_status: status,
+            response_headers: final_headers,
+            matched_rules: matched_rule_ids,
+            protocol: "h2".to_string(),
+            content_type: raw_response_ct,
+            request_size: request_size.clone(),
+            start_time,
+            timing_base: Some(timing_base),
+            persistence_enabled: ctx.app_state.is_persistence_enabled(),
+            tls_version: Some(tls_version.to_string()),
+            remote_addr: Some(client_ip.to_string()),
+            capture,
+        };
+        pump_incoming_into_h2(
+            up_body,
+            &mut send_stream,
+            already_end_stream,
+            pump_meta,
+            ctx.app_state.clone(),
+            ctx.body_storage.clone(),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // 3. Deferred response-body decision
+    let original_resp_headers = up_parts.headers;
+    let upstream_headers: HashMap<String, String> = headermap_to_flat(&original_resp_headers);
+    let need_buffer = rules_require_response_body_for_response(
+        &matched_rules,
+        &display_url,
+        &final_method_str,
+        &request_headers,
+        &upstream_headers,
+        status,
+        raw_response_ct.as_deref(),
+    );
+
+    if !need_buffer {
+        prefetch_response_remote_resources(
+            &ctx,
+            &mut remote_resources,
+            &matched_rules,
+            &display_url,
+            &final_method_str,
+            &request_headers,
+            &upstream_headers,
+            status,
+            raw_response_ct.as_deref(),
+        )
+        .await;
+        let resolve_ctx = ResolveCtx {
+            store: Some(&ctx.app_state.values_store),
+            ctx: Some(&values_ctx),
+            remote_resources: Some(&remote_resources),
+        };
+        let response_modification = apply_response_rules_with_values(
+            &matched_rules,
+            &display_url,
+            &final_method_str,
+            &request_headers,
+            &upstream_headers,
+            status,
+            None,
+            raw_response_ct.as_deref(),
+            &resolve_ctx,
+        );
+        let final_status = response_modification.status_code.unwrap_or(status);
+        let mut final_header_map: HeaderMap = build_forward_response_headers(
+            &original_resp_headers,
+            &upstream_headers,
+            &response_modification,
+            None,
+        );
+        let final_headers = if capture {
+            headermap_to_flat(&final_header_map)
+        } else {
+            HashMap::new()
+        };
+        strip_h2_forbidden_headers_in_place(&mut final_header_map);
+
+        if let Some(delay_ms) = response_modification.delay_ms {
+            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+        }
+
+        let builder = Response::builder().status(final_status);
+        let builder = apply_owned_headers_to_response_builder(builder, final_header_map);
+        let h2_response = builder
+            .body(())
+            .map_err(|e| PostGateError::Proxy(format!("Failed to build response: {}", e)))?;
+        let already_end_stream = up_body.is_end_stream();
+        let mut send_stream = respond
+            .send_response(h2_response, already_end_stream)
+            .map_err(|e| PostGateError::Proxy(format!("Failed to send h2 headers: {}", e)))?;
+
+        let pump_meta = super::passthrough::PassthroughMeta {
+            request_id,
+            timestamp,
+            method: final_method_str,
+            url: display_url,
+            host: host.to_string(),
+            path: display_path,
+            request_headers,
+            response_status: final_status,
+            response_headers: final_headers,
+            matched_rules: matched_rule_ids,
+            protocol: "h2".to_string(),
+            content_type: raw_response_ct,
+            request_size: request_size.clone(),
+            start_time,
+            timing_base: Some(timing_base),
+            persistence_enabled: ctx.app_state.is_persistence_enabled(),
+            tls_version: Some(tls_version.to_string()),
+            remote_addr: Some(client_ip.to_string()),
+            capture,
+        };
+        pump_incoming_into_h2(
+            up_body,
+            &mut send_stream,
+            already_end_stream,
+            pump_meta,
+            ctx.app_state.clone(),
+            ctx.body_storage.clone(),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    // 4. Buffering path (rules actually rewrite this response's body)
+    let response_body = match collect_body(up_body, MAX_BODY_SIZE).await {
+        Ok(b) => b,
+        Err(e) => {
+            let duration = start_time.elapsed().as_millis() as u64;
+            tracing::error!("HTTP/2 response body error: {}", e);
+            if capture {
+                ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
+                    id: request_id.clone(),
+                    event_type: RequestEventType::Error,
+                    data: CapturedRequestData {
+                        id: request_id,
+                        timestamp,
+                        method: final_method_str,
+                        url: display_url,
+                        host: host.to_string(),
+                        path: display_path,
+                        request_headers: Some(request_headers),
+                        duration_ms: Some(duration),
+                        matched_rules: matched_rule_ids,
+                        protocol: "h2".to_string(),
+                        request_size: request_size.load(Ordering::Relaxed),
+                        error: Some(e.to_string()),
+                        tls_version: Some(tls_version.to_string()),
+                        remote_addr: Some(client_ip.to_string()),
+                        ..Default::default()
+                    },
+                });
+            }
+            let _ = send_h2_error_response(
+                &mut respond,
+                502,
+                ProxyErrorKind::Upstream,
+                &e.to_string(),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    let response_content_type = raw_response_ct;
+
+    prefetch_response_remote_resources(
+        &ctx,
+        &mut remote_resources,
+        &matched_rules,
+        &display_url,
+        &final_method_str,
+        &request_headers,
+        &upstream_headers,
+        status,
+        response_content_type.as_deref(),
+    )
+    .await;
+    let resolve_ctx = ResolveCtx {
+        store: Some(&ctx.app_state.values_store),
+        ctx: Some(&values_ctx),
+        remote_resources: Some(&remote_resources),
+    };
+    let finalized = super::direct_response::finalize_buffered_upstream_response(
+        super::direct_response::BufferedUpstreamContext {
+            app_state: &ctx.app_state,
+            matched_rules: &matched_rules,
+            request_id: &request_id,
+            timestamp,
+            url: &display_url,
+            host,
+            path: &display_path,
+            method: &final_method_str,
+            request_headers: &request_headers,
+            request_body: &body_to_send,
+            upstream_status: status,
+            original_resp_headers: &original_resp_headers,
+            upstream_headers: &upstream_headers,
+            raw_body: &response_body.data,
+            response_content_type: response_content_type.as_deref(),
+            resolve_ctx: &resolve_ctx,
+            plugin: request_modification.plugin.as_ref(),
+            force_res_write,
+            debug_port: ctx.app_state.debug_port_fast(),
+        },
+    )
+    .await;
+
+    let final_size = finalized.body.len() as u64;
+    let final_duration = start_time.elapsed().as_millis() as u64;
+    let timing = timing_base.build_timing(start_time);
+
+    if capture {
+        let stored_body = CapturedBody {
+            data: finalized.body.clone(),
+            size: finalized.body.len(),
+            truncated: response_body.truncated,
+        };
+        ctx.body_storage
+            .store_response_body_sync(&request_id, stored_body.clone());
+        ctx.app_state
+            .persist_body(request_id.clone(), stored_body.capture_bytes(), false);
+
+        ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
+            id: request_id.clone(),
+            event_type: RequestEventType::Completed,
+            data: CapturedRequestData {
+                id: request_id,
+                timestamp,
+                method: final_method_str,
+                url: display_url,
+                host: host.to_string(),
+                path: display_path,
+                request_headers: Some(request_headers),
+                response_status: Some(finalized.status),
+                response_headers: Some(finalized.flat_headers.clone()),
+                duration_ms: Some(final_duration),
+                matched_rules: matched_rule_ids,
+                protocol: "h2".to_string(),
+                content_type: finalized.flat_headers.get("content-type").cloned(),
+                request_size: request_size.load(Ordering::Relaxed),
+                response_size: Some(final_size),
+                tls_version: Some(tls_version.to_string()),
+                remote_addr: Some(client_ip.to_string()),
+                timing: Some(timing),
+                ..Default::default()
+            },
+        });
+    }
+
+    send_h2_response_headermap(
+        &mut respond,
+        finalized.status,
+        &finalized.headers,
+        finalized.body,
+        finalized.speed_kbps,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1199,6 +1262,7 @@ async fn send_h2_response_headermap(
     status: u16,
     headers: &HeaderMap,
     body: Bytes,
+    speed_kbps: Option<u64>,
 ) -> Result<()> {
     let builder = Response::builder().status(status);
     let builder = apply_headers_to_response_builder_h2(builder, headers);
@@ -1213,7 +1277,15 @@ async fn send_h2_response_headermap(
         .map_err(|e| PostGateError::Proxy(format!("Failed to send h2 response headers: {}", e)))?;
 
     if !end_stream {
-        write_h2_chunk(&mut send_stream, body, true).await?;
+        if let Some(kbps) = speed_kbps {
+            let mut sender = ThrottledSender::new(body, ThrottleConfig::from_kbps(kbps));
+            while let Some(chunk) = sender.next_chunk().await {
+                let is_last = sender.is_end();
+                write_h2_chunk(&mut send_stream, chunk, is_last).await?;
+            }
+        } else {
+            write_h2_chunk(&mut send_stream, body, true).await?;
+        }
     }
     Ok(())
 }
@@ -1482,8 +1554,40 @@ async fn pump_incoming_into_h2(
             let Some(frame) = next_frame else {
                 break;
             };
-            let frame =
-                frame.map_err(|e| PostGateError::Proxy(format!("Upstream body error: {}", e)))?;
+            let frame = match frame {
+                Ok(f) => f,
+                Err(e) => {
+                    let err_msg = format!("Upstream body error: {}", e);
+                    if meta.capture {
+                        app_state.emit_request_event_owned(CapturedRequestEvent {
+                            id: meta.request_id.clone(),
+                            event_type: RequestEventType::Error,
+                            data: CapturedRequestData {
+                                id: meta.request_id,
+                                timestamp: meta.timestamp,
+                                method: meta.method,
+                                url: meta.url,
+                                host: meta.host,
+                                path: meta.path,
+                                request_headers: Some(meta.request_headers),
+                                response_status: Some(meta.response_status),
+                                response_headers: Some(meta.response_headers),
+                                duration_ms: Some(meta.start_time.elapsed().as_millis() as u64),
+                                matched_rules: meta.matched_rules,
+                                protocol: meta.protocol,
+                                content_type: meta.content_type,
+                                request_size: meta.request_size.load(Ordering::Relaxed),
+                                response_size: Some(total_bytes),
+                                error: Some(err_msg.clone()),
+                                tls_version: meta.tls_version,
+                                remote_addr: meta.remote_addr,
+                                ..Default::default()
+                            },
+                        });
+                    }
+                    return Err(PostGateError::Proxy(err_msg));
+                }
+            };
 
             match frame.into_data() {
                 Ok(chunk) => {
@@ -1499,7 +1603,12 @@ async fn pump_incoming_into_h2(
 
                     // Honor HTTP/2 flow-control windows so slow clients don't cause
                     // unbounded memory buffering inside h2::SendStream.
-                    write_h2_chunk(send_stream, chunk, false).await?;
+                    let is_eos = body.is_end_stream();
+                    write_h2_chunk(send_stream, chunk, is_eos).await?;
+                    if is_eos {
+                        sent_eos = true;
+                        break;
+                    }
                 }
                 Err(frame) => {
                     if let Ok(mut trailers) = frame.into_trailers() {
@@ -1523,6 +1632,10 @@ async fn pump_incoming_into_h2(
     }
 
     let duration = meta.start_time.elapsed().as_millis() as u64;
+    let timing = meta
+        .timing_base
+        .as_ref()
+        .map(|tb| tb.build_timing(meta.start_time));
 
     // Honor `disable://capture`: suppress storage, persistence, and emit while
     // still letting the body flow through to the client.
@@ -1566,6 +1679,8 @@ async fn pump_incoming_into_h2(
             request_size: final_request_size,
             response_size: Some(total_bytes),
             tls_version: meta.tls_version,
+            remote_addr: meta.remote_addr,
+            timing,
             ..Default::default()
         },
     });
@@ -1574,5 +1689,135 @@ async fn pump_incoming_into_h2(
         app_state.persist_body(req_id, body_bytes, false);
     }
 
+    Ok(())
+}
+
+/// Pump an upstream SSE `Incoming` stream into an HTTP/2 `SendStream` while
+/// parsing and emitting live SSE events (bringing HTTPS/2 SSE to parity with HTTP/1).
+async fn pump_sse_into_h2(
+    mut body: hyper::body::Incoming,
+    send_stream: &mut h2::SendStream<Bytes>,
+    already_ended: bool,
+    connection_id: String,
+    meta: SseCompleteMeta,
+    app_state: Arc<crate::state::AppState>,
+    capture: bool,
+) -> Result<()> {
+    let start_time = std::time::Instant::now();
+    let mut parser = sse::SseParser::new();
+    let mut message_count = 0u64;
+    let mut total_bytes = 0u64;
+    let mut stream_error: Option<String> = None;
+
+    if !already_ended {
+        let mut sent_eos = false;
+        loop {
+            let next_frame = tokio::select! {
+                biased;
+                _ = std::future::poll_fn(|cx| send_stream.poll_reset(cx)) => {
+                    break;
+                }
+                frame = body.frame() => frame,
+            };
+            let Some(frame) = next_frame else {
+                break;
+            };
+            let frame = match frame {
+                Ok(f) => f,
+                Err(e) => {
+                    stream_error = Some(format!("Upstream SSE error: {}", e));
+                    break;
+                }
+            };
+            if let Ok(chunk) = frame.into_data() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                total_bytes += chunk.len() as u64;
+                // Forward to h2 client BEFORE parsing/emitting SSE events.
+                let is_eos = body.is_end_stream();
+                let capture_chunk = capture.then(|| chunk.clone());
+                if let Err(e) = write_h2_chunk(send_stream, chunk, is_eos).await {
+                    stream_error = Some(e.to_string());
+                    break;
+                }
+                if let Some(bytes) = capture_chunk {
+                    for event in parser.feed(&bytes) {
+                        message_count += 1;
+                        let event_len = event.data.len();
+                        let event_data = if let Some(ref event_type) = event.event_type {
+                            format!("event: {}\ndata: {}", event_type, event.data)
+                        } else {
+                            event.data
+                        };
+                        let msg = crate::state::StreamMessage {
+                            id: Uuid::new_v4().to_string(),
+                            timestamp: chrono::Utc::now().timestamp_millis(),
+                            direction: crate::state::StreamDirection::Inbound,
+                            message_type: crate::state::StreamMessageType::SseEvent,
+                            data: event_data,
+                            is_base64: false,
+                            size: event_len,
+                        };
+                        app_state.emit_stream_message(&crate::state::StreamMessageEvent {
+                            connection_id: connection_id.clone(),
+                            message: msg,
+                        });
+                    }
+                }
+                if is_eos {
+                    sent_eos = true;
+                    break;
+                }
+            }
+        }
+        if !sent_eos && stream_error.is_none() {
+            let _ = send_stream.send_data(Bytes::new(), true);
+        }
+    }
+
+    if capture {
+        app_state.emit_stream_ended(&crate::state::StreamEndedEvent {
+            connection_id: connection_id.clone(),
+            message_count,
+            total_bytes,
+            duration_ms: start_time.elapsed().as_millis() as u64,
+            close_reason: stream_error.clone(),
+        });
+        let event_type = if stream_error.is_some() {
+            RequestEventType::Error
+        } else {
+            RequestEventType::Completed
+        };
+        app_state.emit_request_event_owned(CapturedRequestEvent {
+            id: connection_id.clone(),
+            event_type,
+            data: CapturedRequestData {
+                id: connection_id,
+                timestamp: meta.timestamp,
+                method: meta.method,
+                url: meta.url,
+                host: meta.host,
+                path: meta.path,
+                request_headers: Some(meta.request_headers),
+                response_status: Some(meta.response_status),
+                response_headers: Some(meta.response_headers),
+                duration_ms: Some(meta.request_start.elapsed().as_millis() as u64),
+                matched_rules: meta.matched_rules,
+                protocol: "sse".to_string(),
+                content_type: meta.content_type,
+                request_size: meta.request_size.load(Ordering::Relaxed),
+                response_size: Some(total_bytes),
+                error: stream_error.clone(),
+                tls_version: meta.tls_version,
+                remote_addr: meta.remote_addr,
+                ..Default::default()
+            },
+        });
+    }
+
+    if let Some(err) = stream_error {
+        return Err(PostGateError::Proxy(err));
+    }
     Ok(())
 }

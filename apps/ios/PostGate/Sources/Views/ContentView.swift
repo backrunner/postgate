@@ -3,6 +3,7 @@ import SwiftUI
 struct ContentView: View {
     @Environment(AppState.self) private var state
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var confirmingStartupReset = false
 
     /// Keeps the toast clear of the tab bar, which sits at the bottom unless iPadOS 18+
     /// shows it at the top in regular width.
@@ -24,8 +25,26 @@ struct ContentView: View {
                 } description: {
                     Text(message)
                 } actions: {
-                    Button("Try Again") { Task { await state.initialize() } }
-                        .primaryButtonStyle()
+                    VStack(spacing: 12) {
+                        Button("Try Again") { Task { await state.initialize() } }
+                            .primaryButtonStyle()
+                        Button("Erase Workspace…", role: .destructive) { confirmingStartupReset = true }
+                            .buttonStyle(.bordered)
+                    }
+                    .disabled(state.erasing)
+                }
+                .confirmationDialog(
+                    "Erase workspace and start fresh?",
+                    isPresented: $confirmingStartupReset,
+                    titleVisibility: .visible
+                ) {
+                    Button("Erase Workspace", role: .destructive) {
+                        Task { await state.resetCorruptedWorkspace() }
+                    }
+                } message: {
+                    Text(
+                        "This deletes all local history, saved requests and rules on this device so PostGate can open again. This can’t be undone."
+                    )
                 }
             } else {
                 ProgressView()

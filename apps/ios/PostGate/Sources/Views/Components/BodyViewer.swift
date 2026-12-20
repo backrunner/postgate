@@ -36,7 +36,8 @@ struct RenderedBody: Sendable {
         {
             let (segments, cut) = JSONPrinter.format([UInt8](data), limit: previewLimit)
             return RenderedBody(
-                kind: .json(pretty: JSONPrinter.highlight(segments), raw: text), truncated: cut)
+                kind: .json(pretty: JSONPrinter.highlight(segments), raw: text),
+                truncated: cut || data.count > previewLimit)
         }
         return RenderedBody(kind: .text(text), truncated: data.count > previewLimit)
     }
@@ -155,12 +156,21 @@ enum JSONPrinter {
 
 /// A list section that previews a body with format, copy and size controls.
 struct BodySection: View {
+    private struct TaskKey: Equatable {
+        let id: String
+        let statusCode: Int?
+        let size: Int64
+        let dataCount: Int
+        let contentType: String
+    }
+
     let title: LocalizedStringKey
     /// Identifies the body so the preview re-renders only when it changes.
     let id: String
     let data: Data?
     let size: Int64
     let headers: [String: String]?
+    var statusCode: Int? = nil
     @Environment(AppState.self) private var state
     @State private var rendered: RenderedBody?
     @AppStorage("prettyBodies") private var pretty = true
@@ -203,7 +213,15 @@ struct BodySection: View {
                 Text("Showing the first \(Format.bytes(RenderedBody.previewLimit)). Copy the body to get all of it.")
             }
         }
-        .task(id: id) {
+        .task(
+            id: TaskKey(
+                id: id,
+                statusCode: statusCode,
+                size: size,
+                dataCount: data?.count ?? -1,
+                contentType: contentType
+            )
+        ) {
             let data = data
             let type = contentType
             rendered = await Task.detached(priority: .userInitiated) {

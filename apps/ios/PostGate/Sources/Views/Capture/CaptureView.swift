@@ -393,22 +393,41 @@ struct CaptureView: View {
 
 /// Loads the full record for a list selection, including headers and bodies.
 private struct CaptureDetail: View {
+    private struct TaskKey: Equatable {
+        let id: String
+        let statusCode: Int?
+        let responseSize: Int64?
+    }
+
     let id: String
     @Environment(AppState.self) private var state
     @State private var record: CapturedRequest?
     @State private var problem: String?
 
+    private var summary: CapturedRequest? {
+        state.captures.first { $0.id == id }
+    }
+
     var body: some View {
-        if let record {
-            RequestDetailView(request: record)
-        } else if let problem {
-            ContentUnavailableView(
-                "Request Unavailable", systemImage: "exclamationmark.triangle", description: Text(problem))
-        } else {
-            ProgressView()
-                .task(id: id) {
-                    do { record = try await state.record(id) } catch { problem = error.localizedDescription }
+        Group {
+            if let record {
+                RequestDetailView(request: record)
+            } else if let problem {
+                ContentUnavailableView(
+                    "Request Unavailable", systemImage: "exclamationmark.triangle", description: Text(problem))
+            } else {
+                ProgressView()
+            }
+        }
+        .task(id: TaskKey(id: id, statusCode: summary?.statusCode, responseSize: summary?.responseSize)) {
+            do {
+                problem = nil
+                record = try await state.record(id)
+            } catch {
+                if record == nil {
+                    problem = error.localizedDescription
                 }
+            }
         }
     }
 }

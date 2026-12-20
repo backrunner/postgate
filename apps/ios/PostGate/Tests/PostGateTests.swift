@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import PostGateShared
+import SQLite3
 import XCTest
 
 @testable import PostGate
@@ -331,6 +332,145 @@ final class PostGateTests: XCTestCase {
         for host in ["user@host", "a/b", "ftp://host", "host:", "host:0", "host:65536", "x#test", "x?query", "a b"] {
             XCTAssertThrowsError(try state.draft.changingHost(to: host))
         }
+        // IPv6 literal Change-Host rules must succeed
+        let ipv6Changed = try state.draft.changingHost(to: "[::1]:8080")
+        XCTAssertEqual(ipv6Changed.url, "https://[::1]:8080/path%20here?q=a%2Fb")
+        let ipv6Doc = try state.draft.changingHost(to: "[2001:db8::1]:8443")
+        XCTAssertEqual(ipv6Doc.url, "https://[2001:db8::1]:8443/path%20here?q=a%2Fb")
+        XCTAssertThrowsError(try state.draft.changingHost(to: "[not-an-ipv6]:8080"))
+    }
+
+    func testStorageConcurrencyProtectionCorruptedRuleRecoveryAndDatabaseReset() async throws {
+        let file = database()
+        let store = StorageService(databaseURL: file)
+
+        // 16 concurrent callers racing initialize() must all succeed without duplicate queues or notInitialized
+        try await withThrowingTaskGroup(of: [RuleGroup].self) { group in
+            for _ in 0..<16 {
+                group.addTask {
+                    try await store.initialize()
+                    return try await store.loadRuleGroups()
+                }
+            }
+            for try await loaded in group {
+                XCTAssertTrue(loaded.isEmpty)
+            }
+        }
+
+        // File protection must be completeUntilFirstUserAuthentication (Simulator host APFS omits .protectionKey)
+        XCTAssertEqual(StorageService.databaseFileProtection, .completeUntilFirstUserAuthentication)
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        if let protection = attrs[.protectionKey] as? FileProtectionType {
+            XCTAssertEqual(protection, .completeUntilFirstUserAuthentication)
+        }
+
+        // Save valid rule, then inject a corrupted rule row directly via SQLite and verify loadRuleGroups skips it gracefully
+        let validRule = Rule(pattern: "münchen.de", patternType: .domain, action: .cors)
+        let group = RuleGroup(id: "g1", name: "Resilient", rules: [validRule])
+        try await store.saveRuleGroups([group])
+
+        // Verify IDN domain rule matching across FFI + embedded NUL rejection
+        let loadedGroups = try await store.loadRuleGroups()
+        XCTAssertEqual(
+            try RustCore.matchRule(groups: loadedGroups, url: "https://münchen.de/stadt", method: "GET"),
+            .cors
+        )
+        XCTAssertNil(
+            try RustCore.matchRule(groups: loadedGroups, url: "https://münchen.de/\0evil", method: "GET")
+        )
+        XCTAssertNil(
+            try RustCore.matchRule(groups: loadedGroups, url: "https://münchen.de/", method: "GET\0POST")
+        )
+
+        // Verify WAL journal mode and inject a corrupted rule row directly into SQLite
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(file.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "PRAGMA journal_mode;", -1, &stmt, nil), SQLITE_OK)
+        XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
+        let journalMode = String(cString: sqlite3_column_text(stmt, 0))
+        sqlite3_finalize(stmt)
+        XCTAssertEqual(journalMode.lowercased(), "wal")
+
+        let badInsert = """
+            INSERT INTO rules (id, group_id, pattern, pattern_type, action_type, action_value, filters, is_enabled, "order")
+            VALUES ('bad-rule', 'g1', '*', 'wildcard', 'unknownCorruptedAction', NULL, '{bad json', 1, 99);
+            """
+        XCTAssertEqual(sqlite3_exec(db, badInsert, nil, nil, nil), SQLITE_OK)
+
+        // loadRuleGroups must skip 'bad-rule' gracefully and return the valid rule
+        let resilientGroups = try await store.loadRuleGroups()
+        XCTAssertEqual(resilientGroups.count, 1)
+        XCTAssertEqual(resilientGroups[0].rules.map(\.id), [validRule.id])
+
+        // Test corrupted non-SQLite DB file startup failure & recovery
+        let corruptFile = database()
+        try Data("not a valid sqlite database file!".utf8).write(to: corruptFile)
+        let brokenState = AppState(storage: StorageService(databaseURL: corruptFile))
+        await brokenState.initialize()
+        XCTAssertFalse(brokenState.ready)
+        XCTAssertNotNil(brokenState.startupError)
+
+        // Startup recovery resets corrupted workspace and makes AppState ready
+        await brokenState.resetCorruptedWorkspace()
+        XCTAssertTrue(brokenState.ready)
+        XCTAssertNil(brokenState.startupError)
+    }
+
+    func testHAREdgeCasesAndFFIPacketRoundTrip() async throws {
+        // Fragment stripping, line-wrapped base64, no fabricated response content-type, valid HTTP version
+        let harWithFragmentAndWrappedBase64 = #"""
+            {"log":{"entries":[{"startedDateTime":"2026-12-14T01:00:00Z","time":12.5,
+            "request":{"method":"GET","url":"https://example.test/page?a=1#section-2","headers":[]},
+            "response":{"status":204,"headers":[],"content":{"mimeType":"application/octet-stream","encoding":"base64","text":"SGVs\r\nbG8="}}}]}}
+            """#
+        let decoded = try HARImport.decode(Data(harWithFragmentAndWrappedBase64.utf8))
+        let item = try XCTUnwrap(decoded.first)
+        XCTAssertEqual(item.url, "https://example.test/page?a=1")
+        XCTAssertEqual(item.protocolVersion, "HTTP/1.1")
+        XCTAssertEqual(item.responseBody, Data("Hello".utf8))
+        XCTAssertNil(item.responseHeaders?["content-type"])
+
+        // Export and Replay both succeed because #fragment was stripped
+        XCTAssertNoThrow(try ReplayDraft(capture: item))
+        var nonFinite = item
+        nonFinite = CapturedRequest(
+            id: item.id, timestamp: item.timestamp, method: item.method, url: item.url,
+            statusCode: 200, duration: .infinity, protocolVersion: "Local")
+        let exported = try HARExport(request: nonFinite)
+        let exportedText = String(decoding: exported.data, as: UTF8.self)
+        XCTAssertTrue(exportedText.contains("\"httpVersion\":\"HTTP/1.1\""))
+        XCTAssertFalse(exportedText.contains("\"Local\""))
+
+        // Invalid HTTP method token in HAR is rejected
+        let badMethodHAR = harWithFragmentAndWrappedBase64.replacingOccurrences(
+            of: "\"method\":\"GET\"", with: "\"method\":\"GET; rm -rf /\"")
+        XCTAssertThrowsError(try HARImport.decode(Data(badMethodHAR.utf8)))
+
+        // Mock ProxyService execution records HTTP/1.1 protocolVersion instead of "Local"
+        var mockDraft = ReplayDraft()
+        mockDraft.url = "https://example.test/mock"
+        let mockResult = try await ProxyService.execute(mockDraft, action: .statusCode(200))
+        XCTAssertEqual(mockResult.protocolVersion, "HTTP/1.1")
+
+        // FFI L3/L4/L7 packet builder & parser round-trip
+        let rawHTTP = Data("GET /test HTTP/1.1\r\nHost: example.test\r\n\r\n".utf8)
+        let tcp = try XCTUnwrap(
+            RustCore.buildTCPPacket(
+                sourceIP: "10.0.0.1", destIP: "10.0.0.2", sourcePort: 51234, destPort: 80,
+                seqNumber: 10, ackNumber: 20, flagPsh: true, payload: rawHTTP
+            ))
+        let ip = try XCTUnwrap(
+            RustCore.buildIPPacket(version: 4, protocol: 6, sourceIP: "10.0.0.1", destIP: "10.0.0.2", payload: tcp))
+        let parsedIP = try XCTUnwrap(RustCore.parseIPPacket(data: ip))
+        XCTAssertEqual(parsedIP.sourceIP, "10.0.0.1")
+        XCTAssertEqual(parsedIP.destIP, "10.0.0.2")
+        let parsedTCP = try XCTUnwrap(RustCore.parseTCPPacket(data: parsedIP.payload))
+        XCTAssertEqual(parsedTCP.destPort, 80)
+        let parsedHTTP = try XCTUnwrap(RustCore.parseHTTPRequest(data: parsedTCP.payload))
+        XCTAssertEqual(parsedHTTP.method, "GET")
+        XCTAssertEqual(parsedHTTP.url, "/test")
     }
 
     func testOfflineHelpAndManifest() throws {

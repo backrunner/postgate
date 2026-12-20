@@ -41,9 +41,11 @@ struct HARExport: FileDocument {
             }
             return output
         }
+        let rawVersion = request.protocolVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let httpVersion = rawVersion.uppercased().hasPrefix("HTTP/") ? rawVersion : "HTTP/1.1"
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         var outgoing: [String: Any] = [
-            "method": request.method, "url": url.absoluteString, "httpVersion": request.protocolVersion,
+            "method": request.method, "url": url.absoluteString, "httpVersion": httpVersion,
             "headers": headers(sent), "cookies": [], "headersSize": -1, "bodySize": request.requestSize,
             "queryString": query.map { ["name": $0.name, "value": $0.value ?? ""] },
         ]
@@ -51,13 +53,14 @@ struct HARExport: FileDocument {
         var payload = content(request.responseBody, received)
         payload["size"] = request.responseSize
         let incoming: [String: Any] = [
-            "status": request.statusCode ?? 0, "statusText": "", "httpVersion": request.protocolVersion,
+            "status": request.statusCode ?? 0, "statusText": "", "httpVersion": httpVersion,
             "headers": headers(received), "cookies": [], "headersSize": -1, "bodySize": request.responseSize,
             "redirectURL": received.first { $0.key.lowercased() == "location" }?.value ?? "", "content": payload,
         ]
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let milliseconds = (request.duration ?? 0) * 1000
+        let rawMilliseconds = (request.duration ?? 0) * 1000
+        let milliseconds = rawMilliseconds.isFinite && rawMilliseconds >= 0 ? rawMilliseconds : 0
         let entry: [String: Any] = [
             "startedDateTime": iso.string(from: request.timestamp), "time": milliseconds,
             "request": outgoing, "response": incoming, "cache": [String: String](),

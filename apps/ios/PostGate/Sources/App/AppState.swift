@@ -180,6 +180,27 @@ final class AppState {
         } catch { fail("Couldn’t Erase Workspace", error) }
     }
 
+    /// Recovers from a startup failure by deleting and recreating the local database.
+    func resetCorruptedWorkspace() async {
+        guard !erasing else { return }
+        erasing = true
+        defer { erasing = false }
+        startupError = nil
+        do {
+            try await storage.resetDatabase()
+            captures = []
+            groups = []
+            draft = ReplayDraft()
+            review = nil
+            result = nil
+            workspaceID = UUID()
+            ready = true
+            notify("Workspace erased", symbol: "trash.fill")
+        } catch {
+            startupError = error.localizedDescription
+        }
+    }
+
     func send(_ draft: ReplayDraft, reviewed: Bool = false) {
         guard running == nil, !erasing, !editingRules else { return }
         result = nil

@@ -57,15 +57,72 @@ final class InterfaceLogicTests: XCTestCase {
         draft.headers = "Content-Type: application/json\nX-Note: a 'quoted' value"
         draft.body = "{\"ok\": true}"
         let command = CURL.command(for: draft)
-        XCTAssertTrue(command.hasPrefix("curl \\\n  -X PATCH"))
+        XCTAssertTrue(command.hasPrefix("curl \\\n  -X 'PATCH'"))
         XCTAssertEqual(CURL.draft(from: command), draft)
 
         var capture = CapturedRequest(method: "GET", url: "https://example.test/")
-        capture.requestHeaders = ["Authorization": "[redacted]", "Accept": "*/*"]
+        capture.requestHeaders = [
+            "Authorization": "[redacted]",
+            "Accept": "*/*",
+            ":authority": "example.test",
+            ":method": "GET",
+            ":path": "/",
+            ":scheme": "https",
+            "Content-Length": "0",
+        ]
         let exported = CURL.command(for: capture)
         XCTAssertFalse(exported.contains("redacted"))
         XCTAssertFalse(exported.contains("-X"))
+        XCTAssertFalse(exported.contains(":authority"))
+        XCTAssertFalse(exported.contains(":method"))
+        XCTAssertFalse(exported.lowercased().contains("content-length"))
         XCTAssertTrue(exported.contains("-H 'Accept: */*'"))
+    }
+
+    func testCURLSecurityQuotingEscapesAndPasteOverLongURL() throws {
+        // Shell-quote method to prevent command injection
+        let injected = CURL.command(
+            method: "POST'$(whoami)'", url: "https://example.test", headers: [], body: nil)
+        XCTAssertTrue(injected.contains("-X 'POST'\\''$(whoami)'\\'''"))
+
+        // GET with body emits -X 'GET' and round-trips with explicit -X GET
+        let getWithBody = CURL.command(
+            method: "GET", url: "https://example.test/query", headers: [], body: Data("{\"a\":1}".utf8))
+        XCTAssertTrue(getWithBody.contains("-X 'GET'"))
+        let parsedGetBody = try XCTUnwrap(CURL.draft(from: getWithBody))
+        XCTAssertEqual(parsedGetBody.method, "GET")
+        XCTAssertEqual(parsedGetBody.body, "{\"a\":1}")
+
+        // --data-urlencode with -G percent-encodes values safely
+        let urlEncoded = try XCTUnwrap(
+            CURL.draft(
+                from: #"curl -G "https://example.test/search" --data-urlencode "q=hello world&x=1" --data-urlencode "=a+b""#
+            ))
+        XCTAssertEqual(urlEncoded.method, "GET")
+        XCTAssertEqual(urlEncoded.url, "https://example.test/search?q=hello%20world%26x%3D1&a%2Bb")
+        XCTAssertNoThrow(try HTTPFields.url(urlEncoded.url))
+
+        // ANSI-C $'...' escapes: \xHH (including UTF-8 multi-byte), \uXXXX, \\, \', \"
+        let ansi = try XCTUnwrap(
+            CURL.draft(
+                from: #"curl https://example.test/ansi --data-raw $'it\'s \"quoted\" \\ \x41 \xc3\xa9 \u2603 \ud83d\ude80'"#
+            ))
+        XCTAssertEqual(ansi.body, "it's \"quoted\" \\ A é ☃ 🚀")
+
+        // Unknown flags with non-scheme values do not steal a scheme-bearing URL
+        let unknownFlag = try XCTUnwrap(
+            CURL.draft(from: "curl --aws-sigv4 aws:amz:us-east-1:s3 --future-opt tokenValue https://api.example.test/v1")
+        )
+        XCTAssertEqual(unknownFlag.url, "https://api.example.test/v1")
+
+        // Pasting a shorter cURL command over a longer existing URL still imports the cURL draft
+        let longExistingURL =
+            "https://staging-environment.internal.example.test:8443/api/v2/organizations/123456789/members?page=1&per_page=100"
+        let shortCurl = "curl https://example.test/ping"
+        XCTAssertLessThan(shortCurl.count, longExistingURL.count)
+        let pasted = try XCTUnwrap(CURL.importedDraft(replacing: longExistingURL, with: shortCurl))
+        XCTAssertEqual(pasted.url, "https://example.test/ping")
+        XCTAssertNil(CURL.importedDraft(replacing: shortCurl, with: "curl https://example.test/pong"))
     }
 
     func testHeaderRowsRoundTrip() {
@@ -122,6 +179,16 @@ final class InterfaceLogicTests: XCTestCase {
             XCTFail("Bytes with NUL should render as binary")
         }
         if case .empty = RenderedBody.make(Data(), contentType: "").kind {} else { XCTFail("Empty body") }
+
+        // Large heavily-indented JSON (>64 KB raw) that compacts under 64 KB when formatted must still report truncated=true
+        let paddedJSON = "[" + String(repeating: "        1,\n", count: 6500) + "1]"
+        XCTAssertGreaterThan(paddedJSON.utf8.count, RenderedBody.previewLimit)
+        let renderedJSON = RenderedBody.make(Data(paddedJSON.utf8), contentType: "application/json")
+        if case .json = renderedJSON.kind {
+            XCTAssertTrue(renderedJSON.truncated)
+        } else {
+            XCTFail("Expected JSON kind")
+        }
     }
 
     func testFormatting() {

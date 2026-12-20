@@ -52,8 +52,8 @@ struct RequestDetailView: View {
             case .request:
                 HeadersSection(headers: request.requestHeaders)
                 BodySection(
-                    title: "Body", id: request.id + "-request", data: request.requestBody, size: request.requestSize,
-                    headers: request.requestHeaders)
+                    title: "Body", id: "\(request.id)-request-\(request.requestSize)", data: request.requestBody,
+                    size: request.requestSize, headers: request.requestHeaders)
             case .response:
                 Section {
                     LabeledContent("Status") { StatusText(code: request.statusCode, showsReason: true) }
@@ -63,8 +63,10 @@ struct RequestDetailView: View {
                 }
                 HeadersSection(headers: request.responseHeaders)
                 BodySection(
-                    title: "Body", id: request.id + "-response", data: request.responseBody,
-                    size: request.responseSize, headers: request.responseHeaders)
+                    title: "Body",
+                    id: "\(request.id)-response-\(request.statusCode ?? -1)-\(request.responseSize)",
+                    data: request.responseBody, size: request.responseSize, headers: request.responseHeaders,
+                    statusCode: request.statusCode)
             }
         }
         .listStyle(.insetGrouped)

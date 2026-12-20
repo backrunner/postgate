@@ -74,7 +74,9 @@ struct RequestLine: View {
 
     /// Pasting a cURL command imports it; Return ends editing instead of adding a line.
     private func handleURL(old: String, new: String) {
-        if new.count - old.count > 8, CURL.looksLikeCommand(new), let imported = CURL.draft(from: new) {
+        if CURL.looksLikeCommand(new) && !CURL.looksLikeCommand(old),
+            let imported = CURL.importedDraft(replacing: old, with: new)
+        {
             draft = imported
             focus.wrappedValue = nil
             state.notify("Imported cURL command", symbol: "terminal.fill")

@@ -7,23 +7,37 @@ enum CURL {
 
     static func command(method: String, url: String, headers: [(String, String)], body: Data?) -> String {
         var parts = ["curl"]
+        let bodyText: String? =
+            if let body, !body.isEmpty, !body.contains(0) {
+                String(data: body, encoding: .utf8)
+            } else {
+                nil
+            }
         switch method {
-        case "GET": break
-        case "HEAD": parts.append("--head")
-        default: parts.append("-X \(method)")
+        case "GET" where bodyText == nil:
+            break
+        case "HEAD" where bodyText == nil:
+            parts.append("--head")
+        default:
+            parts.append("-X " + quote(method))
         }
         parts.append(quote(url))
         for (name, value) in headers where value != "[redacted]" {
             parts.append("-H " + quote("\(name): \(value)"))
         }
-        if let body, !body.isEmpty, !body.contains(0), let text = String(data: body, encoding: .utf8) {
-            parts.append("--data-raw " + quote(text))
+        if let bodyText {
+            parts.append("--data-raw " + quote(bodyText))
         }
         return parts.joined(separator: " \\\n  ")
     }
 
     static func command(for capture: CapturedRequest) -> String {
-        let headers = (capture.requestHeaders ?? [:]).sorted { $0.key.lowercased() < $1.key.lowercased() }
+        let headers = (capture.requestHeaders ?? [:])
+            .filter { name, _ in
+                let lower = name.lowercased()
+                return !lower.hasPrefix(":") && lower != "content-length"
+            }
+            .sorted { $0.key.lowercased() < $1.key.lowercased() }
         return command(
             method: capture.method, url: capture.url, headers: headers.map { ($0.key, $0.value) },
             body: capture.requestBody)
@@ -44,7 +58,33 @@ enum CURL {
 
     static func looksLikeCommand(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.hasPrefix("curl ") || trimmed.hasPrefix("curl\t")
+        return trimmed.hasPrefix("curl ") || trimmed.hasPrefix("curl\t") || trimmed.hasPrefix("curl\n")
+            || trimmed.hasPrefix("curl\r")
+    }
+
+    /// Parses a pasted cURL command when replacing a non-cURL URL field value.
+    static func importedDraft(replacing old: String, with new: String) -> ReplayDraft? {
+        guard looksLikeCommand(new), !looksLikeCommand(old) else { return nil }
+        return draft(from: new)
+    }
+
+    private static let formUnreserved = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    )
+
+    private static func encodeDataURLEncode(_ raw: String) -> String {
+        func encode(_ text: String) -> String {
+            text.addingPercentEncoding(withAllowedCharacters: formUnreserved) ?? text
+        }
+        if raw.hasPrefix("=") {
+            return encode(String(raw.dropFirst()))
+        }
+        if let eq = raw.firstIndex(of: "=") {
+            let name = String(raw[..<eq])
+            let content = String(raw[raw.index(after: eq)...])
+            return "\(name)=\(encode(content))"
+        }
+        return encode(raw)
     }
 
     /// Parses the subset of cURL that describes a single HTTP request. Returns nil
@@ -53,7 +93,8 @@ enum CURL {
         let tokens = tokenize(text)
         guard tokens.first == "curl" else { return nil }
         var method: String?
-        var url: String?
+        var explicitURL: String?
+        var positional: [String] = []
         var headers: [(String, String)] = []
         var data: [String] = []
         var asQuery = false
@@ -64,54 +105,104 @@ enum CURL {
             return index < tokens.count ? tokens[index] : nil
         }
 
+        func addHeader(_ header: String) {
+            if let colon = header.firstIndex(of: ":") {
+                let name = header[..<colon].trimmingCharacters(in: .whitespaces)
+                let value = header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if !name.isEmpty { headers.append((name, value)) }
+            }
+        }
+
         let skipsValue: Set<String> = [
             "-o", "--output", "-m", "--max-time", "--connect-timeout", "-x", "--proxy", "-w", "--write-out",
-            "--retry", "--cacert", "--cert", "--key", "--resolve", "-K", "--config", "--limit-rate",
-            "--max-redirs", "-r", "--range", "-c", "--cookie-jar", "-F", "--form", "-T", "--upload-file",
-            "--proto", "--interface", "-y", "-Y", "--speed-time", "--speed-limit",
+            "--retry", "--retry-delay", "--retry-max-time", "--cacert", "--capath", "--cert", "--cert-type",
+            "--key", "--key-type", "--pass", "--resolve", "--connect-to", "-K", "--config", "--limit-rate",
+            "--max-redirs", "-r", "--range", "-c", "--cookie-jar", "-F", "--form", "--form-string",
+            "-T", "--upload-file", "--proto", "--proto-default", "--interface", "-y", "-Y", "--speed-time",
+            "--speed-limit", "-D", "--dump-header", "-E", "--ciphers", "--tls13-ciphers", "--curves",
+            "--pinnedpubkey", "--crlfile", "--aws-sigv4", "--oauth2-bearer", "--keepalive-time",
+            "--expect100-timeout", "--dns-servers", "--dns-interface", "--dns-ipv4-addr", "--dns-ipv6-addr",
+            "--doh-url", "--unix-socket", "--abstract-unix-socket", "--local-port", "-U", "--proxy-user",
+            "--proxy-header", "--proxy-cacert", "--proxy-cert", "--proxy-key", "--noproxy", "--alt-svc",
+            "--hsts", "--etag-compare", "--etag-save", "--rate", "--variable", "--trace", "--trace-ascii",
+            "--stderr", "--netrc-file", "--login-options", "--sasl-authzid", "-z", "--time-cond",
+            "-C", "--continue-at", "-Q", "--quote",
         ]
 
         while index < tokens.count {
             let token = tokens[index]
             switch token {
-            case "-X", "--request": method = next()?.uppercased()
+            case "-X", "--request":
+                method = next()?.uppercased()
             case "-H", "--header":
-                if let header = next(), let colon = header.firstIndex(of: ":") {
-                    let name = header[..<colon].trimmingCharacters(in: .whitespaces)
-                    let value = header[header.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    if !name.isEmpty { headers.append((name, value)) }
-                }
-            case "-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode":
+                if let header = next() { addHeader(header) }
+            case "-d", "--data", "--data-raw", "--data-binary", "--data-ascii":
                 if let value = next() { data.append(value) }
+            case "--data-urlencode":
+                if let value = next() { data.append(encodeDataURLEncode(value)) }
             case "--json":
                 if let value = next() {
                     data.append(value)
                     headers.append(("Content-Type", "application/json"))
                     headers.append(("Accept", "application/json"))
                 }
-            case "-b", "--cookie": if let value = next() { headers.append(("Cookie", value)) }
-            case "-A", "--user-agent": if let value = next() { headers.append(("User-Agent", value)) }
-            case "-e", "--referer": if let value = next() { headers.append(("Referer", value)) }
+            case "-b", "--cookie":
+                if let value = next() { headers.append(("Cookie", value)) }
+            case "-A", "--user-agent":
+                if let value = next() { headers.append(("User-Agent", value)) }
+            case "-e", "--referer":
+                if let value = next() { headers.append(("Referer", value)) }
             case "-u", "--user":
                 if let value = next() {
                     headers.append(("Authorization", "Basic " + Data(value.utf8).base64EncodedString()))
                 }
-            case "--url": url = next()
-            case "-I", "--head": method = "HEAD"
-            case "-G", "--get": asQuery = true
+            case "--url":
+                explicitURL = next()
+            case "-I", "--head":
+                method = "HEAD"
+            case "-G", "--get":
+                asQuery = true
             default:
                 if skipsValue.contains(token) {
                     index += 1
+                } else if token.hasPrefix("--"), let eq = token.firstIndex(of: "=") {
+                    let flag = String(token[..<eq])
+                    let value = String(token[token.index(after: eq)...])
+                    switch flag {
+                    case "--request": method = value.uppercased()
+                    case "--header": addHeader(value)
+                    case "--data", "--data-raw", "--data-binary", "--data-ascii": data.append(value)
+                    case "--data-urlencode": data.append(encodeDataURLEncode(value))
+                    case "--json":
+                        data.append(value)
+                        headers.append(("Content-Type", "application/json"))
+                        headers.append(("Accept", "application/json"))
+                    case "--cookie": headers.append(("Cookie", value))
+                    case "--user-agent": headers.append(("User-Agent", value))
+                    case "--referer": headers.append(("Referer", value))
+                    case "--user":
+                        headers.append(("Authorization", "Basic " + Data(value.utf8).base64EncodedString()))
+                    case "--url": explicitURL = value
+                    default: break
+                    }
                 } else if token.hasPrefix("-X"), token.count > 2 {
                     method = String(token.dropFirst(2)).uppercased()
-                } else if !token.hasPrefix("-"), url == nil {
-                    url = token
+                } else if !token.hasPrefix("-") {
+                    positional.append(token)
                 }
             }
             index += 1
         }
 
-        guard var target = url?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+        let selectedURL =
+            explicitURL
+            ?? positional.first(where: {
+                let lower = $0.lowercased()
+                return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+            })
+            ?? positional.first
+
+        guard var target = selectedURL?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
             return nil
         }
         if !target.contains("://") { target = "http://" + target }
@@ -132,7 +223,7 @@ enum CURL {
         }
         .map { "\($0.0): \($0.1)" }
         .joined(separator: "\n")
-        draft.body = ["GET", "HEAD"].contains(draft.method) ? "" : body
+        draft.body = draft.method == "HEAD" ? "" : body
         return draft
     }
 
@@ -148,6 +239,17 @@ enum CURL {
             if started { tokens.append(current) }
             current = ""
             started = false
+        }
+
+        func readHex(maxDigits: Int) -> UInt32? {
+            var count = 0
+            var value: UInt32 = 0
+            while count < maxDigits, let next = chars.first, let digit = next.hexDigitValue {
+                chars.removeFirst()
+                value = (value << 4) | UInt32(digit)
+                count += 1
+            }
+            return count > 0 ? value : nil
         }
 
         while let c = chars.popFirst() {
@@ -173,18 +275,105 @@ enum CURL {
             case "$" where chars.first == "'":
                 chars.removeFirst()
                 started = true
+                var pendingBytes: [UInt8] = []
+                func flushPendingBytes() {
+                    guard !pendingBytes.isEmpty else { return }
+                    if let decoded = String(bytes: pendingBytes, encoding: .utf8) {
+                        current.append(decoded)
+                    } else {
+                        for b in pendingBytes {
+                            current.append(Character(UnicodeScalar(b)))
+                        }
+                    }
+                    pendingBytes.removeAll(keepingCapacity: true)
+                }
                 while let q = chars.popFirst(), q != "'" {
                     guard q == "\\", let escaped = chars.popFirst() else {
+                        flushPendingBytes()
                         current.append(q)
                         continue
                     }
                     switch escaped {
-                    case "n": current.append("\n")
-                    case "t": current.append("\t")
-                    case "r": current.append("\r")
-                    default: current.append(escaped)
+                    case "n":
+                        flushPendingBytes()
+                        current.append("\n")
+                    case "t":
+                        flushPendingBytes()
+                        current.append("\t")
+                    case "r":
+                        flushPendingBytes()
+                        current.append("\r")
+                    case "a":
+                        flushPendingBytes()
+                        current.append("\u{07}")
+                    case "b":
+                        flushPendingBytes()
+                        current.append("\u{08}")
+                    case "e", "E":
+                        flushPendingBytes()
+                        current.append("\u{1B}")
+                    case "f":
+                        flushPendingBytes()
+                        current.append("\u{0C}")
+                    case "v":
+                        flushPendingBytes()
+                        current.append("\u{0B}")
+                    case "\\", "'", "\"":
+                        flushPendingBytes()
+                        current.append(escaped)
+                    case "x":
+                        if let byteVal = readHex(maxDigits: 2) {
+                            pendingBytes.append(UInt8(truncatingIfNeeded: byteVal))
+                        } else {
+                            flushPendingBytes()
+                            current.append("x")
+                        }
+                    case "u":
+                        flushPendingBytes()
+                        if let code = readHex(maxDigits: 4) {
+                            if (0xD800...0xDBFF).contains(code),
+                                chars.count >= 6,
+                                chars[chars.startIndex] == "\\",
+                                chars[chars.index(after: chars.startIndex)] == "u"
+                            {
+                                let saved = chars
+                                chars.removeFirst(2)
+                                if let low = readHex(maxDigits: 4), (0xDC00...0xDFFF).contains(low),
+                                    let scalar = UnicodeScalar(0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00))
+                                {
+                                    current.append(Character(scalar))
+                                    continue
+                                }
+                                chars = saved
+                            }
+                            if let scalar = UnicodeScalar(code) {
+                                current.append(Character(scalar))
+                            }
+                        } else {
+                            current.append("u")
+                        }
+                    case "U":
+                        flushPendingBytes()
+                        if let code = readHex(maxDigits: 8), let scalar = UnicodeScalar(code) {
+                            current.append(Character(scalar))
+                        } else {
+                            current.append("U")
+                        }
+                    case "0"..."7":
+                        var octalValue = UInt32(escaped.asciiValue! - UInt8(ascii: "0"))
+                        var digits = 1
+                        while digits < 3, let next = chars.first, ("0"..."7").contains(next) {
+                            chars.removeFirst()
+                            octalValue = (octalValue << 3) | UInt32(next.asciiValue! - UInt8(ascii: "0"))
+                            digits += 1
+                        }
+                        pendingBytes.append(UInt8(truncatingIfNeeded: octalValue))
+                    default:
+                        flushPendingBytes()
+                        current.append(escaped)
                     }
                 }
+                flushPendingBytes()
             case "^" where chars.first?.isNewline == true:
                 chars.removeFirst()  // Windows cmd continuation.
             default:

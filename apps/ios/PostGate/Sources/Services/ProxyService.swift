@@ -41,6 +41,14 @@ enum HTTPFields {
         return url
     }
 
+    static func isValidToken(_ text: String) -> Bool {
+        !text.isEmpty
+            && text.utf8.allSatisfy { byte in
+                (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+                    || "!#$%&'*+-.^_\u{60}|~".utf8.contains(byte)
+            }
+    }
+
     static func headers(_ text: String) throws -> [String: String] {
         guard text.utf8.count <= 65536 else { throw InputError("Headers are limited to 64 KB.") }
         var names = Set<String>()
@@ -50,11 +58,7 @@ enum HTTPFields {
             guard pair.count == 2 else { throw InputError("Use one Name: Value pair per line.") }
             let key = pair[0].trimmingCharacters(in: .whitespaces)
             let value = pair[1].trimmingCharacters(in: .whitespaces)
-            guard !key.isEmpty,
-                key.utf8.allSatisfy({ byte in
-                    (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
-                        || "!#$%&'*+-.^_\u{60}|~".utf8.contains(byte)
-                }), value.rangeOfCharacter(from: .controlCharacters) == nil
+            guard isValidToken(key), value.rangeOfCharacter(from: .controlCharacters) == nil
             else {
                 throw InputError("Check the header names and values.")
             }
@@ -208,7 +212,7 @@ enum ProxyService {
             duration: Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18,
             requestSize: Int64(request.httpBody?.count ?? 0), responseSize: Int64(body.count),
             processName: mock == nil ? "Replay" : "Mock",
-            protocolVersion: mock == nil ? request.url?.scheme?.uppercased() ?? "HTTP" : "Local",
+            protocolVersion: "HTTP/1.1",
             isIntercepted: reviewed
         )
         capture.requestHeaders = HTTPFields.redacted(request.allHTTPHeaderFields ?? [:])

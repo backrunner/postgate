@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -31,23 +32,55 @@ struct MockFile: Codable, Sendable {
 }
 
 extension ReplayDraft {
+    private static func isValidIPv6Literal(_ literal: String) -> Bool {
+        var addr = in6_addr()
+        return !literal.utf8.contains(0) && literal.withCString { inet_pton(AF_INET6, $0, &addr) == 1 }
+    }
+
     static func destination(_ host: String) throws -> URLComponents {
-        guard !host.isEmpty, !host.hasSuffix(":"),
-            host.utf8.allSatisfy({
+        guard !host.isEmpty else {
+            throw InputError("Enter a host and optional port, such as staging.example.com:8443.")
+        }
+        // Allow bare IPv6 literals like "::1" as well as bracketed "[::1]:8080"
+        let normalizedHost: String
+        if !host.contains("[") && !host.contains("]") && isValidIPv6Literal(host) {
+            normalizedHost = "[\(host)]"
+        } else {
+            guard !host.hasSuffix(":") else {
+                throw InputError("Enter a host and optional port, such as staging.example.com:8443.")
+            }
+            normalizedHost = host
+        }
+        if normalizedHost.hasPrefix("[") {
+            guard let closeBracket = normalizedHost.firstIndex(of: "]") else {
+                throw InputError("Enter a host and optional port, such as staging.example.com:8443.")
+            }
+            let inner = String(normalizedHost[normalizedHost.index(after: normalizedHost.startIndex)..<closeBracket])
+            guard isValidIPv6Literal(inner) else {
+                throw InputError("Enter a valid IPv6 literal, such as [::1]:8080.")
+            }
+        }
+        guard
+            normalizedHost.utf8.allSatisfy({
                 (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || ".-:[]".utf8.contains($0)
             }),
-            let parts = URLComponents(string: "https://" + host, encodingInvalidCharacters: false),
+            let parts = URLComponents(string: "https://" + normalizedHost, encodingInvalidCharacters: false),
             let name = parts.host, !name.isEmpty, (1...65535).contains(parts.port ?? 443),
-            !name.hasPrefix("."), !name.contains("..")
+            !name.hasPrefix("."), (normalizedHost.hasPrefix("[") || !name.contains(".."))
         else { throw InputError("Enter a host and optional port, such as staging.example.com:8443.") }
         return parts
     }
 
     func changingHost(to host: String) throws -> Self {
         let target = try Self.destination(host)
-        guard var parts = URLComponents(url: try HTTPFields.url(url), resolvingAgainstBaseURL: false)
+        guard var parts = URLComponents(url: try HTTPFields.url(url), resolvingAgainstBaseURL: false),
+            let targetHost = target.host
         else { throw InputError("Check the request URL.") }
-        parts.host = target.host
+        let formattedHost =
+            (targetHost.contains(":") && !targetHost.hasPrefix("["))
+            ? "[\(targetHost)]"
+            : targetHost
+        parts.percentEncodedHost = formattedHost
         parts.port = target.port
         var draft = self
         draft.url = try HTTPFields.url(parts.string ?? "").absoluteString

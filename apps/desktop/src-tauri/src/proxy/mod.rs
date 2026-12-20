@@ -410,12 +410,14 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
             });
             // Warmup 5 requests
             for _ in 0..5 {
+                sender.ready().await.unwrap();
                 let req = Request::get(url).body(Full::new(Bytes::new())).unwrap();
                 let resp = sender.send_request(req).await.unwrap();
                 let _ = resp.into_body().collect().await.unwrap();
             }
             let mut latencies = Vec::with_capacity(iters);
             for _ in 0..iters {
+                sender.ready().await.unwrap();
                 let t0 = Instant::now();
                 let req = Request::get(url).body(Full::new(Bytes::new())).unwrap();
                 let resp = sender.send_request(req).await.unwrap();
@@ -437,12 +439,14 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
                 let _ = conn.await;
             });
             for _ in 0..5 {
+                sender.ready().await.unwrap();
                 let req = Request::get("/fast").body(Full::new(Bytes::new())).unwrap();
                 let resp = sender.send_request(req).await.unwrap();
                 let _ = resp.into_body().collect().await.unwrap();
             }
             let mut direct = Vec::with_capacity(200);
             for _ in 0..200 {
+                sender.ready().await.unwrap();
                 let t0 = Instant::now();
                 let req = Request::get("/fast").body(Full::new(Bytes::new())).unwrap();
                 let resp = sender.send_request(req).await.unwrap();
@@ -522,6 +526,7 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
             });
             let mut ttfb_us = Vec::with_capacity(5);
             for _ in 0..5 {
+                sender.ready().await.unwrap();
                 let t0 = Instant::now();
                 let req = Request::get(&trickle_url)
                     .body(Full::new(Bytes::new()))
@@ -630,7 +635,7 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
                             >(4);
                             tokio::spawn(async move {
                                 let _ = tx.send(Ok(Frame::data(Bytes::from(vec![b'x'; 512])))).await;
-                                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
                                 let _ = tx.send(Ok(Frame::data(Bytes::from(vec![b'y'; 512])))).await;
                             });
                             let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -712,7 +717,7 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
             inline_values: HashMap::new(),
         });
 
-        // 1. Binary trickle under `debug://` must stream first byte in < 40ms (not 80ms!)
+        // 1. Binary trickle under `debug://` must stream first byte in < 80ms (not 120ms!)
         let stream = TcpStream::connect(format!("127.0.0.1:{proxy_port}"))
             .await
             .unwrap();
@@ -724,6 +729,7 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
             let _ = conn.await;
         });
 
+        sender.ready().await.unwrap();
         let t0 = Instant::now();
         let req = Request::get(format!("http://{up_addr}/trickle.bin"))
             .body(Full::new(Bytes::new()))
@@ -733,7 +739,7 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
         let ttfb = t0.elapsed();
         assert_eq!(first_frame.into_data().unwrap().len(), 512);
         assert!(
-            ttfb.as_millis() < 40,
+            ttfb.as_millis() < 80,
             "Binary response under debug:// should stream immediately without buffering, got {:?}",
             ttfb
         );
@@ -741,6 +747,7 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
         assert_eq!(rest.len(), 512);
 
         // 2. HTML page under same `debug://` rule MUST still receive injected debug script!
+        sender.ready().await.unwrap();
         let req = Request::get(format!("http://{up_addr}/page.html"))
             .body(Full::new(Bytes::new()))
             .unwrap();
@@ -753,12 +760,19 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
         );
 
         // Wait briefly for async capture worker to record completed entries with real timing
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        let captured = app_state
-            .capture_index
-            .matching(&crate::capture_index::CaptureIndexQuery::default());
+        let mut has_timing = false;
+        for _ in 0..25 {
+            let captured = app_state
+                .capture_index
+                .matching(&crate::capture_index::CaptureIndexQuery::default());
+            if captured.iter().any(|c| c.timing.is_some()) {
+                has_timing = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
         assert!(
-            captured.iter().any(|c| c.timing.is_some()),
+            has_timing,
             "Completed captures must include real per-phase RequestTiming"
         );
 

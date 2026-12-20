@@ -1,5 +1,6 @@
 //! Plugin management Tauri commands
 
+use crate::api::PostGateApi;
 use crate::error::{PostGateError, Result};
 use crate::plugin::{plugin_identity, PluginInfo, PluginPanel, PluginState};
 use crate::state::AppState;
@@ -12,15 +13,15 @@ use uuid::Uuid;
 /// Get list of all discovered plugins
 #[tauri::command]
 pub async fn get_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginInfo>> {
-    let manager = state.plugin_manager.read().await;
-    Ok(manager.get_plugins())
+    PostGateApi::new(Arc::clone(&state)).list_plugins().await
 }
 
 /// Discover plugins in the plugins directory
 #[tauri::command]
 pub async fn discover_plugins(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginInfo>> {
-    let manager = state.plugin_manager.read().await;
-    manager.discover_plugins().await
+    PostGateApi::new(Arc::clone(&state))
+        .discover_plugins()
+        .await
 }
 
 /// Load a plugin
@@ -30,8 +31,7 @@ pub async fn load_plugin(
     plugin_id: String,
     config: Option<HashMap<String, String>>,
 ) -> Result<()> {
-    let manager = state.plugin_manager.read().await;
-    manager
+    PostGateApi::new(Arc::clone(&state))
         .load_plugin(&plugin_id, config.unwrap_or_default())
         .await
 }
@@ -39,8 +39,9 @@ pub async fn load_plugin(
 /// Unload a plugin
 #[tauri::command]
 pub async fn unload_plugin(state: State<'_, Arc<AppState>>, plugin_id: String) -> Result<()> {
-    let manager = state.plugin_manager.read().await;
-    manager.unload_plugin(&plugin_id).await
+    PostGateApi::new(Arc::clone(&state))
+        .unload_plugin(&plugin_id)
+        .await
 }
 
 /// Enable or disable a plugin
@@ -50,8 +51,9 @@ pub async fn toggle_plugin(
     plugin_id: String,
     enabled: bool,
 ) -> Result<()> {
-    let manager = state.plugin_manager.read().await;
-    manager.set_plugin_enabled(&plugin_id, enabled).await
+    PostGateApi::new(Arc::clone(&state))
+        .toggle_plugin(&plugin_id, enabled)
+        .await
 }
 
 /// Get a specific plugin's info
@@ -60,27 +62,38 @@ pub async fn get_plugin(
     state: State<'_, Arc<AppState>>,
     plugin_id: String,
 ) -> Result<Option<PluginInfo>> {
-    let manager = state.plugin_manager.read().await;
-    Ok(manager.get_plugin(&plugin_id))
+    PostGateApi::new(Arc::clone(&state))
+        .get_plugin(&plugin_id)
+        .await
 }
 
 /// Get all registered UI panels from plugins
 #[tauri::command]
 pub async fn get_plugin_panels(state: State<'_, Arc<AppState>>) -> Result<Vec<PluginPanel>> {
-    let manager = state.plugin_manager.read().await;
-    Ok(manager.get_panels())
+    PostGateApi::new(Arc::clone(&state))
+        .get_plugin_panels()
+        .await
 }
 
 /// Get the plugins directory path
 #[tauri::command]
 pub async fn get_plugins_dir(state: State<'_, Arc<AppState>>) -> Result<String> {
-    Ok(state.plugins_dir.to_string_lossy().to_string())
+    Ok(PostGateApi::new(Arc::clone(&state)).get_plugins_dir())
 }
 
 /// Install a plugin from npm registry
 #[tauri::command]
 pub async fn install_plugin_from_npm(
     state: State<'_, Arc<AppState>>,
+    package_name: String,
+) -> Result<PluginInfo> {
+    PostGateApi::new(Arc::clone(&state))
+        .install_plugin_from_npm(package_name)
+        .await
+}
+
+pub(crate) async fn install_plugin_from_npm_core(
+    state: &Arc<AppState>,
     package_name: String,
 ) -> Result<PluginInfo> {
     let (requested_plugin_id, _) = plugin_identity(&package_name)?;
@@ -143,21 +156,13 @@ pub async fn install_plugin_from_npm(
         .await
         .map_err(|e| PostGateError::Plugin(format!("Failed to create extract dir: {}", e)))?;
 
-    // Decompress and extract in a blocking task
+    // Decompress and extract safely in a blocking task (rejecting symlinks,
+    // hardlinks, and path-traversal entries BEFORE writing anything to disk).
     let tgz_path_clone = tgz_path.clone();
     let extract_dir_clone = extract_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::open(&tgz_path_clone)
-            .map_err(|e| PostGateError::Plugin(format!("Failed to open .tgz: {}", e)))?;
-        let decoder = flate2::read::GzDecoder::new(file);
-        let mut archive = tar::Archive::new(decoder);
-        archive
-            .unpack(&extract_dir_clone)
-            .map_err(|e| PostGateError::Plugin(format!("Failed to extract .tgz: {}", e)))?;
-        Ok::<(), PostGateError>(())
-    })
-    .await
-    .map_err(|e| PostGateError::Plugin(format!("Extract task failed: {}", e)))??;
+    tokio::task::spawn_blocking(move || extract_tgz_without_links(&tgz_path_clone, &extract_dir_clone))
+        .await
+        .map_err(|e| PostGateError::Plugin(format!("Extract task failed: {}", e)))??;
 
     // Find the extracted package directory (usually "package/")
     let package_dir = extract_dir.join("package");
@@ -187,12 +192,12 @@ pub async fn install_plugin_from_npm(
     validate_plugin_package(&package_dir, actual_name).await?;
 
     let target_dir = plugins_dir.join(&target_dir_name);
-    let previous_state = suspend_existing_plugin(state.inner(), &plugin_id).await?;
+    let previous_state = suspend_existing_plugin(state, &plugin_id).await?;
 
     let transaction = match install_plugin_directory(&package_dir, &target_dir).await {
         Ok(transaction) => transaction,
         Err(error) => {
-            if let Err(restore_error) = restore_plugin_state(state.inner(), previous_state).await {
+            if let Err(restore_error) = restore_plugin_state(state, previous_state).await {
                 tracing::error!(
                     "Failed to restore plugin after install error: {}",
                     restore_error
@@ -209,7 +214,7 @@ pub async fn install_plugin_from_npm(
             Ok(plugins) => plugins,
             Err(error) => {
                 drop(manager);
-                rollback_plugin_install(state.inner(), transaction, previous_state).await?;
+                rollback_plugin_install(state, transaction, previous_state).await?;
                 return Err(error);
             }
         }
@@ -218,14 +223,14 @@ pub async fn install_plugin_from_npm(
     let installed = match plugins.into_iter().find(|p| p.name == actual_name) {
         Some(plugin) => plugin,
         None => {
-            rollback_plugin_install(state.inner(), transaction, previous_state).await?;
+            rollback_plugin_install(state, transaction, previous_state).await?;
             return Err(PostGateError::Plugin(
                 "Plugin installed but not found after discovery".into(),
             ));
         }
     };
-    if let Err(error) = restore_plugin_state(state.inner(), previous_state.clone()).await {
-        rollback_plugin_install(state.inner(), transaction, previous_state).await?;
+    if let Err(error) = restore_plugin_state(state, previous_state.clone()).await {
+        rollback_plugin_install(state, transaction, previous_state).await?;
         return Err(error);
     }
     transaction.commit().await;
@@ -243,6 +248,15 @@ pub async fn install_plugin_from_path(
     state: State<'_, Arc<AppState>>,
     source_path: String,
 ) -> Result<PluginInfo> {
+    PostGateApi::new(Arc::clone(&state))
+        .install_plugin_from_path(source_path)
+        .await
+}
+
+pub(crate) async fn install_plugin_from_path_core(
+    state: &Arc<AppState>,
+    source_path: String,
+) -> Result<PluginInfo> {
     let source = std::path::PathBuf::from(&source_path);
 
     // Validate source path
@@ -253,8 +267,16 @@ pub async fn install_plugin_from_path(
         )));
     }
 
-    // Read and validate package.json
+    // Read and validate package.json (rejecting symlinks before reading)
     let package_json_path = source.join("package.json");
+    let pkg_meta = tokio::fs::symlink_metadata(&package_json_path)
+        .await
+        .map_err(|e| PostGateError::Plugin(format!("Failed to inspect package.json: {}", e)))?;
+    if pkg_meta.file_type().is_symlink() || !pkg_meta.is_file() {
+        return Err(PostGateError::Plugin(
+            "Plugin package.json must be a regular non-symlink file".into(),
+        ));
+    }
     let package_json_content = tokio::fs::read_to_string(&package_json_path)
         .await
         .map_err(|e| PostGateError::Plugin(format!("Failed to read package.json: {}", e)))?;
@@ -295,12 +317,12 @@ pub async fn install_plugin_from_path(
         }
     }
 
-    let previous_state = suspend_existing_plugin(state.inner(), &plugin_id).await?;
+    let previous_state = suspend_existing_plugin(state, &plugin_id).await?;
 
     let transaction = match install_plugin_directory(&source, &target_dir).await {
         Ok(transaction) => transaction,
         Err(error) => {
-            if let Err(restore_error) = restore_plugin_state(state.inner(), previous_state).await {
+            if let Err(restore_error) = restore_plugin_state(state, previous_state).await {
                 tracing::error!(
                     "Failed to restore plugin after install error: {}",
                     restore_error
@@ -317,7 +339,7 @@ pub async fn install_plugin_from_path(
             Ok(plugins) => plugins,
             Err(error) => {
                 drop(manager);
-                rollback_plugin_install(state.inner(), transaction, previous_state).await?;
+                rollback_plugin_install(state, transaction, previous_state).await?;
                 return Err(error);
             }
         }
@@ -326,14 +348,14 @@ pub async fn install_plugin_from_path(
     let installed = match plugins.into_iter().find(|p| p.name == package_name) {
         Some(plugin) => plugin,
         None => {
-            rollback_plugin_install(state.inner(), transaction, previous_state).await?;
+            rollback_plugin_install(state, transaction, previous_state).await?;
             return Err(PostGateError::Plugin(
                 "Plugin copied but not found after discovery".into(),
             ));
         }
     };
-    if let Err(error) = restore_plugin_state(state.inner(), previous_state.clone()).await {
-        rollback_plugin_install(state.inner(), transaction, previous_state).await?;
+    if let Err(error) = restore_plugin_state(state, previous_state.clone()).await {
+        rollback_plugin_install(state, transaction, previous_state).await?;
         return Err(error);
     }
     transaction.commit().await;
@@ -357,6 +379,12 @@ pub async fn install_plugin(
 /// Uninstall a plugin (remove from plugins directory)
 #[tauri::command]
 pub async fn uninstall_plugin(state: State<'_, Arc<AppState>>, plugin_id: String) -> Result<()> {
+    PostGateApi::new(Arc::clone(&state))
+        .uninstall_plugin(plugin_id)
+        .await
+}
+
+pub(crate) async fn uninstall_plugin_core(state: &Arc<AppState>, plugin_id: String) -> Result<()> {
     // Get plugin info to find the path
     let plugin_path = {
         let manager = state.plugin_manager.read().await;
@@ -395,6 +423,71 @@ pub async fn uninstall_plugin(state: State<'_, Arc<AppState>>, plugin_id: String
     Ok(())
 }
 
+fn extract_tgz_without_links(tgz_path: &Path, extract_dir: &Path) -> Result<()> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(tgz_path)
+        .map_err(|e| PostGateError::Plugin(format!("Failed to open .tgz: {}", e)))?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut archive = tar::Archive::new(decoder);
+    let entries = archive
+        .entries()
+        .map_err(|e| PostGateError::Plugin(format!("Failed to read .tgz entries: {}", e)))?;
+
+    for entry_res in entries {
+        let mut entry = entry_res
+            .map_err(|e| PostGateError::Plugin(format!("Corrupt .tgz entry: {}", e)))?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() || entry_type.is_hard_link() {
+            return Err(PostGateError::Plugin(
+                "Plugin archives cannot contain symlinks or hardlinks".into(),
+            ));
+        }
+        if matches!(
+            entry_type,
+            tar::EntryType::XGlobalHeader | tar::EntryType::XHeader
+        ) {
+            continue;
+        }
+        let rel_path = entry
+            .path()
+            .map_err(|e| PostGateError::Plugin(format!("Invalid .tgz entry path: {}", e)))?
+            .into_owned();
+        let mut dest = extract_dir.to_path_buf();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::Normal(seg) => dest.push(seg),
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err(PostGateError::Plugin(format!(
+                        "Unsafe path in plugin archive: {}",
+                        rel_path.display()
+                    )));
+                }
+            }
+        }
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&dest).map_err(|e| {
+                PostGateError::Plugin(format!("Failed to create extracted dir: {}", e))
+            })?;
+        } else if entry_type.is_file() {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    PostGateError::Plugin(format!("Failed to create parent dir: {}", e))
+                })?;
+            }
+            let mut out = std::fs::File::create(&dest).map_err(|e| {
+                PostGateError::Plugin(format!("Failed to create extracted file: {}", e))
+            })?;
+            let mut limited = (&mut entry).take(32 * 1024 * 1024);
+            std::io::copy(&mut limited, &mut out).map_err(|e| {
+                PostGateError::Plugin(format!("Failed to write extracted file: {}", e))
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Copy a directory recursively
 async fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     tokio::fs::create_dir_all(dst).await?;
@@ -429,6 +522,16 @@ async fn validate_plugin_package(source: &Path, expected_name: &str) -> Result<(
         PostGateError::Plugin(format!("Failed to resolve plugin package: {error}"))
     })?;
     let package_json_path = source.join("package.json");
+    let pkg_meta = tokio::fs::symlink_metadata(&package_json_path)
+        .await
+        .map_err(|error| {
+            PostGateError::Plugin(format!("Failed to inspect package.json: {error}"))
+        })?;
+    if pkg_meta.file_type().is_symlink() || !pkg_meta.is_file() {
+        return Err(PostGateError::Plugin(
+            "Plugin package.json must be a regular non-symlink file".into(),
+        ));
+    }
     let package_json = tokio::fs::read_to_string(&package_json_path)
         .await
         .map_err(|error| PostGateError::Plugin(format!("Failed to read package.json: {error}")))?;

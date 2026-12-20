@@ -1,5 +1,5 @@
-use crate::error::{PostGateError, Result};
-use crate::mcp::auth::validate_scopes;
+use crate::api::PostGateApi;
+use crate::error::Result;
 use crate::mcp::manager;
 use crate::mcp::{
     CreateMcpClientInput, CreatedMcpClient, McpAuditEvent, McpClient, McpClientConfig, McpStatus,
@@ -18,7 +18,7 @@ pub struct StartMcpServerInput {
 
 #[tauri::command]
 pub async fn get_mcp_status(state: State<'_, Arc<AppState>>) -> Result<McpStatus> {
-    manager::status(&state, None).await
+    PostGateApi::new(Arc::clone(&state)).mcp_status().await
 }
 
 #[tauri::command]
@@ -30,12 +30,17 @@ pub async fn start_mcp_server(
         port: None,
         allowed_origins: None,
     });
-    manager::start_server(Arc::clone(&state), input.port, input.allowed_origins).await
+    let status =
+        manager::start_server(Arc::clone(&state), input.port, input.allowed_origins).await?;
+    state.emit_ui("mcp:changed", ());
+    Ok(status)
 }
 
 #[tauri::command]
 pub async fn stop_mcp_server(state: State<'_, Arc<AppState>>) -> Result<McpStatus> {
-    manager::stop_server(Arc::clone(&state), true).await
+    let status = manager::stop_server(Arc::clone(&state), true).await?;
+    state.emit_ui("mcp:changed", ());
+    Ok(status)
 }
 
 #[tauri::command]
@@ -43,19 +48,23 @@ pub async fn create_mcp_client(
     input: CreateMcpClientInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CreatedMcpClient> {
-    manager::create_client(&state, input).await
+    PostGateApi::new(Arc::clone(&state))
+        .create_mcp_client(input)
+        .await
 }
 
 #[tauri::command]
 pub async fn list_mcp_clients(state: State<'_, Arc<AppState>>) -> Result<Vec<McpClient>> {
-    let db = state.get_database().await?;
-    db.get_mcp_clients().await
+    PostGateApi::new(Arc::clone(&state))
+        .list_mcp_clients()
+        .await
 }
 
 #[tauri::command]
 pub async fn revoke_mcp_client(id: String, state: State<'_, Arc<AppState>>) -> Result<bool> {
-    let db = state.get_database().await?;
-    db.revoke_mcp_client(&id).await
+    PostGateApi::new(Arc::clone(&state))
+        .revoke_mcp_client(&id)
+        .await
 }
 
 #[tauri::command]
@@ -63,9 +72,9 @@ pub async fn rotate_mcp_client_token(
     id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CreatedMcpClient> {
-    manager::rotate_client_token(&state, &id)
-        .await?
-        .ok_or_else(|| PostGateError::NotFound(format!("MCP client '{}' not found", id)))
+    PostGateApi::new(Arc::clone(&state))
+        .rotate_mcp_client_token(&id)
+        .await
 }
 
 #[tauri::command]
@@ -74,14 +83,16 @@ pub async fn set_mcp_client_scopes(
     scopes: Vec<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool> {
-    let scopes = validate_scopes(scopes)?;
-    let db = state.get_database().await?;
-    db.update_mcp_client_scopes(&id, &scopes).await
+    PostGateApi::new(Arc::clone(&state))
+        .set_mcp_client_scopes(&id, scopes)
+        .await
 }
 
 #[tauri::command]
 pub async fn get_mcp_client_config(state: State<'_, Arc<AppState>>) -> Result<McpClientConfig> {
-    manager::client_config(&state).await
+    PostGateApi::new(Arc::clone(&state))
+        .get_mcp_client_config()
+        .await
 }
 
 #[tauri::command]
@@ -89,6 +100,7 @@ pub async fn list_mcp_audit_events(
     limit: Option<i32>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<McpAuditEvent>> {
-    let db = state.get_database().await?;
-    db.list_mcp_audit_events(limit.unwrap_or(100)).await
+    PostGateApi::new(Arc::clone(&state))
+        .list_mcp_audit_events(limit)
+        .await
 }

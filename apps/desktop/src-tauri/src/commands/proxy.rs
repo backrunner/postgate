@@ -1,9 +1,13 @@
+use crate::api::PostGateApi;
 use crate::error::Result;
-use crate::proxy::{ProxyConfig, ProxyServer, ProxyStatus};
+use crate::proxy::{
+    decompress_body_bounded, ProxyConfig, ProxyStatus, MAX_DECOMPRESSED_BODY_SIZE,
+};
 use crate::state::{redact_headers, AppState};
 use crate::storage::{PaginatedResult, StoredCapturedRequest};
+use bytes::Bytes;
 use serde::Serialize;
-use std::net::{IpAddr, UdpSocket};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::State;
 
@@ -21,78 +25,13 @@ pub async fn start_proxy(
     state: State<'_, Arc<AppState>>,
 ) -> Result<ProxyStatusResponse> {
     tracing::info!("Starting proxy with config: {:?}", config);
-    config.validate()?;
-
-    // Ensure rules are loaded from database before starting proxy
-    // (Rules page may not have been visited yet)
-    if state.rule_engine.get_all_groups().is_empty() {
-        if let Ok(db) = state.get_database().await {
-            match db.get_rule_groups().await {
-                Ok(groups) => {
-                    tracing::info!("Pre-loading {} rule groups from database", groups.len());
-                    for group in &groups {
-                        state.rule_engine.upsert_group(group.clone());
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Failed to pre-load rules from database: {}", e);
-                }
-            }
-        }
-    }
-
-    // The proxy can start before the Rules or DevTools pages are ever opened.
-    // Start the debug server from backend state so an active debug:// rule is
-    // functional from the first matching response, not only after navigation.
-    if state.rule_engine.has_active_debug_rules() {
-        let debug_status = state
-            .get_debug_status()
-            .await
-            .map_err(crate::error::PostGateError::InvalidState)?;
-        if !debug_status.is_running {
-            state
-                .start_debug_server(config.debug_port)
-                .await
-                .map_err(crate::error::PostGateError::InvalidState)?;
-        }
-    }
-
-    // Check if proxy is already running (guard against concurrent starts)
-    {
-        let proxy_guard = state.proxy.read();
-        if let Some(ref proxy) = *proxy_guard {
-            if proxy.status() == ProxyStatus::Running {
-                return Ok(ProxyStatusResponse {
-                    status: ProxyStatus::Running,
-                    port: proxy.config().port,
-                    error: None,
-                });
-            }
-        }
-    }
-
-    // Get or create CA
-    let ca = state.get_or_init_ca()?;
-
-    // Create proxy server with new API
-    let mut proxy = ProxyServer::new(
-        config.clone(),
-        ca,
-        state.rule_engine.clone(),
-        state.body_storage.clone(),
-        Arc::clone(&state),
-    );
-
-    // Start the proxy
-    proxy.start().await?;
-
-    // Store the proxy
-    *state.proxy.write() = Some(proxy);
-
+    let view = PostGateApi::new(Arc::clone(&state))
+        .start_proxy(config)
+        .await?;
     Ok(ProxyStatusResponse {
-        status: ProxyStatus::Running,
-        port: config.port,
-        error: None,
+        status: view.status,
+        port: view.port,
+        error: view.error,
     })
 }
 
@@ -100,46 +39,95 @@ pub async fn start_proxy(
 #[tauri::command]
 pub async fn stop_proxy(state: State<'_, Arc<AppState>>) -> Result<ProxyStatusResponse> {
     tracing::info!("Stopping proxy");
-
-    // Take the proxy out of the lock to avoid holding the guard across await
-    let proxy = {
-        let mut proxy_guard = state.proxy.write();
-        proxy_guard.take()
-    };
-
-    // Stop the proxy if it exists
-    if let Some(mut proxy) = proxy {
-        proxy.stop().await?;
-    }
-
-    // Clear body storage
-    state.body_storage.clear().await;
-
+    let view = PostGateApi::new(Arc::clone(&state)).stop_proxy().await?;
     Ok(ProxyStatusResponse {
-        status: ProxyStatus::Stopped,
-        port: 0,
-        error: None,
+        status: view.status,
+        port: view.port,
+        error: view.error,
     })
 }
 
 /// Get the current proxy status
 #[tauri::command]
 pub async fn get_proxy_status(state: State<'_, Arc<AppState>>) -> Result<ProxyStatusResponse> {
-    let proxy_guard = state.proxy.read();
+    let view = PostGateApi::new(Arc::clone(&state)).proxy_status().await?;
+    Ok(ProxyStatusResponse {
+        status: view.status,
+        port: view.port,
+        error: view.error,
+    })
+}
 
-    if let Some(ref proxy) = *proxy_guard {
-        Ok(ProxyStatusResponse {
-            status: proxy.status(),
-            port: proxy.config().port,
-            error: None,
-        })
-    } else {
-        Ok(ProxyStatusResponse {
-            status: ProxyStatus::Stopped,
-            port: 0,
-            error: None,
-        })
+async fn lookup_content_encoding(
+    state: &AppState,
+    id: &str,
+    is_request: bool,
+) -> Option<String> {
+    let find_ce = |hdrs: &HashMap<String, String>| {
+        hdrs.iter()
+            .find_map(|(k, v)| k.eq_ignore_ascii_case("content-encoding").then(|| v.clone()))
+    };
+    if let Some(meta) = state.capture_index.get(id) {
+        let hdrs = if is_request {
+            meta.request_headers.as_ref()
+        } else {
+            meta.response_headers.as_ref()
+        };
+        if let Some(ce) = hdrs.and_then(find_ce) {
+            return Some(ce);
+        }
     }
+    if let Ok(storage) = state.get_captured_storage().await {
+        if let Ok(Some(stored)) = storage.get_request(id).await {
+            let hdrs = if is_request {
+                stored.request_headers.as_ref()
+            } else {
+                stored.response_headers.as_ref()
+            };
+            if let Some(ce) = hdrs.and_then(find_ce) {
+                return Some(ce);
+            }
+        }
+    }
+    None
+}
+
+async fn maybe_decode_capture_body(
+    state: &AppState,
+    id: &str,
+    bytes: &Bytes,
+    is_request: bool,
+) -> Vec<u8> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let ce = lookup_content_encoding(state, id, is_request).await;
+    decompress_body_bounded(bytes, ce.as_deref(), MAX_DECOMPRESSED_BODY_SIZE)
+        .map(|b| b.to_vec())
+        .unwrap_or_else(|| bytes.to_vec())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnredactedCaptureHeaders {
+    pub request_headers: Option<HashMap<String, String>>,
+    pub response_headers: Option<HashMap<String, String>>,
+}
+
+/// Retrieve unredacted live headers for an in-memory capture when the user
+/// explicitly reveals sensitive values, inspects Cookies, or copies as cURL/fetch.
+#[tauri::command]
+pub async fn get_capture_unredacted_headers(
+    id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<UnredactedCaptureHeaders>> {
+    Ok(state
+        .capture_index
+        .get(&id)
+        .map(|meta| UnredactedCaptureHeaders {
+            request_headers: meta.request_headers,
+            response_headers: meta.response_headers,
+        }))
 }
 
 /// Get request body by ID
@@ -149,11 +137,10 @@ pub async fn get_request_body(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<Vec<u8>>> {
     if let Some(body) = state.body_storage.get_request_body(&id).await {
-        return Ok(Some(body.data.to_vec()));
+        return Ok(Some(
+            maybe_decode_capture_body(&state, &id, &body.data, true).await,
+        ));
     }
-    // 0-byte bodies are intentionally omitted from `BodyStorage`; return an
-    // empty Vec directly when `capture_index` confirms the request had 0 bytes
-    // so the UI does not issue a redundant fallback SQLite query on every GET.
     if let Some(meta) = state.capture_index.get(&id) {
         if meta.request_size == 0 && (meta.response_status.is_some() || meta.error.is_some()) {
             return Ok(Some(Vec::new()));
@@ -169,7 +156,9 @@ pub async fn get_response_body(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<Vec<u8>>> {
     if let Some(body) = state.body_storage.get_response_body(&id).await {
-        return Ok(Some(body.data.to_vec()));
+        return Ok(Some(
+            maybe_decode_capture_body(&state, &id, &body.data, false).await,
+        ));
     }
     if let Some(meta) = state.capture_index.get(&id) {
         if meta.response_size == Some(0) {
@@ -179,10 +168,12 @@ pub async fn get_response_body(
     Ok(None)
 }
 
-/// Clear all captured data
+/// Clear all captured data in memory
 #[tauri::command]
 pub async fn clear_captured_data(state: State<'_, Arc<AppState>>) -> Result<()> {
-    state.clear_captured_memory().await;
+    PostGateApi::new(Arc::clone(&state))
+        .clear_capture_memory()
+        .await;
     Ok(())
 }
 
@@ -213,8 +204,12 @@ pub async fn get_persisted_request_body(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<Vec<u8>>> {
     let storage = state.get_captured_storage().await?;
-    let body = storage.get_body(&id, true).await?;
-    Ok(body.map(|b| b.to_vec()))
+    let Some(body) = storage.get_body(&id, true).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        maybe_decode_capture_body(&state, &id, &body, true).await,
+    ))
 }
 
 /// Get persisted response body
@@ -224,15 +219,20 @@ pub async fn get_persisted_response_body(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Option<Vec<u8>>> {
     let storage = state.get_captured_storage().await?;
-    let body = storage.get_body(&id, false).await?;
-    Ok(body.map(|b| b.to_vec()))
+    let Some(body) = storage.get_body(&id, false).await? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        maybe_decode_capture_body(&state, &id, &body, false).await,
+    ))
 }
 
 /// Clear all captured history (both memory and persistent)
 #[tauri::command]
 pub async fn clear_captured_history(state: State<'_, Arc<AppState>>) -> Result<()> {
-    state.clear_captured_all().await?;
-    Ok(())
+    PostGateApi::new(Arc::clone(&state))
+        .clear_capture_history()
+        .await
 }
 
 /// Clear captured history before specified timestamp
@@ -241,69 +241,44 @@ pub async fn clear_captured_history_before(
     before_timestamp: i64,
     state: State<'_, Arc<AppState>>,
 ) -> Result<u64> {
-    let storage = state.get_captured_storage().await?;
-    storage.clear_before(before_timestamp).await
+    PostGateApi::new(Arc::clone(&state))
+        .clear_capture_history_before(before_timestamp)
+        .await
 }
 
 /// Set persistence enabled/disabled
 #[tauri::command]
 pub async fn set_persistence_enabled(enabled: bool, state: State<'_, Arc<AppState>>) -> Result<()> {
-    state.set_persistence_enabled(enabled);
+    PostGateApi::new(Arc::clone(&state)).set_persistence_enabled(enabled);
     Ok(())
 }
 
 /// Get persistence enabled status
 #[tauri::command]
 pub async fn get_persistence_enabled(state: State<'_, Arc<AppState>>) -> Result<bool> {
-    Ok(state.is_persistence_enabled())
+    Ok(PostGateApi::new(Arc::clone(&state)).get_persistence_enabled())
 }
 
 /// Get captured history count
 #[tauri::command]
 pub async fn get_captured_history_count(state: State<'_, Arc<AppState>>) -> Result<i64> {
-    let storage = state.get_captured_storage().await?;
-    storage.count().await
+    PostGateApi::new(Arc::clone(&state))
+        .get_captured_history_count()
+        .await
 }
 
 /// Get all local network addresses for proxy configuration
 #[tauri::command]
-pub async fn get_local_ip() -> Result<Vec<NetworkAddress>> {
-    let mut addresses: Vec<NetworkAddress> = Vec::new();
-
-    // Always include localhost first
-    addresses.push(NetworkAddress {
-        ip: "127.0.0.1".to_string(),
-        name: "Localhost".to_string(),
-        is_default: false,
-    });
-
-    // Find the default route IP
-    let default_ip = UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| {
-            s.connect("8.8.8.8:80")?;
-            s.local_addr()
+pub async fn get_local_ip(state: State<'_, Arc<AppState>>) -> Result<Vec<NetworkAddress>> {
+    Ok(PostGateApi::new(Arc::clone(&state))
+        .get_local_ips()
+        .into_iter()
+        .map(|addr| NetworkAddress {
+            ip: addr.ip,
+            name: addr.name,
+            is_default: addr.is_default,
         })
-        .ok()
-        .map(|a| a.ip());
-
-    // Get all network interfaces
-    if let Ok(ifaces) = if_addrs::get_if_addrs() {
-        for iface in ifaces {
-            let ip = iface.ip();
-            // Skip loopback and IPv6
-            if ip.is_loopback() || matches!(ip, IpAddr::V6(_)) {
-                continue;
-            }
-            let is_default = default_ip.as_ref() == Some(&ip);
-            addresses.push(NetworkAddress {
-                ip: ip.to_string(),
-                name: iface.name.clone(),
-                is_default,
-            });
-        }
-    }
-
-    Ok(addresses)
+        .collect())
 }
 
 #[derive(Debug, Serialize, Clone)]

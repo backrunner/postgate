@@ -9,24 +9,30 @@ use crate::plugin::PluginManager;
 use crate::proxy::{BodyStorage, ProxyServer};
 use crate::rules::RuleEngine;
 use crate::storage::{CapturedRequestStorage, Database};
+use crate::stream_index::StreamIndex;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex, OnceCell, Semaphore};
 
 /// Application-wide shared state
 pub struct AppState {
-    pub app_handle: AppHandle,
+    pub app_handle: Option<AppHandle>,
     pub ca: Arc<RwLock<Option<CertificateAuthority>>>,
     pub proxy: Arc<RwLock<Option<ProxyServer>>>,
+    /// Serializes `start_proxy` and `stop_proxy` across async `.await` points
+    /// so concurrent GUI/MCP calls cannot race and leak duplicate listeners.
+    pub proxy_lifecycle_lock: AsyncMutex<()>,
     pub rule_engine: Arc<RuleEngine>,
     pub request_tx: broadcast::Sender<CapturedRequestEvent>,
+    pub stream_broadcast_tx: broadcast::Sender<StreamMessageEvent>,
     pub body_storage: Arc<BodyStorage>,
     pub capture_index: Arc<CaptureIndex>,
+    pub stream_index: Arc<StreamIndex>,
     pub plugin_manager: tokio::sync::RwLock<PluginManager>,
     pub plugins_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -34,10 +40,14 @@ pub struct AppState {
     /// Populated lazily from SQLite on first access; kept in sync by the
     /// values commands.
     pub values_store: Arc<DashMap<String, String>>,
-    /// Whether `values_store` has been populated from the database yet.
-    values_loaded: AtomicBool,
+    /// Single-flight guard ensuring `values_store` is populated from SQLite
+    /// exactly once without concurrent clear/reload races.
+    values_loaded: OnceCell<()>,
     database: OnceCell<std::sync::Arc<Database>>,
     debug_server: tokio::sync::RwLock<Option<Arc<DebugServer>>>,
+    /// Lock-free mirror of the active debug server port (default 9229) so
+    /// HTML injection never acquires two async `RwLock`s on the hot path.
+    debug_port: AtomicU16,
     pub mcp_runtime: tokio::sync::RwLock<Option<McpRuntime>>,
     debug_session_manager: Arc<SessionManager>,
     // Captured request persistence
@@ -50,6 +60,10 @@ pub struct AppState {
     /// Serializes active persistence writes against `clear_all()` filesystem
     /// and SQLite cleanup.
     persist_clear_lock: AsyncMutex<()>,
+    /// Zero-lock background capture ingestion channel. Proxy request tasks
+    /// only `try_send` here so `CaptureIndex`, header redaction, broadcast,
+    /// persistence, and Tauri IPC never block the forwarding hot path.
+    capture_tx: OnceLock<mpsc::Sender<(u64, CapturedRequestEvent)>>,
     /// Async channel for offloading `app_handle.emit` off the proxy hot path.
     /// Populated on first use via `ensure_emit_worker`.
     emit_tx: OnceLock<mpsc::Sender<(u64, CapturedRequestEvent)>>,
@@ -77,13 +91,27 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(app_handle: AppHandle) -> crate::error::Result<Self> {
-        let (request_tx, _) = broadcast::channel(10000);
-
-        // Get app data directory
         let data_dir = app_handle
             .path()
             .app_data_dir()
             .map_err(|error| crate::error::PostGateError::Storage(error.to_string()))?;
+
+        Self::with_data_dir(Some(app_handle), data_dir)
+    }
+
+    /// Create a headless `AppState` backed by an explicit data directory
+    /// without requiring a live Tauri window/AppHandle (used by benchmarks,
+    /// integration tests, and headless runtimes).
+    pub fn new_headless(data_dir: PathBuf) -> crate::error::Result<Self> {
+        Self::with_data_dir(None, data_dir)
+    }
+
+    fn with_data_dir(
+        app_handle: Option<AppHandle>,
+        data_dir: PathBuf,
+    ) -> crate::error::Result<Self> {
+        let (request_tx, _) = broadcast::channel(10000);
+        let (stream_broadcast_tx, _) = broadcast::channel(4096);
 
         let plugins_dir = data_dir.join("plugins");
         let plugin_manager = PluginManager::new(plugins_dir.clone());
@@ -93,23 +121,28 @@ impl AppState {
             app_handle,
             ca: Arc::new(RwLock::new(None)),
             proxy: Arc::new(RwLock::new(None)),
+            proxy_lifecycle_lock: AsyncMutex::new(()),
             rule_engine: Arc::new(RuleEngine::new()),
             request_tx,
+            stream_broadcast_tx,
             body_storage: Arc::new(BodyStorage::default()),
             capture_index: Arc::new(CaptureIndex::default()),
+            stream_index: Arc::new(StreamIndex::default()),
             plugin_manager: tokio::sync::RwLock::new(plugin_manager),
             plugins_dir,
             data_dir,
             values_store: Arc::new(DashMap::new()),
-            values_loaded: AtomicBool::new(false),
+            values_loaded: OnceCell::new(),
             database: OnceCell::new(),
             debug_server: tokio::sync::RwLock::new(None),
+            debug_port: AtomicU16::new(9229),
             mcp_runtime: tokio::sync::RwLock::new(None),
             debug_session_manager,
             captured_storage: OnceCell::new(),
             persistence_enabled: AtomicBool::new(false),
             clear_generation: AtomicU64::new(0),
             persist_clear_lock: AsyncMutex::new(()),
+            capture_tx: OnceLock::new(),
             emit_tx: OnceLock::new(),
             persist_tx: OnceLock::new(),
             body_persist_sem: Arc::new(Semaphore::new(64)),
@@ -117,6 +150,15 @@ impl AppState {
             dropped_events: AtomicU64::new(0),
             last_drop_warn_ms: AtomicI64::new(0),
         })
+    }
+
+    /// Emit a UI synchronization event when attached to a Tauri desktop app.
+    pub fn emit_ui<S: serde::Serialize + Clone>(&self, event: &str, payload: S) {
+        if let Some(ref app_handle) = self.app_handle {
+            if let Err(error) = app_handle.emit(event, payload) {
+                tracing::warn!("Failed to emit UI event '{}': {}", event, error);
+            }
+        }
     }
 
     /// Get or initialize the database (single-flight via `OnceCell` so startup
@@ -135,19 +177,31 @@ impl AppState {
     }
 
     /// Ensure the in-memory values store is populated from the database.
-    /// Safe to call multiple times; subsequent calls are cheap.
+    /// Uses single-flight `OnceCell` so concurrent first requests never race
+    /// or transiently clear `values_store`.
     pub async fn ensure_values_loaded(&self) -> crate::error::Result<()> {
-        if self.values_loaded.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let db = self.get_database().await?;
-        let entries = db.list_values().await?;
-        self.values_store.clear();
-        for entry in entries {
-            self.values_store.insert(entry.name, entry.content);
-        }
-        self.values_loaded.store(true, Ordering::Relaxed);
+        self.values_loaded
+            .get_or_try_init(|| async {
+                let db = self.get_database().await?;
+                let entries = db.list_values().await?;
+                self.values_store.clear();
+                for entry in entries {
+                    self.values_store.insert(entry.name, entry.content);
+                }
+                Ok::<(), crate::error::PostGateError>(())
+            })
+            .await?;
         Ok(())
+    }
+
+    /// Obtain a lock-free plugin invocation handle so proxy tasks drop BOTH
+    /// `plugin_manager` and `runtimes` read locks before `.await`ing V8.
+    pub async fn plugin_call_handle(
+        &self,
+        plugin_id: &str,
+    ) -> crate::error::Result<crate::plugin::PluginCallHandle> {
+        let manager = self.plugin_manager.read().await;
+        manager.call_handle(plugin_id).await
     }
 
     /// Get or initialize captured request storage (single-flight via `OnceCell`).
@@ -170,11 +224,12 @@ impl AppState {
         self.clear_generation.load(Ordering::Acquire)
     }
 
-    /// Clear in-memory captured bodies + index and fence queued IPC events.
+    /// Clear in-memory captured bodies + index + streams and fence queued IPC events.
     pub async fn clear_captured_memory(&self) {
         self.clear_generation.fetch_add(1, Ordering::AcqRel);
         self.body_storage.clear().await;
         self.capture_index.clear();
+        self.stream_index.clear();
     }
 
     /// Clear both in-memory and SQLite/filesystem captured history while
@@ -183,6 +238,7 @@ impl AppState {
         self.clear_generation.fetch_add(1, Ordering::AcqRel);
         self.body_storage.clear().await;
         self.capture_index.clear();
+        self.stream_index.clear();
         let _guard = self.persist_clear_lock.lock().await;
         let storage = self.get_captured_storage().await?;
         storage.clear_all().await?;
@@ -222,48 +278,76 @@ impl AppState {
         self.emit_request_event_owned(event.clone());
     }
 
-    /// Emit an owned request event without extra cloning. Redacts sensitive
-    /// headers in place, updates the in-memory index, and dispatches to
-    /// bounded background workers for persistence and Tauri IPC.
-    pub fn emit_request_event_owned(self: &Arc<Self>, mut event: CapturedRequestEvent) {
+    /// Emit an owned request event off the proxy hot path.
+    ///
+    /// Proxy workers perform a single lock-free `try_send` into the dedicated
+    /// background capture worker (`capture_tx`), which handles `CaptureIndex`
+    /// insertion (unredacted in RAM so `redact: false` works), broadcast to
+    /// in-process subscribers (`request_tx`), header redaction for UI/disk,
+    /// SQLite persistence, and coalesced Tauri IPC emission.
+    pub fn emit_request_event_owned(self: &Arc<Self>, event: CapturedRequestEvent) {
         let generation = self.current_clear_generation();
-        redact_capture_headers(&mut event.data);
-        self.capture_index.record(event.data.clone());
-
-        // Broadcast for in-process subscribers — skip the clone cost if no
-        // one is listening (there are currently no subscribers in tree, but
-        // the API is retained for future use).
-        if self.request_tx.receiver_count() > 0 && self.request_tx.send(event.clone()).is_err() {
+        if let Err(e) = self.ensure_capture_worker().try_send((generation, event)) {
             self.record_drop();
-        }
-
-        if self.is_persistence_enabled()
-            && self
-                .ensure_persist_worker()
-                .try_send((generation, PersistJob::Request(Box::new(event.data.clone()))))
-                .is_err()
-        {
-            self.record_drop();
-        }
-
-        let tx = self.ensure_emit_worker();
-        // try_send keeps the hot path non-blocking. If the worker is saturated
-        // (e.g. frontend paused), drop the event rather than back-pressure the
-        // proxy — the UI is informational, not critical correctness.
-        if let Err(e) = tx.try_send((generation, event)) {
-            self.record_drop();
-            match e {
-                mpsc::error::TrySendError::Full(_) => {
-                    // Full queue is the common failure mode during a
-                    // capture burst; log at most once per window.
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    // This shouldn't happen unless the worker panicked —
-                    // warn unconditionally so it shows up.
-                    tracing::error!("Emit worker queue closed; cannot emit request event");
-                }
+            if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                tracing::error!("Capture worker queue closed; cannot ingest request event");
             }
         }
+    }
+
+    fn ensure_capture_worker(self: &Arc<Self>) -> &mpsc::Sender<(u64, CapturedRequestEvent)> {
+        self.capture_tx.get_or_init(|| {
+            let (tx, mut rx) = mpsc::channel::<(u64, CapturedRequestEvent)>(8192);
+            let this = self.clone();
+            tokio::spawn(async move {
+                while let Some((generation, mut event)) = rx.recv().await {
+                    if generation < this.current_clear_generation() {
+                        continue;
+                    }
+
+                    // Store unredacted metadata in RAM so authorized API/MCP
+                    // reads (`redact: false`) and Replay imports see real
+                    // headers, while UI IPC and disk persistence stay masked.
+                    this.capture_index.record(event.data.clone());
+
+                    if this.request_tx.receiver_count() > 0
+                        && this.request_tx.send(event.clone()).is_err()
+                    {
+                        this.record_drop();
+                    }
+
+                    let need_persist = this.is_persistence_enabled();
+                    let need_ipc = this.app_handle.is_some();
+                    if !need_persist && !need_ipc {
+                        continue;
+                    }
+
+                    // Redact sensitive headers once before dispatching to UI / SQLite.
+                    redact_capture_headers(&mut event.data);
+
+                    if need_persist
+                        && this
+                            .ensure_persist_worker()
+                            .try_send((generation, PersistJob::Request(Box::new(event.data.clone()))))
+                            .is_err()
+                    {
+                        this.record_drop();
+                    }
+
+                    if need_ipc {
+                        if let Err(e) = this.ensure_emit_worker().try_send((generation, event)) {
+                            this.record_drop();
+                            if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                                tracing::error!(
+                                    "Emit worker queue closed; cannot emit request event"
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            tx
+        })
     }
 
     /// Rate-limited drop accounting. Increments the counter and, if the
@@ -339,12 +423,14 @@ impl AppState {
                     if batch.is_empty() {
                         continue;
                     }
-                    if batch.len() == 1 {
-                        if let Err(e) = this.app_handle.emit("proxy:request", &batch[0]) {
-                            tracing::warn!("Failed to emit request event: {}", e);
+                    if let Some(ref app_handle) = this.app_handle {
+                        if batch.len() == 1 {
+                            if let Err(e) = app_handle.emit("proxy:request", &batch[0]) {
+                                tracing::warn!("Failed to emit request event: {}", e);
+                            }
+                        } else if let Err(e) = app_handle.emit("proxy:request-batch", &batch) {
+                            tracing::warn!("Failed to emit request event batch: {}", e);
                         }
-                    } else if let Err(e) = this.app_handle.emit("proxy:request-batch", &batch) {
-                        tracing::warn!("Failed to emit request event batch: {}", e);
                     }
                 }
             });
@@ -372,7 +458,7 @@ impl AppState {
                             return;
                         }
                         match job {
-                            PersistJob::Request(req) => req_batch.push(*req),
+                            PersistJob::Request(req) => req_batch.push((gen, *req)),
                             PersistJob::Body(body) => body_batch.push((gen, body)),
                         }
                     };
@@ -393,20 +479,32 @@ impl AppState {
                     let active_gen = this.current_clear_generation();
 
                     if !req_batch.is_empty() {
-                        if let Err(e) = this.persist_requests_batch(&req_batch).await {
-                            tracing::warn!("Failed to persist captured requests: {}", e);
+                        let valid_reqs: Vec<CapturedRequestData> = req_batch
+                            .drain(..)
+                            .filter(|(gen, _)| {
+                                *gen >= active_gen && this.current_clear_generation() == active_gen
+                            })
+                            .map(|(_, req)| req)
+                            .collect();
+                        if !valid_reqs.is_empty() {
+                            if let Err(e) = this.persist_requests_batch(&valid_reqs).await {
+                                tracing::warn!("Failed to persist captured requests: {}", e);
+                            }
                         }
                     }
 
-                    for (gen, job) in body_batch.drain(..) {
-                        if gen < active_gen || this.current_clear_generation() != active_gen {
-                            continue;
-                        }
-                        if let Err(e) = this
-                            .persist_body_internal(job.request_id, job.body, job.is_request)
-                            .await
-                        {
-                            tracing::warn!("Failed to persist body: {}", e);
+                    if !body_batch.is_empty() {
+                        let valid_bodies: Vec<(String, bytes::Bytes, bool)> = body_batch
+                            .drain(..)
+                            .filter(|(gen, _)| {
+                                *gen >= active_gen && this.current_clear_generation() == active_gen
+                            })
+                            .map(|(_, job)| (job.request_id, job.body, job.is_request))
+                            .collect();
+                        if !valid_bodies.is_empty() {
+                            if let Err(e) = this.persist_bodies_batch(&valid_bodies).await {
+                                tracing::warn!("Failed to persist bodies batch: {}", e);
+                            }
                         }
                     }
                 }
@@ -457,6 +555,15 @@ impl AppState {
         }
     }
 
+    async fn persist_bodies_batch(
+        &self,
+        bodies: &[(String, bytes::Bytes, bool)],
+    ) -> crate::error::Result<()> {
+        let storage = self.get_captured_storage().await?;
+        storage.save_bodies_batch(bodies).await?;
+        Ok(())
+    }
+
     async fn persist_body_internal(
         &self,
         request_id: String,
@@ -481,9 +588,10 @@ impl AppState {
         let server = DebugServer::new(Arc::clone(&self.debug_session_manager));
         server.start(port).await?;
         *server_guard = Some(server);
+        self.debug_port.store(port, Ordering::Relaxed);
 
         // Emit event to frontend
-        let _ = self.app_handle.emit("debug:server_started", port);
+        self.emit_ui("debug:server_started", port);
 
         Ok(())
     }
@@ -495,8 +603,9 @@ impl AppState {
         if let Some(server) = server_guard.take() {
             server.stop().await;
         }
+        self.debug_port.store(9229, Ordering::Relaxed);
 
-        let _ = self.app_handle.emit("debug:server_stopped", ());
+        self.emit_ui("debug:server_stopped", ());
     }
 
     /// Get debug server status
@@ -515,16 +624,15 @@ impl AppState {
         }
     }
 
-    /// Port used by debug:// script injection. Falls back to the default so
-    /// injected pages still target the conventional endpoint before the debug
-    /// server has been started by the rules UI.
+    /// Port used by debug:// script injection (lock-free `AtomicU16` read).
+    #[inline]
+    pub fn debug_port_fast(&self) -> u16 {
+        self.debug_port.load(Ordering::Relaxed)
+    }
+
+    /// Async-compatible wrapper kept for call sites awaiting debug port.
     pub async fn debug_port_for_injection(&self) -> u16 {
-        let server_guard = self.debug_server.read().await;
-        if let Some(ref server) = *server_guard {
-            server.port().await
-        } else {
-            9229
-        }
+        self.debug_port_fast()
     }
 
     /// Get all debug sessions
@@ -576,6 +684,24 @@ impl AppState {
         self.debug_session_manager.remove_session(session_id);
     }
 
+    /// Send a live Chrome DevTools Protocol command to a connected debug session.
+    pub async fn send_debug_cdp_command(
+        &self,
+        session_id: &str,
+        method: &str,
+        params: serde_json::Value,
+        timeout_ms: u64,
+    ) -> Result<serde_json::Value, String> {
+        let server = {
+            let guard = self.debug_server.read().await;
+            guard.clone()
+        }
+        .ok_or_else(|| "Debug server is not running".to_string())?;
+        server
+            .send_cdp_command(session_id, method, params, timeout_ms)
+            .await
+    }
+
     // ==================== Streaming Events (SSE/WebSocket) ====================
 
     /// Emit a stream message event to the frontend
@@ -597,18 +723,27 @@ impl AppState {
     fn ensure_stream_worker(self: &Arc<Self>) -> &mpsc::Sender<StreamUiEvent> {
         self.stream_tx.get_or_init(|| {
             let (tx, mut rx) = mpsc::channel::<StreamUiEvent>(4096);
-            let app_handle = self.app_handle.clone();
+            let this = self.clone();
             tokio::spawn(async move {
                 while let Some(event) = rx.recv().await {
                     match event {
                         StreamUiEvent::Message(event) => {
-                            if let Err(e) = app_handle.emit("proxy:stream-message", &event) {
-                                tracing::warn!("Failed to emit stream message event: {}", e);
+                            this.stream_index.record_message(&event);
+                            if this.stream_broadcast_tx.receiver_count() > 0 {
+                                let _ = this.stream_broadcast_tx.send(event.clone());
+                            }
+                            if let Some(ref app_handle) = this.app_handle {
+                                if let Err(e) = app_handle.emit("proxy:stream-message", &event) {
+                                    tracing::warn!("Failed to emit stream message event: {}", e);
+                                }
                             }
                         }
                         StreamUiEvent::Ended(event) => {
-                            if let Err(e) = app_handle.emit("proxy:stream-ended", &event) {
-                                tracing::warn!("Failed to emit stream ended event: {}", e);
+                            this.stream_index.record_ended(&event);
+                            if let Some(ref app_handle) = this.app_handle {
+                                if let Err(e) = app_handle.emit("proxy:stream-ended", &event) {
+                                    tracing::warn!("Failed to emit stream ended event: {}", e);
+                                }
                             }
                         }
                     }
@@ -653,6 +788,29 @@ pub enum RequestEventType {
     Error,
 }
 
+/// Per-phase request latency breakdown (in milliseconds with sub-ms precision),
+/// consumed directly by the Capture `TimingWaterfall` UI and agent diagnostics.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestTiming {
+    /// Time spent evaluating rules (ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_match_ms: Option<f64>,
+    /// Upstream DNS + TCP + TLS connection setup time (ms). `0` when reused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connect_ms: Option<f64>,
+    /// Upstream Time-To-First-Byte after dispatch (ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<f64>,
+    /// Response body streaming / receive duration (ms).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receive_ms: Option<f64>,
+    /// End-to-end proxy request duration (ms).
+    pub total_ms: f64,
+    /// Whether an existing pooled upstream connection was reused.
+    pub connection_reused: bool,
+}
+
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct CapturedRequestData {
     pub id: String,
@@ -684,6 +842,8 @@ pub struct CapturedRequestData {
     pub tls_version: Option<String>,
     #[serde(rename = "remoteAddr", skip_serializing_if = "Option::is_none")]
     pub remote_addr: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<RequestTiming>,
 }
 
 impl CapturedRequestEvent {

@@ -1,7 +1,8 @@
+use crate::api::PostGateApi;
 use crate::cert::CertificateAuthority;
 use crate::error::{PostGateError, Result};
 use crate::replay::{Collection, SavedRequest};
-use crate::rules::{parse_rules_with_external_includes, RuleGroup};
+use crate::rules::RuleGroup;
 use crate::state::AppState;
 use crate::values::ValueEntry;
 use reqwest::Method;
@@ -15,6 +16,9 @@ const PROFILE_VERSION: u16 = 1;
 const SYNC_FILE_NAME: &str = "postgate-profile.json";
 const SYNC_CONFIG_FILE_NAME: &str = "sync-config.json";
 const ICLOUD_RELATIVE_PATH: &str = "Documents/PostGate";
+const MAX_SNAPSHOT_BYTES: usize = 40 * 1024 * 1024;
+const WEBDAV_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const WEBDAV_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -275,8 +279,17 @@ pub async fn export_profile(
     input: ProfileExportInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ProfileSummary> {
+    PostGateApi::new(Arc::clone(&state))
+        .export_profile(input)
+        .await
+}
+
+pub(crate) async fn export_profile_core(
+    state: &Arc<AppState>,
+    input: ProfileExportInput,
+) -> Result<ProfileSummary> {
     let snapshot = build_snapshot(
-        &state,
+        state,
         input.options,
         input.app_settings,
         input.sync_settings,
@@ -288,7 +301,11 @@ pub async fn export_profile(
 
 #[tauri::command]
 pub async fn inspect_profile(path: String) -> Result<ProfileSummary> {
-    let snapshot = read_snapshot(Path::new(&path)).await?;
+    inspect_profile_core(&path).await
+}
+
+pub(crate) async fn inspect_profile_core(path: &str) -> Result<ProfileSummary> {
+    let snapshot = read_snapshot(Path::new(path)).await?;
     Ok(snapshot_summary(&snapshot))
 }
 
@@ -297,14 +314,27 @@ pub async fn import_profile(
     input: ProfileImportInput,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ImportResult> {
+    PostGateApi::new(Arc::clone(&state))
+        .import_profile(input)
+        .await
+}
+
+pub(crate) async fn import_profile_core(
+    state: &Arc<AppState>,
+    input: ProfileImportInput,
+) -> Result<ImportResult> {
     let snapshot = read_snapshot(Path::new(&input.path)).await?;
-    apply_snapshot(&state, &snapshot, &input.options).await
+    apply_snapshot(state, &snapshot, &input.options).await
 }
 
 #[tauri::command]
 pub async fn get_sync_status(state: State<'_, Arc<AppState>>) -> Result<SyncStatus> {
-    let config = read_sync_config(&state).await?.unwrap_or_default();
-    let local_path = sync_location(&state, &config)?;
+    PostGateApi::new(Arc::clone(&state)).get_sync_status().await
+}
+
+pub(crate) async fn get_sync_status_core(state: &Arc<AppState>) -> Result<SyncStatus> {
+    let config = read_sync_config(state).await?.unwrap_or_default();
+    let local_path = sync_location(state, &config)?;
     let remote = if config.enabled {
         sync_remote_state(&config, &local_path).await?
     } else {
@@ -319,7 +349,7 @@ pub async fn get_sync_status(state: State<'_, Arc<AppState>>) -> Result<SyncStat
         local_path,
         remote_available: remote.available,
         remote_change_tag: remote.change_tag,
-        local_data_available: local_sync_data_available(&state).await?,
+        local_data_available: local_sync_data_available(state).await?,
     })
 }
 
@@ -328,11 +358,20 @@ pub async fn save_sync_settings(
     settings: SyncSettings,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SyncStatus> {
+    PostGateApi::new(Arc::clone(&state))
+        .save_sync_settings(settings)
+        .await
+}
+
+pub(crate) async fn save_sync_settings_core(
+    state: &Arc<AppState>,
+    settings: SyncSettings,
+) -> Result<SyncStatus> {
     if settings.enabled {
         validate_sync_provider_available(&settings)?;
     }
     validate_sync_settings(&settings)?;
-    let local_path = sync_location(&state, &settings)?;
+    let local_path = sync_location(state, &settings)?;
     let remote = if settings.enabled {
         sync_remote_state(&settings, &local_path).await?
     } else {
@@ -341,14 +380,14 @@ pub async fn save_sync_settings(
             change_tag: None,
         }
     };
-    write_sync_config(&state, &settings).await?;
+    write_sync_config(state, &settings).await?;
 
     Ok(SyncStatus {
         config: settings,
         local_path,
         remote_available: remote.available,
         remote_change_tag: remote.change_tag,
-        local_data_available: local_sync_data_available(&state).await?,
+        local_data_available: local_sync_data_available(state).await?,
     })
 }
 
@@ -357,41 +396,56 @@ pub async fn push_sync_profile(
     app_settings: Option<AppSettings>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ProfileSummary> {
-    let mut sync_settings = read_sync_config(&state).await?.unwrap_or_default();
+    PostGateApi::new(Arc::clone(&state))
+        .push_sync_profile(app_settings)
+        .await
+}
+
+pub(crate) async fn push_sync_profile_core(
+    state: &Arc<AppState>,
+    app_settings: Option<AppSettings>,
+) -> Result<ProfileSummary> {
+    let mut sync_settings = read_sync_config(state).await?.unwrap_or_default();
     validate_sync_enabled(&sync_settings)?;
     validate_sync_provider_available(&sync_settings)?;
     validate_sync_settings(&sync_settings)?;
 
-    let snapshot = build_snapshot(&state, ProfileOptions::for_sync(), app_settings, None).await?;
-    let path = sync_location(&state, &sync_settings)?;
+    let snapshot = build_snapshot(state, ProfileOptions::for_sync(), app_settings, None).await?;
+    let path = sync_location(state, &sync_settings)?;
     let change_tag = write_sync_snapshot(&sync_settings, &path, &snapshot).await?;
     if change_tag.is_some() {
         sync_settings.cloudkit_change_tag = change_tag;
     }
     sync_settings.last_synced_at = Some(chrono::Utc::now().timestamp_millis());
-    write_sync_config(&state, &sync_settings).await?;
+    write_sync_config(state, &sync_settings).await?;
     Ok(snapshot_summary(&snapshot))
 }
 
 #[tauri::command]
 pub async fn pull_sync_profile(state: State<'_, Arc<AppState>>) -> Result<SyncPullResult> {
-    let mut sync_settings = read_sync_config(&state).await?.unwrap_or_default();
+    PostGateApi::new(Arc::clone(&state))
+        .pull_sync_profile()
+        .await
+}
+
+pub(crate) async fn pull_sync_profile_core(state: &Arc<AppState>) -> Result<SyncPullResult> {
+    let mut sync_settings = read_sync_config(state).await?.unwrap_or_default();
     validate_sync_enabled(&sync_settings)?;
     validate_sync_provider_available(&sync_settings)?;
     validate_sync_settings(&sync_settings)?;
-    let path = sync_location(&state, &sync_settings)?;
+    let path = sync_location(state, &sync_settings)?;
     let remote = read_sync_snapshot(&sync_settings, &path).await?;
 
     let options = ImportOptions {
         profile_options: ProfileOptions::for_sync(),
         replace_existing: true,
     };
-    let import_result = apply_snapshot(&state, &remote.snapshot, &options).await?;
+    let import_result = apply_snapshot(state, &remote.snapshot, &options).await?;
     if remote.change_tag.is_some() {
         sync_settings.cloudkit_change_tag = remote.change_tag;
     }
     sync_settings.last_synced_at = Some(chrono::Utc::now().timestamp_millis());
-    write_sync_config(&state, &sync_settings).await?;
+    write_sync_config(state, &sync_settings).await?;
 
     Ok(SyncPullResult {
         import_result,
@@ -514,13 +568,12 @@ async fn apply_snapshot(
     )
     .await?;
 
-    if let Some(restored_groups) = restored_groups {
-        if options.replace_existing {
-            for group in state.rule_engine.get_all_groups() {
-                state.rule_engine.remove_group(&group.id);
-            }
+    if restored_groups.is_some() {
+        let all_groups = db.get_rule_groups().await?;
+        for existing in state.rule_engine.get_all_groups() {
+            state.rule_engine.remove_group(&existing.id);
         }
-        for group in restored_groups {
+        for group in all_groups {
             state.rule_engine.upsert_group(group);
         }
         crate::rule_events::notify_rule_groups_changed(state).await;
@@ -542,8 +595,14 @@ async fn apply_snapshot(
             let ca =
                 CertificateAuthority::load_from_pem(&certificate.cert_pem, &certificate.key_pem)?;
             ca.save_to_files(&state.data_dir)?;
-            let mut ca_guard = state.ca.write();
-            *ca_guard = Some(ca);
+            {
+                let mut ca_guard = state.ca.write();
+                *ca_guard = Some(ca.clone());
+            }
+            if let Some(ref proxy) = *state.proxy.read() {
+                proxy.update_ca(ca);
+            }
+            state.emit_ui("cert:changed", ());
         }
     }
 
@@ -601,10 +660,54 @@ fn validate_snapshot(snapshot: &ProfileSnapshot) -> Result<()> {
         CertificateAuthority::load_from_pem(&certificate.cert_pem, &certificate.key_pem)?;
     }
 
+    if let Some(replay) = &snapshot.replay {
+        validate_collections_acyclic(&replay.collections)?;
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_collections_acyclic(collections: &[Collection]) -> Result<()> {
+    let mut parent_by_id: std::collections::HashMap<&str, Option<&str>> =
+        std::collections::HashMap::with_capacity(collections.len());
+    for col in collections {
+        if parent_by_id
+            .insert(col.id.as_str(), col.parent_id.as_deref())
+            .is_some()
+        {
+            return Err(PostGateError::InvalidState(format!(
+                "Duplicate replay collection ID '{}'",
+                col.id
+            )));
+        }
+    }
+
+    for col in collections {
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(col.id.as_str());
+        let mut cursor = col.parent_id.as_deref();
+        while let Some(pid) = cursor {
+            if !visited.insert(pid) {
+                return Err(PostGateError::InvalidState(format!(
+                    "Replay collection hierarchy contains a parent cycle involving '{}'",
+                    pid
+                )));
+            }
+            cursor = parent_by_id.get(pid).copied().flatten();
+        }
+    }
+
     Ok(())
 }
 
 async fn read_snapshot(path: &Path) -> Result<ProfileSnapshot> {
+    let meta = tokio::fs::metadata(path).await?;
+    if meta.len() > MAX_SNAPSHOT_BYTES as u64 {
+        return Err(PostGateError::InvalidState(format!(
+            "Profile snapshot exceeds maximum size of {} bytes",
+            MAX_SNAPSHOT_BYTES
+        )));
+    }
     let content = tokio::fs::read_to_string(path).await?;
     let snapshot: ProfileSnapshot = serde_json::from_str(&content)?;
     validate_snapshot(&snapshot)?;
@@ -810,7 +913,7 @@ async fn read_sync_snapshot(settings: &SyncSettings, location: &str) -> Result<R
             change_tag: None,
         }),
         SyncProvider::Webdav => {
-            let response = webdav_request(settings, Method::GET, location)?
+            let mut response = webdav_request(settings, Method::GET, location)?
                 .send()
                 .await
                 .map_err(|e| PostGateError::Storage(format!("WebDAV download failed: {}", e)))?;
@@ -820,10 +923,29 @@ async fn read_sync_snapshot(settings: &SyncSettings, location: &str) -> Result<R
                     response.status()
                 )));
             }
-            let content = response.text().await.map_err(|e| {
-                PostGateError::Storage(format!("Failed to read WebDAV response: {}", e))
-            })?;
-            let snapshot: ProfileSnapshot = serde_json::from_str(&content)?;
+            if let Some(len) = response.content_length() {
+                if len > MAX_SNAPSHOT_BYTES as u64 {
+                    return Err(PostGateError::InvalidState(format!(
+                        "WebDAV profile exceeds maximum size of {} bytes",
+                        MAX_SNAPSHOT_BYTES
+                    )));
+                }
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| PostGateError::Storage(format!("Failed to read WebDAV response: {}", e)))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > MAX_SNAPSHOT_BYTES {
+                    return Err(PostGateError::InvalidState(format!(
+                        "WebDAV profile exceeds maximum size of {} bytes",
+                        MAX_SNAPSHOT_BYTES
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let snapshot: ProfileSnapshot = serde_json::from_slice(&bytes)?;
             validate_snapshot(&snapshot)?;
             Ok(RemoteSnapshot {
                 snapshot,
@@ -966,7 +1088,11 @@ fn webdav_request(
     method: Method,
     url: &str,
 ) -> Result<reqwest::RequestBuilder> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(WEBDAV_CONNECT_TIMEOUT)
+        .timeout(WEBDAV_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| PostGateError::Storage(format!("Failed to build WebDAV client: {}", e)))?;
     let builder = client.request(method, url);
 
     if let Some(webdav) = &settings.webdav {
@@ -1066,7 +1192,7 @@ impl From<RuleGroup> for RuleGroupBackup {
 
 impl RuleGroupBackup {
     fn to_rule_group(&self) -> Result<RuleGroup> {
-        let (rules, inline_values) = parse_rules_with_external_includes(&self.raw_content, None)?;
+        let (rules, inline_values) = crate::rules::parse_rules_with_inline(&self.raw_content)?;
         Ok(RuleGroup {
             id: self.id.clone(),
             name: self.name.clone(),

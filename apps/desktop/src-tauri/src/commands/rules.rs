@@ -1,3 +1,4 @@
+use crate::api::PostGateApi;
 use crate::error::{PostGateError, Result};
 use crate::rules::{
     collect_external_include_files, parse_rules_with_external_includes,
@@ -10,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
-use tauri::{Emitter, State};
+use tauri::State;
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
@@ -60,22 +61,7 @@ struct WhistleGroupDraft {
 /// Get all rule groups
 #[tauri::command]
 pub async fn get_rule_groups(state: State<'_, Arc<AppState>>) -> Result<Vec<RuleGroup>> {
-    // Check if in-memory engine is empty, if so, load from database
-    let groups = state.rule_engine.get_all_groups();
-    if groups.is_empty() {
-        // Load from database
-        let db = state.get_database().await?;
-        let db_groups = db.get_rule_groups().await?;
-
-        // Populate the in-memory engine
-        for group in &db_groups {
-            state.rule_engine.upsert_group(group.clone());
-        }
-
-        return Ok(db_groups);
-    }
-
-    Ok(groups)
+    PostGateApi::new(Arc::clone(&state)).list_rule_groups().await
 }
 
 /// Save a rule group
@@ -84,7 +70,9 @@ pub async fn save_rule_group(
     group: RuleGroup,
     state: State<'_, Arc<AppState>>,
 ) -> Result<RuleGroup> {
-    persist_rule_group(group, &state).await
+    PostGateApi::new(Arc::clone(&state))
+        .save_rule_group(group)
+        .await
 }
 
 /// Import a Whistle-exported rules file while preserving file names, folders,
@@ -93,6 +81,13 @@ pub async fn save_rule_group(
 pub async fn import_whistle_rules(
     input: WhistleImportInput,
     state: State<'_, Arc<AppState>>,
+) -> Result<WhistleImportResult> {
+    import_whistle_rules_core(state.inner(), input).await
+}
+
+pub(crate) async fn import_whistle_rules_core(
+    state: &Arc<AppState>,
+    input: WhistleImportInput,
 ) -> Result<WhistleImportResult> {
     let path = Path::new(&input.path);
     let content = tokio::fs::read_to_string(path).await?;
@@ -111,9 +106,13 @@ pub async fn import_whistle_rules(
     let drafts = parse_whistle_import_document(&raw_content, fallback_name)?;
 
     let db = state.get_database().await?;
-    let next_priority = db
-        .get_rule_groups()
-        .await?
+    let existing_groups = db.get_rule_groups().await?;
+    if state.rule_engine.get_all_groups().is_empty() {
+        for group in &existing_groups {
+            state.rule_engine.upsert_group(group.clone());
+        }
+    }
+    let next_priority = existing_groups
         .iter()
         .map(|group| group.priority)
         .max()
@@ -146,7 +145,7 @@ pub async fn import_whistle_rules(
         db.save_rule_group(group).await?;
         state.rule_engine.upsert_group(group.clone());
     }
-    crate::rule_events::notify_rule_groups_changed(&state).await;
+    crate::rule_events::notify_rule_groups_changed(state).await;
 
     Ok(WhistleImportResult {
         rule_count: groups.iter().map(|group| group.rules.len()).sum(),
@@ -344,18 +343,9 @@ fn join_whistle_rule_lines(lines: &[Value]) -> String {
 /// Delete a rule group
 #[tauri::command]
 pub async fn delete_rule_group(id: String, state: State<'_, Arc<AppState>>) -> Result<bool> {
-    // Remove from in-memory engine
-    let removed = state.rule_engine.remove_group(&id);
-
-    // Delete from database
-    let db = state.get_database().await?;
-    let deleted = db.delete_rule_group(&id).await?;
-
-    if deleted || removed.is_some() {
-        crate::rule_events::notify_rule_groups_changed(&state).await;
-    }
-
-    Ok(deleted || removed.is_some())
+    PostGateApi::new(Arc::clone(&state))
+        .delete_rule_group(&id)
+        .await
 }
 
 /// Toggle a rule group's enabled state
@@ -365,20 +355,9 @@ pub async fn toggle_rule_group(
     enabled: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool> {
-    // Toggle in memory
-    let toggled = state.rule_engine.toggle_group(&id, enabled);
-
-    if toggled {
-        // Persist the updated state to database
-        if let Some(group) = state.rule_engine.get_group(&id) {
-            let db = state.get_database().await?;
-            db.save_rule_group(&group).await?;
-        }
-
-        crate::rule_events::notify_rule_groups_changed(&state).await;
-    }
-
-    Ok(toggled)
+    PostGateApi::new(Arc::clone(&state))
+        .toggle_rule_group(&id, enabled)
+        .await
 }
 
 /// Parse rules from text (returns success/errors for validation)
@@ -412,13 +391,16 @@ pub fn start_external_rule_file_watcher(state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         let mut known_files: HashMap<std::path::PathBuf, Option<SystemTime>> = HashMap::new();
         let mut initialized = false;
+        let mut loaded_once = false;
         let mut ticker = tokio::time::interval(EXTERNAL_RULE_WATCH_INTERVAL);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             ticker.tick().await;
 
-            match refresh_external_rule_files(&state, &mut known_files, initialized).await {
+            match refresh_external_rule_files(&state, &mut known_files, initialized, &mut loaded_once)
+                .await
+            {
                 Ok(changed) => {
                     if changed {
                         tracing::info!("External rule files changed; refreshed rule engine");
@@ -438,8 +420,18 @@ async fn refresh_external_rule_files(
     state: &Arc<AppState>,
     known_files: &mut HashMap<std::path::PathBuf, Option<SystemTime>>,
     initialized: bool,
+    loaded_once: &mut bool,
 ) -> Result<bool> {
-    ensure_rule_groups_loaded(state).await?;
+    if !*loaded_once {
+        ensure_rule_groups_loaded(state).await?;
+        *loaded_once = true;
+    }
+
+    // Fast path: skip cloning all RuleGroups every second when no group uses
+    // external `@file` includes!
+    if !state.rule_engine.has_external_includes() && known_files.is_empty() {
+        return Ok(false);
+    }
 
     let groups = state.rule_engine.get_all_groups();
     let current_files = external_rule_file_snapshot(&groups);
@@ -471,9 +463,8 @@ async fn refresh_external_rule_files(
 
     *known_files = current_files;
 
-    if let Err(e) = state.app_handle.emit("rules-external-files-changed", ()) {
-        tracing::warn!("Failed to emit rules-external-files-changed: {}", e);
-    }
+    state.emit_ui("rules-external-files-changed", ());
+    crate::rule_events::notify_rule_groups_changed(state).await;
 
     Ok(true)
 }

@@ -4,26 +4,37 @@ use crate::proxy::{ProxyConfig, ProxyServer, ProxyStatus};
 use std::net::{IpAddr, UdpSocket};
 use std::sync::Arc;
 
+pub(crate) const PROXY_STATUS_CHANGED_EVENT: &str = "proxy:status_changed";
+pub(crate) const PROXY_PERSISTENCE_CHANGED_EVENT: &str = "proxy:persistence_changed";
+
 impl PostGateApi {
     pub async fn proxy_status(&self) -> Result<ProxyStatusView> {
         let proxy_guard = self.state.proxy.read();
+        let persistence_enabled = self.state.is_persistence_enabled();
 
         if let Some(ref proxy) = *proxy_guard {
             Ok(ProxyStatusView {
                 status: proxy.status(),
                 port: proxy.config().port,
                 error: None,
+                config: Some(proxy.config().clone()),
+                persistence_enabled,
             })
         } else {
             Ok(ProxyStatusView {
                 status: ProxyStatus::Stopped,
                 port: 0,
                 error: None,
+                config: None,
+                persistence_enabled,
             })
         }
     }
 
     pub async fn start_proxy(&self, config: ProxyConfig) -> Result<ProxyStatusView> {
+        config.validate()?;
+        let _lifecycle = self.state.proxy_lifecycle_lock.lock().await;
+
         if self.state.rule_engine.get_all_groups().is_empty() {
             if let Ok(db) = self.state.get_database().await {
                 match db.get_rule_groups().await {
@@ -39,6 +50,22 @@ impl PostGateApi {
             }
         }
 
+        // Auto-start debug server whenever active debug:// rules exist so both
+        // GUI and Agent/MCP starts behave identically.
+        if self.state.rule_engine.has_active_debug_rules() {
+            if let Ok(status) = self.state.get_debug_status().await {
+                if !status.is_running {
+                    if let Err(e) = self.state.start_debug_server(config.debug_port).await {
+                        tracing::warn!(
+                            "Failed to auto-start debug server on port {}: {}",
+                            config.debug_port,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+
         {
             let proxy_guard = self.state.proxy.read();
             if let Some(ref proxy) = *proxy_guard {
@@ -47,6 +74,8 @@ impl PostGateApi {
                         status: ProxyStatus::Running,
                         port: proxy.config().port,
                         error: None,
+                        config: Some(proxy.config().clone()),
+                        persistence_enabled: self.state.is_persistence_enabled(),
                     });
                 }
             }
@@ -63,14 +92,19 @@ impl PostGateApi {
         proxy.start().await?;
         *self.state.proxy.write() = Some(proxy);
 
-        Ok(ProxyStatusView {
+        let view = ProxyStatusView {
             status: ProxyStatus::Running,
             port: config.port,
             error: None,
-        })
+            config: Some(config),
+            persistence_enabled: self.state.is_persistence_enabled(),
+        };
+        self.state.emit_ui(PROXY_STATUS_CHANGED_EVENT, view.clone());
+        Ok(view)
     }
 
     pub async fn stop_proxy(&self) -> Result<ProxyStatusView> {
+        let _lifecycle = self.state.proxy_lifecycle_lock.lock().await;
         let proxy = {
             let mut proxy_guard = self.state.proxy.write();
             proxy_guard.take()
@@ -80,17 +114,34 @@ impl PostGateApi {
             proxy.stop().await?;
         }
 
-        self.state.body_storage.clear().await;
+        // Preserve `body_storage` when stopping/pausing the proxy so captured
+        // request/response bodies remain inspectable in the UI & HAR export.
 
-        Ok(ProxyStatusView {
+        let view = ProxyStatusView {
             status: ProxyStatus::Stopped,
             port: 0,
             error: None,
-        })
+            config: None,
+            persistence_enabled: self.state.is_persistence_enabled(),
+        };
+        self.state.emit_ui(PROXY_STATUS_CHANGED_EVENT, view.clone());
+        Ok(view)
+    }
+
+    pub fn clear_dns_cache(&self) -> bool {
+        let proxy_guard = self.state.proxy.read();
+        if let Some(ref proxy) = *proxy_guard {
+            proxy.clear_dns_cache();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_persistence_enabled(&self, enabled: bool) {
         self.state.set_persistence_enabled(enabled);
+        self.state
+            .emit_ui(PROXY_PERSISTENCE_CHANGED_EVENT, enabled);
     }
 
     pub fn get_persistence_enabled(&self) -> bool {

@@ -1,18 +1,25 @@
 mod capture;
+mod cert;
 mod debug;
+mod plugin;
+mod profile;
 mod proxy;
 mod replay;
 mod rules;
+mod system;
 pub mod types;
 mod values;
 
 use crate::state::AppState;
 use std::sync::Arc;
 
+#[allow(unused_imports)]
 pub use types::{
     CaptureBodyEncoding, CaptureBodyInput, CaptureBodyResult, CaptureBodySide, CaptureBodySource,
-    CaptureSearchInput, CaptureSearchResult, NetworkAddress, ProxyStatusView, RuleParseIssue,
-    RuleParseResult,
+    CaptureDiffResult, CaptureSearchInput, CaptureSearchResult, CaptureWaitInput,
+    CaptureWaitResult, CertificateDetail, ClearCaptureEvent, HeaderDiffEntry, MatchedRuleExplain,
+    NetworkAddress, ProxyStatusView, RuleExplainInput, RuleExplainResult, RuleParseIssue,
+    RuleParseResult, RuntimeCapabilitiesView,
 };
 
 #[derive(Clone)]

@@ -18,6 +18,8 @@ import { RuleEditor } from '@/components/rules/RuleEditor';
 import { RuleGroupList } from '@/components/rules/RuleGroupList';
 import { ParseStatus } from '@/components/rules/ParseStatus';
 import { useRulesStore } from '@/stores/rules';
+import { ErrorBanner } from '@/components/layout/ErrorBanner';
+import { useDiscardConfirm } from '@/hooks/useDiscardConfirm';
 import { cn } from '@/lib/utils';
 
 export function RulesPage() {
@@ -31,12 +33,15 @@ export function RulesPage() {
     createGroup,
     saveCurrentGroup,
     discardChanges,
+    error,
   } = useRulesStore();
+  const { confirmDiscard, discardDialog } = useDiscardConfirm(() => useRulesStore.getState().isDirty);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [isCreating, setIsCreating] = useState(false);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
+  const [createError, setCreateError] = useState<string | null>(null);
   const [statusPanelCollapsed, setStatusPanelCollapsed] = useState(true); // Default collapsed
   
   // Resizable sidebar state
@@ -99,7 +104,7 @@ export function RulesPage() {
     if ((e.metaKey || e.ctrlKey) && e.key === 's') {
       e.preventDefault();
       if (isDirty && selectedGroupId) {
-        saveCurrentGroup();
+        saveCurrentGroup().catch(() => {}); // shown in the error banner
       }
     }
   }, [isDirty, selectedGroupId, saveCurrentGroup]);
@@ -115,25 +120,29 @@ export function RulesPage() {
     if (!newGroupName.trim()) return;
     
     setIsCreating(true);
+    setCreateError(null);
     try {
       const group = await createGroup(newGroupName.trim());
       useRulesStore.getState().selectGroup(group.id);
       setNewGroupName('');
       setCreateDialogOpen(false);
     } catch (e) {
-      console.error('Failed to create group:', e);
+      setCreateError(String(e));
     } finally {
       setIsCreating(false);
     }
   };
 
-  const handleSave = async () => {
-    try {
-      await saveCurrentGroup();
-    } catch (e) {
-      console.error('Failed to save:', e);
-    }
+  const handleSave = () => {
+    saveCurrentGroup().catch(() => {}); // shown in the error banner
   };
+
+  // The new group is opened right after it is created
+  const openCreateDialog = () =>
+    confirmDiscard(() => {
+      setCreateError(null);
+      setCreateDialogOpen(true);
+    });
 
   const hasNonCommentRuleLine = editorContent.split(/\r?\n/).some((line) => {
     const trimmed = line.trim();
@@ -202,6 +211,8 @@ export function RulesPage() {
         )}
       </PageHeader>
 
+      <ErrorBanner message={error} onDismiss={() => useRulesStore.setState({ error: null })} />
+
       {/* Content */}
       <div className="flex flex-1 overflow-hidden">
         {/* Sidebar - Rule Groups */}
@@ -217,7 +228,7 @@ export function RulesPage() {
                   size="icon"
                   variant="ghost"
                   className="h-7 w-7"
-                  onClick={() => setCreateDialogOpen(true)}
+                  onClick={openCreateDialog}
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </Button>
@@ -243,7 +254,7 @@ export function RulesPage() {
         {/* Main editor area */}
         <div className="flex-1 flex flex-col min-w-0 bg-background/65">
           {selectedGroupId ? (
-            <RuleEditor className="flex-1" />
+            <RuleEditor key={selectedGroupId} className="flex-1" />
           ) : (
             <PanelEmptyState
               icon={FileCode}
@@ -254,7 +265,7 @@ export function RulesPage() {
                   : 'Select a group from the sidebar to edit its rules.'
               }
               action={groups.length === 0 ? (
-                <Button onClick={() => setCreateDialogOpen(true)}>
+                <Button onClick={openCreateDialog}>
                   <Plus className="h-4 w-4 mr-2" />
                   Create Group
                 </Button>
@@ -306,6 +317,8 @@ export function RulesPage() {
         )}
       </div>
 
+      {discardDialog}
+
       {/* Create Group Dialog */}
       <Dialog open={createDialogOpen} onOpenChange={setCreateDialogOpen}>
         <DialogContent className="sm:max-w-[400px]">
@@ -327,6 +340,7 @@ export function RulesPage() {
               }}
               autoFocus
             />
+            {createError && <p className="mt-2 text-xs text-destructive break-all">{createError}</p>}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCreateDialogOpen(false)}>

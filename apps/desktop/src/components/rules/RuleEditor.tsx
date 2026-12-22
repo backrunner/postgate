@@ -1,8 +1,9 @@
 import { useEffect, useRef, useCallback } from 'react';
 import Editor, { OnMount, OnChange, Monaco } from '@monaco-editor/react';
 import type { editor, Position } from 'monaco-editor';
+import '@/lib/editor/monaco';
 import { useThemeStore } from '@/stores/theme';
-import { useRulesStore } from '@/stores/rules';
+import { useRulesStore, type ParseResult } from '@/stores/rules';
 import {
   WHISTLE_LANGUAGE_ID,
   whistleLanguage,
@@ -16,30 +17,46 @@ interface RuleEditorProps {
   className?: string;
 }
 
+// Monaco is global: registering again on every mount would stack up completion
+// providers and show each suggestion several times.
+let languageRegistered = false;
+
 function applyDecorations(
   editorInstance: editor.IStandaloneCodeEditor,
   monacoInstance: Monaco,
   collectionRef: React.MutableRefObject<editor.IEditorDecorationsCollection | null>,
-  errors: { line: number; message: string }[]
+  { errors, warnings }: ParseResult
 ) {
   const model = editorInstance.getModel();
   const maxLine = model ? Math.max(1, model.getLineCount()) : Number.MAX_SAFE_INTEGER;
-  const decorations = errors.map(error => {
-    const line = Math.min(Math.max(1, error.line || 1), maxLine);
-    return {
-      range: new monacoInstance.Range(line, 1, line, 1),
-      options: {
-        isWholeLine: true,
-        className: 'bg-red-500/10',
-        glyphMarginClassName: 'bg-red-500 rounded-full',
-        glyphMarginHoverMessage: { value: error.message },
-        overviewRuler: {
-          color: '#ef4444',
-          position: monacoInstance.editor.OverviewRulerLane.Right,
-        },
+  // One marker per line; an error outranks a warning on the same line
+  const lines = new Map<number, { isError: boolean; messages: string[] }>();
+  const collect = (diagnostics: ParseResult['errors'], isError: boolean) => {
+    for (const { line: rawLine, message } of diagnostics) {
+      const line = Math.min(Math.max(1, rawLine || 1), maxLine);
+      const entry = lines.get(line) ?? { isError, messages: [] };
+      entry.messages.push(message);
+      lines.set(line, entry);
+    }
+  };
+  collect(errors, true);
+  collect(warnings ?? [], false);
+
+  const decorations = Array.from(lines, ([line, { isError, messages }]) => ({
+    range: new monacoInstance.Range(line, 1, line, 1),
+    options: {
+      isWholeLine: true,
+      // Plain classes from index.css: Monaco strips the "/10" of Tailwind
+      // opacity classes, which would paint the line in the solid color.
+      className: isError ? 'rule-line-error' : 'rule-line-warning',
+      glyphMarginClassName: isError ? 'rule-glyph-error' : 'rule-glyph-warning',
+      glyphMarginHoverMessage: messages.map((value) => ({ value })),
+      overviewRuler: {
+        color: isError ? '#ef4444' : '#f59e0b',
+        position: monacoInstance.editor.OverviewRulerLane.Right,
       },
-    };
-  });
+    },
+  }));
   if (!collectionRef.current) {
     collectionRef.current = editorInstance.createDecorationsCollection(decorations);
   } else {
@@ -70,6 +87,9 @@ export function RuleEditor({ className }: RuleEditorProps) {
 
   // Register whistle language
   const handleEditorWillMount = useCallback((monaco: Monaco) => {
+    if (languageRegistered) return;
+    languageRegistered = true;
+
     // Register the language
     monaco.languages.register({ id: WHISTLE_LANGUAGE_ID });
     
@@ -141,7 +161,7 @@ export function RuleEditor({ className }: RuleEditorProps) {
     // Save: Cmd/Ctrl+S — read via refs so the latest isDirty/save fn is used.
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
       if (isDirtyRef.current) {
-        saveCurrentGroupRef.current();
+        saveCurrentGroupRef.current().catch(() => {}); // shown by the page
       }
     });
     
@@ -194,13 +214,12 @@ export function RuleEditor({ className }: RuleEditorProps) {
     // Find: Cmd/Ctrl+F (built-in, but ensure it works)
     // Replace: Cmd/Ctrl+H (built-in, but ensure it works)
     
-    // Set initial decorations based on parse result
-    if (parseResult) {
-      applyDecorations(editor, monaco, decorationsCollectionRef, parseResult.errors);
-    } else {
-      decorationsCollectionRef.current?.clear();
+    // Set initial decorations. Read the store: parsing may have finished
+    // between the first render and the editor being ready.
+    const latest = useRulesStore.getState().parseResult;
+    if (latest) {
+      applyDecorations(editor, monaco, decorationsCollectionRef, latest);
     }
-  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Handle content change with debounced parsing
@@ -223,7 +242,7 @@ export function RuleEditor({ className }: RuleEditorProps) {
   useEffect(() => {
     if (editorRef.current && monacoRef.current) {
       if (parseResult) {
-        applyDecorations(editorRef.current, monacoRef.current, decorationsCollectionRef, parseResult.errors);
+        applyDecorations(editorRef.current, monacoRef.current, decorationsCollectionRef, parseResult);
       } else {
         decorationsCollectionRef.current?.clear();
       }

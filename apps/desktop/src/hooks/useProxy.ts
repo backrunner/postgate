@@ -1,7 +1,7 @@
 import { useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, UnlistenFn } from "@tauri-apps/api/event";
-import { useProxyStore } from "@/stores/proxy";
+import { applyPersistenceSetting, useProxyStore } from "@/stores/proxy";
 import { useCaptureStore, CapturedRequest, Protocol, RequestTiming } from "@/stores/capture";
 import { useStreamStore, StreamDirection, StreamMessageType } from "@/stores/stream";
 
@@ -11,6 +11,7 @@ export interface ProxyConfig {
   enableQuic: boolean;
   quicPort: number | null;
   debugPort: number;
+  allowLan: boolean;
 }
 
 export interface ProxyStatusResponse {
@@ -119,11 +120,15 @@ function installProxyListeners(): Promise<void> {
       // we don't need to capture actions/state refs up front. That keeps
       // the install path completely decoupled from React's render cycle.
       const handleRequestEvent = (payload: RequestEvent) => {
-        const { isPaused, queueRequest, queueUpdate } =
+        const { isPaused, queueRequest, queueUpdate, requestMap, _pendingRequests } =
           useCaptureStore.getState();
-        if (isPaused) return;
-
         const { id, eventType, data } = payload;
+
+        // While paused, ignore new requests but let the ones already listed
+        // finish; otherwise they would stay "Pending" forever.
+        if (isPaused && !requestMap.has(id) && !_pendingRequests.some((r) => r.id === id)) {
+          return;
+        }
 
         if (eventType === "started") {
           const mappedProtocol = mapProtocol(data.protocol);
@@ -248,10 +253,12 @@ function installProxyListeners(): Promise<void> {
               responseSize: data.responseSize ?? null,
               remoteAddr: data.remoteAddr || null,
               timing: data.timing ?? null,
+              error: data.error ?? null,
             });
           } else {
             queueUpdate(id, {
               responseStatus: data.responseStatus ?? 502,
+              error: data.error ?? null,
               ...(data.responseHeaders ? { responseHeaders: data.responseHeaders } : {}),
               durationMs: data.durationMs,
               ...(data.matchedRules?.length ? { matchedRules: data.matchedRules } : {}),
@@ -271,7 +278,6 @@ function installProxyListeners(): Promise<void> {
 
       unlisteners.push(
         await listen<RequestEvent[]>("proxy:request-batch", (event) => {
-          if (useCaptureStore.getState().isPaused) return;
           for (const item of event.payload) {
             handleRequestEvent(item);
           }
@@ -326,11 +332,22 @@ function installProxyListeners(): Promise<void> {
           const proxyStore = useProxyStore.getState();
           proxyStore.setStatus(payload.status);
           proxyStore.setError(payload.error ?? null);
+          proxyStore.setRunningAllowLan(payload.config?.allowLan ?? null);
           if (payload.config) {
-            proxyStore.setConfig(payload.config);
+            // Opening the proxy once from the CLI must not make the app do so
+            // from then on.
+            const { allowLan } = proxyStore.config;
+            proxyStore.setConfig({ ...payload.config, allowLan });
           } else if (payload.port > 0) {
             proxyStore.setConfig({ port: payload.port });
           }
+        })
+      );
+
+      // Keep the history setting in sync when changed externally (e.g. MCP)
+      unlisteners.push(
+        await listen<boolean>("proxy:persistence_changed", (event) => {
+          useProxyStore.getState().setPersistHistory(event.payload);
         })
       );
 
@@ -451,6 +468,7 @@ export function useProxy() {
         enableQuic: proxyConfig?.enableQuic ?? config.enableQuic,
         quicPort: proxyConfig?.quicPort ?? config.quicPort,
         debugPort: proxyConfig?.debugPort ?? config.debugPort,
+        allowLan: proxyConfig?.allowLan ?? config.allowLan,
       };
 
       const result = await invoke<ProxyStatusResponse>("start_proxy", {
@@ -493,6 +511,7 @@ export function useProxy() {
     try {
       const result = await invoke<ProxyStatusResponse>("get_proxy_status");
       setStatus(result.status);
+      useProxyStore.getState().setRunningAllowLan(result.config?.allowLan ?? null);
       return result;
     } catch (e) {
       console.error("Failed to get proxy status:", e);
@@ -514,6 +533,7 @@ export function useProxy() {
     _autoStarted = true;
 
     const init = async () => {
+      await applyPersistenceSetting();
       try {
         const result = await getStatus();
         // Auto-start if not already running
@@ -610,7 +630,7 @@ export function useRequestBody(requestId: string | null) {
 }
 
 export interface UnredactedCaptureHeaders {
-  requestHeaders: Record<string, string>;
+  requestHeaders: Record<string, string> | null;
   responseHeaders: Record<string, string> | null;
 }
 

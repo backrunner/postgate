@@ -63,11 +63,9 @@ export const useValuesStore = create<ValuesState>((set, get) => ({
   },
 
   selectValue: (name) => {
-    const { values, isDirty } = get();
-    if (isDirty) {
-      // Mirror the Rules page: switching away discards pending edits. The
-      // caller is responsible for confirming if that's not desired.
-    }
+    const { values, selectedName } = get();
+    // Re-selecting the open value must not reset its editor
+    if (name !== null && name === selectedName) return;
     if (name === null) {
       set({ selectedName: null, editorContent: '', isDirty: false });
       return;
@@ -105,9 +103,17 @@ export const useValuesStore = create<ValuesState>((set, get) => ({
         values.push(saved);
       }
       values.sort((a, b) => a.name.localeCompare(b.name));
-      set({ values, isDirty: false });
+      // Text typed while the save was running is still unsaved
+      const current = get();
+      set({
+        values,
+        isDirty:
+          current.selectedName === saved.name
+            ? current.editorContent !== editorContent
+            : current.isDirty,
+      });
     } catch (e) {
-      set({ error: String(e) });
+      set({ error: `Failed to save: ${e}` });
       throw e;
     }
   },
@@ -121,6 +127,11 @@ export const useValuesStore = create<ValuesState>((set, get) => ({
   },
 
   createValue: async (name, content = '') => {
+    // save_value overwrites, so check against the current list first
+    const existing = await invoke<ValueEntry[]>('list_values');
+    if (existing.some((v) => v.name === name)) {
+      throw new Error(`A value named "${name}" already exists.`);
+    }
     const saved = await invoke<ValueEntry>('save_value', { name, content });
     const values = [...get().values.filter((v) => v.name !== saved.name), saved];
     values.sort((a, b) => a.name.localeCompare(b.name));

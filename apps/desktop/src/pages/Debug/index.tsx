@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { PanelEmptyState } from "@/components/layout/PanelEmptyState";
 import { WorkspaceSidebar } from "@/components/layout/WorkspaceSidebar";
@@ -18,6 +19,7 @@ import {
   cleanupDebugListeners,
 } from "@/stores/debug";
 import { cn } from "@/lib/utils";
+import { PageDataPanel } from "./PageDataPanel";
 
 export function DebugPage() {
   const {
@@ -135,12 +137,31 @@ export function DebugPage() {
         </WorkspaceSidebar>
 
         {/* DevTools panel */}
-        <div className="flex-1 flex flex-col bg-background/65">
-          <DevToolsPanel 
-            sessions={sessions} 
-            selectedSessionId={selectedSessionId}
-            status={status}
-          />
+        <div className="flex-1 flex flex-col min-w-0 bg-background/65">
+          {sessions.length === 0 ? (
+            <DevToolsPanel sessions={sessions} selectedSessionId={selectedSessionId} status={status} />
+          ) : (
+            <Tabs defaultValue="devtools" className="flex min-h-0 flex-1 flex-col">
+              <TabsList className="mx-3 my-2 w-fit">
+                <TabsTrigger value="devtools">Connect</TabsTrigger>
+                <TabsTrigger value="console">Console</TabsTrigger>
+                <TabsTrigger value="errors">Errors</TabsTrigger>
+                <TabsTrigger value="network">Network</TabsTrigger>
+              </TabsList>
+              <TabsContent value="devtools" className="mt-0 min-h-0 flex-1 border-t">
+                <DevToolsPanel sessions={sessions} selectedSessionId={selectedSessionId} status={status} />
+              </TabsContent>
+              {(["console", "errors", "network"] as const).map((kind) => (
+                <TabsContent
+                  key={kind}
+                  value={kind}
+                  className="mt-0 min-h-0 flex-1 border-t data-[state=active]:flex data-[state=active]:flex-col"
+                >
+                  <PageDataPanel kind={kind} />
+                </TabsContent>
+              ))}
+            </Tabs>
+          )}
         </div>
       </div>
     </div>

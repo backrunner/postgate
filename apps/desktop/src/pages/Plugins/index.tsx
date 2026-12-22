@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import {
   Puzzle,
@@ -138,15 +139,9 @@ export function PluginsPage() {
   };
 
   const openPluginsDir = () => {
-    if (pluginsDir) {
-      import("@tauri-apps/plugin-shell")
-        .then(({ open }) => {
-          open(pluginsDir);
-        })
-        .catch(() => {
-          navigator.clipboard.writeText(pluginsDir);
-        });
-    }
+    invoke("open_plugins_dir").catch((error) => {
+      usePluginsStore.setState({ error: `Failed to open the plugins folder: ${error}` });
+    });
   };
 
   const openPluginDocs = () => {

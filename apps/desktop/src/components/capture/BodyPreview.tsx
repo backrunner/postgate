@@ -3,6 +3,8 @@ import { Copy, Download, Image, FileText, Code, Eye, EyeOff, ChevronRight, Chevr
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn, formatBytes } from '@/lib/utils';
+import { parseJsonLossless, RawNumber } from '@/lib/json';
+import { saveFile } from '@/lib/saveFile';
 
 interface BodyPreviewProps {
   body: Uint8Array | null;
@@ -35,9 +37,11 @@ export function BodyPreview({ body, contentType, loading, className }: BodyPrevi
   const [wordWrap, setWordWrap] = useState(true);
   /** User override: render anyway even if the body is above the decode limit. */
   const [forceRender, setForceRender] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   useEffect(() => {
     setViewMode('pretty');
+    setDownloadError(null);
     setForceRender(false);
   }, [body, contentType]);
 
@@ -69,11 +73,14 @@ export function BodyPreview({ body, contentType, loading, className }: BodyPrevi
     let parsed: unknown = null;
     let jsonParsed = false;
 
-    if (isText || !contentType) {
+    // Types not known to be text (form data, octet-stream, ...) are still shown
+    // as text when the bytes are clean UTF-8 without control characters.
+    if (isText || !isImage) {
       try {
         const decoded = new TextDecoder('utf-8', { fatal: !isText }).decode(body);
-        const hasBinaryNullByte = !isText && body.some((byte) => byte === 0);
-        if (!hasBinaryNullByte) {
+        const hasControlBytes =
+          !isText && body.some((byte) => byte < 32 && (byte < 9 || byte > 13));
+        if (!hasControlBytes) {
           text = decoded;
 
           // Only JSON-parse if under the parse budget — big JSON blobs will
@@ -83,7 +90,7 @@ export function BodyPreview({ body, contentType, loading, className }: BodyPrevi
           const looksLikeJson = trimmed.startsWith('{') || trimmed.startsWith('[');
           if (jsonBudget && (isJson || looksLikeJson)) {
             try {
-              parsed = JSON.parse(text);
+              parsed = parseJsonLossless(text);
               jsonParsed = true;
             } catch {
               // Not valid JSON
@@ -140,16 +147,14 @@ export function BodyPreview({ body, contentType, loading, className }: BodyPrevi
     }
   };
 
-  const downloadBody = () => {
+  const downloadBody = async () => {
     if (!body) return;
-    
-    const blob = new Blob([new Uint8Array(body)], { type: contentType || 'application/octet-stream' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `body.${getExtension(contentType)}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setDownloadError(null);
+    try {
+      await saveFile(`body.${getExtension(contentType)}`, body);
+    } catch (error) {
+      setDownloadError(String(error));
+    }
   };
 
   if (loading) {
@@ -216,6 +221,10 @@ export function BodyPreview({ body, contentType, loading, className }: BodyPrevi
           </Button>
         </div>
       </div>
+
+      {downloadError && (
+        <div className="px-3 py-1.5 border-b text-xs text-destructive break-all">{downloadError}</div>
+      )}
 
       {/* Content */}
       {contentInfo.type === 'too-large' ? (
@@ -341,7 +350,7 @@ function JsonNode({ value, name, depth, defaultExpanded = false }: JsonNodeProps
   }
 
   // Render number
-  if (typeof value === 'number') {
+  if (typeof value === 'number' || value instanceof RawNumber) {
     return (
       <div className="flex items-center" style={{ paddingLeft: indent }}>
         {name !== null && (
@@ -350,7 +359,9 @@ function JsonNode({ value, name, depth, defaultExpanded = false }: JsonNodeProps
             <span className="text-muted-foreground mx-1">:</span>
           </>
         )}
-        <span className="text-emerald-600 dark:text-emerald-400">{value}</span>
+        <span className="text-emerald-600 dark:text-emerald-400">
+          {value instanceof RawNumber ? value.source : value}
+        </span>
       </div>
     );
   }

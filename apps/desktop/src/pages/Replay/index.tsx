@@ -9,6 +9,8 @@ import {
   MoreHorizontal,
   Trash2,
   Copy,
+  Pencil,
+  FolderInput,
   Loader2,
   Play,
   Save,
@@ -32,7 +34,27 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Select,
   SelectContent,
@@ -41,7 +63,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  hasUnsavedReplayEdits,
   useReplayStore,
+  Collection,
   SavedRequest,
   CollectionNode,
   KeyValuePair,
@@ -49,14 +73,23 @@ import {
   RequestBody,
   RequestHistory,
 } from "@/stores/replay";
+import { ErrorBanner } from "@/components/layout/ErrorBanner";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { PanelEmptyState } from "@/components/layout/PanelEmptyState";
 import { WorkspaceSidebar } from "@/components/layout/WorkspaceSidebar";
+import { useDiscardConfirm } from "@/hooks/useDiscardConfirm";
+import { parseJsonLossless, RawNumber } from "@/lib/json";
 import { cn, getMethodClass, getStatusClass, formatDuration, formatBytes } from "@/lib/utils";
+
+/** What the rename dialog is editing. */
+type RenameTarget =
+  | { kind: "request"; request: SavedRequest }
+  | { kind: "collection"; collection: Collection };
 
 export function ReplayPage() {
   const {
     tree,
+    collections,
     selectedRequest,
     currentRequest,
     response,
@@ -64,15 +97,20 @@ export function ReplayPage() {
     isLoading,
     isExecuting,
     error,
+    actionError,
     fetchTree,
     fetchHistory,
     createCollection,
+    updateCollection,
     deleteCollection,
     selectRequest,
     createRequest,
     updateRequest,
+    renameRequest,
     deleteRequest,
     duplicateRequest,
+    moveRequest,
+    clearHistory,
     updateCurrentRequest,
     executeRequest,
     loadHistoryItem,
@@ -83,6 +121,24 @@ export function ReplayPage() {
   const [expandedCollections, setExpandedCollections] = useState<Set<string>>(new Set());
   const [filter, setFilter] = useState("");
   const [responseTab, setResponseTab] = useState<"response" | "history">("response");
+
+  const [renameTarget, setRenameTarget] = useState<RenameTarget | null>(null);
+  const [renameInput, setRenameInput] = useState("");
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const [collectionToDelete, setCollectionToDelete] = useState<Collection | null>(null);
+  const [confirmClearHistory, setConfirmClearHistory] = useState(false);
+  const { confirmDiscard, discardDialog } = useDiscardConfirm(hasUnsavedReplayEdits);
+
+  /** Run a store action and show its failure in the error banner. */
+  const attempt = async (label: string, action: () => Promise<unknown>) => {
+    try {
+      await action();
+      return true;
+    } catch (e) {
+      useReplayStore.setState({ actionError: `${label}: ${e}` });
+      return false;
+    }
+  };
 
   // Filter history for current request
   const currentHistory = useMemo(() => {
@@ -107,24 +163,64 @@ export function ReplayPage() {
 
   const handleCreateCollection = async () => {
     if (!newCollectionName.trim()) return;
-    await createCollection(newCollectionName.trim());
+    const created = await attempt("Failed to create collection", () =>
+      createCollection(newCollectionName.trim())
+    );
+    if (!created) return;
     setNewCollectionName("");
     setShowNewCollection(false);
   };
 
-  const handleNewRequest = async (collectionId?: string) => {
-    await createRequest({
-      name: "New Request",
-      method: "GET",
-      url: "",
-    }, collectionId || undefined);
+  const handleNewRequest = (collectionId?: string) =>
+    confirmDiscard(() =>
+      void attempt("Failed to create request", () =>
+        createRequest({
+          name: "New Request",
+          method: "GET",
+          url: "",
+        }, collectionId || undefined)
+      )
+    );
+
+  const handleSave = () =>
+    attempt("Failed to save request", () =>
+      currentRequest.id ? updateRequest(currentRequest) : createRequest(currentRequest)
+    );
+
+  const handleSelect = (request: SavedRequest) => {
+    if (request.id === selectedRequest?.id) return;
+    confirmDiscard(() => selectRequest(request));
   };
 
-  const handleSave = async () => {
-    if (currentRequest.id) {
-      await updateRequest(currentRequest);
-    } else {
-      await createRequest(currentRequest);
+  const handleDelete = (id: string) =>
+    void attempt("Failed to delete request", () => deleteRequest(id));
+
+  const handleDuplicate = (id: string) =>
+    confirmDiscard(() =>
+      void attempt("Failed to duplicate request", () => duplicateRequest(id))
+    );
+
+  const handleMove = (id: string, collectionId: string | null) =>
+    void attempt("Failed to move request", () => moveRequest(id, collectionId));
+
+  const openRename = (target: RenameTarget) => {
+    setRenameTarget(target);
+    setRenameInput(target.kind === "request" ? target.request.name : target.collection.name);
+    setRenameError(null);
+  };
+
+  const handleRename = async () => {
+    const name = renameInput.trim();
+    if (!renameTarget || !name) return;
+    try {
+      if (renameTarget.kind === "request") {
+        await renameRequest(renameTarget.request, name);
+      } else {
+        await updateCollection(renameTarget.collection.id, name);
+      }
+      setRenameTarget(null);
+    } catch (e) {
+      setRenameError(String(e));
     }
   };
 
@@ -188,6 +284,11 @@ export function ReplayPage() {
     <div className="flex h-full flex-col">
       {/* Unified page header */}
       <PageHeader icon={Send} title="Replay" />
+
+      <ErrorBanner
+        message={actionError}
+        onDismiss={() => useReplayStore.setState({ actionError: null })}
+      />
 
       <div className="flex flex-1 overflow-hidden">
       <WorkspaceSidebar
@@ -264,9 +365,12 @@ export function ReplayPage() {
                   key={request.id}
                   request={request}
                   isSelected={selectedRequest?.id === request.id}
-                  onSelect={() => selectRequest(request)}
-                  onDelete={() => deleteRequest(request.id)}
-                  onDuplicate={() => duplicateRequest(request.id)}
+                  collections={collections}
+                  onSelect={() => handleSelect(request)}
+                  onRename={() => openRename({ kind: "request", request })}
+                  onMove={(collectionId) => handleMove(request.id, collectionId)}
+                  onDelete={() => handleDelete(request.id)}
+                  onDuplicate={() => handleDuplicate(request.id)}
                 />
               ))}
               
@@ -278,10 +382,13 @@ export function ReplayPage() {
                   selectedId={selectedRequest?.id}
                   expanded={effectiveExpanded}
                   onToggle={toggleCollection}
-                  onSelect={selectRequest}
-                  onDelete={deleteRequest}
-                  onDuplicate={duplicateRequest}
-                  onDeleteCollection={deleteCollection}
+                  collections={collections}
+                  onSelect={handleSelect}
+                  onRename={openRename}
+                  onMove={handleMove}
+                  onDelete={handleDelete}
+                  onDuplicate={handleDuplicate}
+                  onDeleteCollection={setCollectionToDelete}
                   onNewRequest={handleNewRequest}
                 />
               ))}
@@ -461,6 +568,17 @@ export function ReplayPage() {
                       )}
                     </button>
                   </div>
+                  {responseTab === "history" && history.length > 0 && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-6 px-2 gap-1 text-[11px] text-muted-foreground hover:text-destructive"
+                      onClick={() => setConfirmClearHistory(true)}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Clear
+                    </Button>
+                  )}
                   {responseTab === "response" && response && (
                     <div className="flex items-center gap-3 text-xs">
                       <Badge variant="outline" className={cn("rounded-sm px-1.5 py-0.5", getStatusClass(response.status))}>
@@ -551,7 +669,7 @@ export function ReplayPage() {
                 ) : (
                   <HistoryPanel 
                     history={currentHistory} 
-                    onSelect={loadHistoryItem}
+                    onSelect={(item) => confirmDiscard(() => loadHistoryItem(item))}
                   />
                 )}
               </div>
@@ -579,6 +697,83 @@ export function ReplayPage() {
         )}
       </div>
       </div>
+
+      {discardDialog}
+
+      {/* Rename request / collection */}
+      <Dialog open={!!renameTarget} onOpenChange={(open) => !open && setRenameTarget(null)}>
+        <DialogContent className="sm:max-w-[400px]" aria-describedby={undefined}>
+          <DialogHeader>
+            <DialogTitle>
+              {renameTarget?.kind === "collection" ? "Rename Collection" : "Rename Request"}
+            </DialogTitle>
+          </DialogHeader>
+          <div className="py-4">
+            <Input
+              value={renameInput}
+              onChange={(e) => setRenameInput(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && void handleRename()}
+              autoFocus
+            />
+            {renameError && <p className="mt-2 text-xs text-destructive break-all">{renameError}</p>}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setRenameTarget(null)}>
+              Cancel
+            </Button>
+            <Button onClick={() => void handleRename()} disabled={!renameInput.trim()}>
+              Rename
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <AlertDialog
+        open={!!collectionToDelete}
+        onOpenChange={(open) => !open && setCollectionToDelete(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete Collection</AlertDialogTitle>
+            <AlertDialogDescription>
+              Delete "{collectionToDelete?.name}" and every request and sub-collection in it?
+              This action cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => {
+                const id = collectionToDelete?.id;
+                if (id) void attempt("Failed to delete collection", () => deleteCollection(id));
+              }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              Delete
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={confirmClearHistory} onOpenChange={setConfirmClearHistory}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Clear History</AlertDialogTitle>
+            <AlertDialogDescription>
+              Delete the replay history of all requests? This action cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => void attempt("Failed to clear history", clearHistory)}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              Clear
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }
@@ -589,10 +784,13 @@ interface CollectionItemProps {
   selectedId?: string;
   expanded: Set<string>;
   onToggle: (id: string) => void;
+  collections: Collection[];
   onSelect: (request: SavedRequest) => void;
+  onRename: (target: RenameTarget) => void;
+  onMove: (id: string, collectionId: string | null) => void;
   onDelete: (id: string) => void;
   onDuplicate: (id: string) => void;
-  onDeleteCollection: (id: string) => void;
+  onDeleteCollection: (collection: Collection) => void;
   onNewRequest: (collectionId: string) => void;
   depth?: number;
 }
@@ -602,7 +800,10 @@ function CollectionItem({
   selectedId,
   expanded,
   onToggle,
+  collections,
   onSelect,
+  onRename,
+  onMove,
   onDelete,
   onDuplicate,
   onDeleteCollection,
@@ -623,8 +824,13 @@ function CollectionItem({
         >
           {isExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
         </button>
-        <Folder className="h-3.5 w-3.5 text-muted-foreground" />
-        <span className="text-xs font-medium flex-1 truncate text-foreground/80">{node.collection.name}</span>
+        <div
+          className="flex flex-1 min-w-0 items-center gap-1.5"
+          onClick={() => onToggle(node.collection.id)}
+        >
+          <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span className="text-xs font-medium flex-1 truncate text-foreground/80">{node.collection.name}</span>
+        </div>
         
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -637,8 +843,12 @@ function CollectionItem({
               <FilePlus className="h-3.5 w-3.5 mr-2" />
               New Request
             </DropdownMenuItem>
+            <DropdownMenuItem onClick={() => onRename({ kind: "collection", collection: node.collection })}>
+              <Pencil className="h-3.5 w-3.5 mr-2" />
+              Rename
+            </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => onDeleteCollection(node.collection.id)} className="text-destructive focus:text-destructive">
+            <DropdownMenuItem onClick={() => onDeleteCollection(node.collection)} className="text-destructive focus:text-destructive">
               <Trash2 className="h-3.5 w-3.5 mr-2" />
               Delete
             </DropdownMenuItem>
@@ -653,7 +863,10 @@ function CollectionItem({
               key={request.id}
               request={request}
               isSelected={selectedId === request.id}
+              collections={collections}
               onSelect={() => onSelect(request)}
+              onRename={() => onRename({ kind: "request", request })}
+              onMove={(collectionId) => onMove(request.id, collectionId)}
               onDelete={() => onDelete(request.id)}
               onDuplicate={() => onDuplicate(request.id)}
               depth={depth + 1}
@@ -666,7 +879,10 @@ function CollectionItem({
               selectedId={selectedId}
               expanded={expanded}
               onToggle={onToggle}
+              collections={collections}
               onSelect={onSelect}
+              onRename={onRename}
+              onMove={onMove}
               onDelete={onDelete}
               onDuplicate={onDuplicate}
               onDeleteCollection={onDeleteCollection}
@@ -684,13 +900,26 @@ function CollectionItem({
 interface RequestItemProps {
   request: SavedRequest;
   isSelected: boolean;
+  collections: Collection[];
   onSelect: () => void;
+  onRename: () => void;
+  onMove: (collectionId: string | null) => void;
   onDelete: () => void;
   onDuplicate: () => void;
   depth?: number;
 }
 
-function RequestItem({ request, isSelected, onSelect, onDelete, onDuplicate, depth = 0 }: RequestItemProps) {
+function RequestItem({
+  request,
+  isSelected,
+  collections,
+  onSelect,
+  onRename,
+  onMove,
+  onDelete,
+  onDuplicate,
+  depth = 0,
+}: RequestItemProps) {
   return (
     <div
       className={cn(
@@ -721,6 +950,38 @@ function RequestItem({ request, isSelected, onSelect, onDelete, onDuplicate, dep
             <Copy className="h-3.5 w-3.5 mr-2" />
             Duplicate
           </DropdownMenuItem>
+          <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onRename(); }}>
+            <Pencil className="h-3.5 w-3.5 mr-2" />
+            Rename
+          </DropdownMenuItem>
+          {(collections.length > 0 || request.collection_id) && (
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger onClick={(e) => e.stopPropagation()}>
+                <FolderInput className="h-3.5 w-3.5 mr-2" />
+                Move to
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent
+                className="max-h-64 overflow-y-auto"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <DropdownMenuItem
+                  disabled={!request.collection_id}
+                  onClick={() => onMove(null)}
+                >
+                  No collection
+                </DropdownMenuItem>
+                {collections.map((collection) => (
+                  <DropdownMenuItem
+                    key={collection.id}
+                    disabled={collection.id === request.collection_id}
+                    onClick={() => onMove(collection.id)}
+                  >
+                    {collection.name}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
+          )}
           <DropdownMenuSeparator />
           <DropdownMenuItem onClick={(e) => { e.stopPropagation(); onDelete(); }} className="text-destructive focus:text-destructive">
             <Trash2 className="h-3.5 w-3.5 mr-2" />
@@ -1169,7 +1430,7 @@ function ResponseBodyView({ body, contentType, bodyIsBase64 = false }: ResponseB
     let html: string;
     if (isJsonContent) {
       try {
-        const parsed = JSON.parse(body);
+        const parsed = parseJsonLossless(body);
         html = highlightJson(parsed, 0);
       } catch {
         // Not valid JSON, show as-is
@@ -1240,12 +1501,16 @@ function highlightJson(value: unknown, indent: number): string {
     return `<span class="text-emerald-500">${value}</span>`;
   }
 
+  if (value instanceof RawNumber) {
+    return `<span class="text-emerald-500">${value.source}</span>`;
+  }
+
   if (typeof value === "string") {
-    const escaped = escapeHtml(value);
+    const escaped = escapeHtml(JSON.stringify(value));
     if (value.match(/^https?:\/\//)) {
-      return `<span class="text-sky-500">"${escaped}"</span>`;
+      return `<span class="text-sky-500">${escaped}</span>`;
     }
-    return `<span class="text-amber-500">"${escaped}"</span>`;
+    return `<span class="text-amber-500">${escaped}</span>`;
   }
 
   if (Array.isArray(value)) {
@@ -1262,7 +1527,7 @@ function highlightJson(value: unknown, indent: number): string {
       return "{}";
     }
     const items = entries.map(([key, val]) => {
-      return `${spaces}  <span class="text-purple-500">"${escapeHtml(key)}"</span>: ${highlightJson(val, indent + 1)}`;
+      return `${spaces}  <span class="text-purple-500">${escapeHtml(JSON.stringify(key))}</span>: ${highlightJson(val, indent + 1)}`;
     });
     return `{\n${items.join(",\n")}\n${spaces}}`;
   }

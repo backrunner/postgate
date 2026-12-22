@@ -34,8 +34,8 @@ function parseCookieHeader(cookieHeader: string): ParsedCookie[] {
 function parseSetCookieHeader(setCookieHeader: string): ParsedCookie[] {
   if (!setCookieHeader) return [];
 
-  // Set-Cookie values could be multiple joined by comma (though usually one per header)
-  return setCookieHeader.split(/,(?=[^;]*=)/).map((cookie) => {
+  // Repeated Set-Cookie headers are captured joined with newlines
+  return setCookieHeader.split("\n").map((cookie) => {
     const parts = cookie.split(";").map((p) => p.trim());
     const [nameValue, ...attrParts] = parts;
     const [name, ...valueParts] = nameValue.split("=");

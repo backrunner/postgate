@@ -91,7 +91,10 @@ interface ReplayState {
   // UI state
   isLoading: boolean;
   isExecuting: boolean;
+  /** Why the current request failed to send. */
   error: string | null;
+  /** Why something else (loading, saving, moving, ...) failed. */
+  actionError: string | null;
   
   // Actions
   fetchTree: () => Promise<void>;
@@ -106,6 +109,7 @@ interface ReplayState {
   selectRequest: (request: SavedRequest | null) => void;
   createRequest: (request: Partial<SavedRequest>, collectionId?: string) => Promise<SavedRequest>;
   updateRequest: (request: SavedRequest) => Promise<void>;
+  renameRequest: (request: SavedRequest, name: string) => Promise<void>;
   deleteRequest: (id: string) => Promise<void>;
   duplicateRequest: (id: string) => Promise<SavedRequest>;
   moveRequest: (requestId: string, collectionId: string | null) => Promise<void>;
@@ -124,7 +128,7 @@ interface ReplayState {
   loadHistoryItem: (historyItem: RequestHistory) => void;
   
   // Import
-  importFromCapture: (data: { id?: string; method: string; url: string; path: string; request_headers?: Record<string, string> }, collectionId?: string) => Promise<SavedRequest>;
+  importFromCapture: (data: { id?: string; method: string; url: string; path: string; request_headers?: Record<string, string>; body?: Uint8Array | null }, collectionId?: string) => Promise<SavedRequest>;
 
   // Live backend sync
   setupEventListeners: () => Promise<UnlistenFn[]>;
@@ -143,6 +147,50 @@ const defaultRequest: SavedRequest = {
   updated_at: 0,
 };
 
+/** Bumped whenever a running request stops belonging to what is on screen. */
+let _runSeq = 0;
+
+/** State for a newly opened request: no response, and any running one ignored. */
+function resetRun() {
+  _runSeq += 1;
+  return { response: null, error: null, isExecuting: false };
+}
+
+/** Carry the edits made on top of `base` over to `next`. */
+function rebaseEdits(edited: SavedRequest, base: SavedRequest, next: SavedRequest): SavedRequest {
+  const result: SavedRequest = { ...next };
+  const keepEdit = <K extends keyof SavedRequest>(key: K) => {
+    if (JSON.stringify(edited[key]) !== JSON.stringify(base[key])) result[key] = edited[key];
+  };
+  (Object.keys(edited) as (keyof SavedRequest)[]).forEach(keepEdit);
+  return result;
+}
+
+/** True when the open request differs from its saved version. */
+export function hasUnsavedReplayEdits(): boolean {
+  const { selectedRequest, currentRequest } = useReplayStore.getState();
+  if (!selectedRequest || selectedRequest.id !== currentRequest.id) return false;
+  return (Object.keys(currentRequest) as (keyof SavedRequest)[]).some(
+    (key) => key !== 'updated_at' && JSON.stringify(currentRequest[key]) !== JSON.stringify(selectedRequest[key])
+  );
+}
+
+/** Body for a request whose bytes only exist in the frontend. */
+function bodyFromBytes(bytes: Uint8Array, contentType: string): RequestBody {
+  try {
+    const content = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return contentType.toLowerCase().includes('json')
+      ? { type: 'json', content }
+      : { type: 'raw', content, contentType: contentType || 'text/plain' };
+  } catch {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return { type: 'binary', data: btoa(binary) };
+  }
+}
+
 export const useReplayStore = create<ReplayState>((set, get) => ({
   tree: null,
   collections: [],
@@ -153,13 +201,14 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
   isLoading: false,
   isExecuting: false,
   error: null,
+  actionError: null,
 
   fetchTree: async () => {
-    set({ isLoading: true, error: null });
+    set({ isLoading: true });
     try {
       const tree = await invoke<CollectionTree>('get_collection_tree');
       const collections = await invoke<Collection[]>('get_collections');
-      const { selectedRequest } = get();
+      const { selectedRequest, currentRequest } = get();
       if (selectedRequest) {
         const findInNodes = (nodes: CollectionNode[]): SavedRequest | undefined => {
           for (const node of nodes) {
@@ -178,15 +227,26 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
             selectedRequest: null,
             currentRequest: { ...defaultRequest },
             isLoading: false,
+            ...resetRun(),
           });
         } else {
-          set({ tree, collections, selectedRequest: updated, isLoading: false });
+          set({
+            tree,
+            collections,
+            selectedRequest: updated,
+            // Pick up a new name or collection without dropping unsaved edits
+            currentRequest:
+              currentRequest.id === selectedRequest.id
+                ? rebaseEdits(currentRequest, selectedRequest, updated)
+                : currentRequest,
+            isLoading: false,
+          });
         }
       } else {
         set({ tree, collections, isLoading: false });
       }
     } catch (error) {
-      set({ error: String(error), isLoading: false });
+      set({ actionError: `Failed to load requests: ${error}`, isLoading: false });
     }
   },
 
@@ -219,10 +279,12 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
   },
 
   selectRequest: (request: SavedRequest | null) => {
+    // Re-selecting the open request must not reset its editor
+    if (request && request.id === get().selectedRequest?.id) return;
     set({ 
       selectedRequest: request, 
       currentRequest: request ? { ...request } : { ...defaultRequest },
-      response: null,
+      ...resetRun(),
     });
   },
 
@@ -234,14 +296,20 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
     };
     const saved = await invoke<SavedRequest>('create_saved_request', { request: newRequest });
     await get().fetchTree();
-    set({ selectedRequest: saved, currentRequest: { ...saved } });
+    set({ selectedRequest: saved, currentRequest: { ...saved }, ...resetRun() });
     return saved;
   },
 
   updateRequest: async (request: SavedRequest) => {
     await invoke('update_saved_request', { request });
+    // fetchTree then keeps whatever was typed while the save was running
+    if (get().selectedRequest?.id === request.id) set({ selectedRequest: request });
     await get().fetchTree();
-    set({ selectedRequest: request, currentRequest: { ...request } });
+  },
+
+  renameRequest: async (request: SavedRequest, name: string) => {
+    await invoke('update_saved_request', { request: { ...request, name } });
+    await get().fetchTree();
   },
 
   deleteRequest: async (id: string) => {
@@ -249,14 +317,14 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
     await get().fetchTree();
     const { selectedRequest } = get();
     if (selectedRequest?.id === id) {
-      set({ selectedRequest: null, currentRequest: { ...defaultRequest } });
+      set({ selectedRequest: null, currentRequest: { ...defaultRequest }, ...resetRun() });
     }
   },
 
   duplicateRequest: async (id: string) => {
     const duplicate = await invoke<SavedRequest>('duplicate_request', { id });
     await get().fetchTree();
-    set({ selectedRequest: duplicate, currentRequest: { ...duplicate } });
+    set({ selectedRequest: duplicate, currentRequest: { ...duplicate }, ...resetRun() });
     return duplicate;
   },
 
@@ -276,17 +344,18 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
 
   executeRequest: async () => {
     const { currentRequest } = get();
+    const run = ++_runSeq;
     set({ isExecuting: true, error: null, response: null });
     
     try {
       const response = await invoke<ReplayResponse>('execute_saved_request', { 
         request: currentRequest 
       });
-      set({ response });
+      if (run === _runSeq) set({ response });
     } catch (error) {
-      set({ error: String(error) });
+      if (run === _runSeq) set({ error: String(error) });
     } finally {
-      set({ isExecuting: false });
+      if (run === _runSeq) set({ isExecuting: false });
       await get().fetchHistory();
     }
   },
@@ -307,6 +376,7 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
 
   loadHistoryItem: (historyItem: RequestHistory) => {
     set({
+      ...resetRun(),
       currentRequest: { ...historyItem.request },
       response: historyItem.response,
       error: historyItem.error,
@@ -314,12 +384,19 @@ export const useReplayStore = create<ReplayState>((set, get) => ({
   },
 
   importFromCapture: async (data, collectionId) => {
-    const request = await invoke<SavedRequest>('import_from_capture', {
-      capturedRequest: data,
+    const { body, ...capturedRequest } = data;
+    let request = await invoke<SavedRequest>('import_from_capture', {
+      capturedRequest,
       collectionId: collectionId || null,
     });
+    if (body && body.length > 0) {
+      const contentType =
+        request.headers.find((h) => h.key.toLowerCase() === 'content-type')?.value ?? '';
+      request = { ...request, body: bodyFromBytes(body, contentType) };
+      await invoke('update_saved_request', { request });
+    }
     await get().fetchTree();
-    set({ selectedRequest: request, currentRequest: { ...request } });
+    set({ selectedRequest: request, currentRequest: { ...request }, ...resetRun() });
     return request;
   },
 

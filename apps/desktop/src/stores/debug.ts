@@ -10,8 +10,8 @@ import { useProxyStore } from "./proxy";
 export type ConsoleLevel = "log" | "info" | "warn" | "error" | "debug" | "trace" | "clear";
 
 export interface ConsoleArg {
-  type: "string" | "number" | "boolean" | "null" | "undefined" | "object" | "array" | "function" | "symbol" | "error" | "element" | "circular" | "truncated";
-  value: unknown;
+  type: "string" | "number" | "boolean" | "null" | "undefined" | "object" | "array" | "function" | "symbol" | "bigint" | "date" | "regexp" | "error" | "element" | "circular" | "truncated" | "unknown";
+  value?: unknown;
 }
 
 export interface ConsoleLog {
@@ -116,6 +116,10 @@ interface DebugState {
   addLog: (log: ConsoleLog) => void;
 }
 
+/** The running sync, if any; see `syncWithRules`. */
+let _ruleSync: Promise<void> | null = null;
+let _ruleSyncAgain = false;
+
 export const useDebugStore = create<DebugState>((set, get) => ({
   // Initial state
   status: {
@@ -148,22 +152,37 @@ export const useDebugStore = create<DebugState>((set, get) => ({
     }
   },
 
-  syncWithRules: async () => {
-    try {
-      const hasDebugRules = await invoke<boolean>("has_active_debug_rules");
-      const currentStatus = await get().fetchStatus();
-      const debugPort = useProxyStore.getState().config.debugPort;
-
-      if (hasDebugRules && !currentStatus.is_running) {
-        // Start server if debug rules exist but server is not running
-        await get().startServer(debugPort);
-      } else if (!hasDebugRules && currentStatus.is_running) {
-        // Stop server if no debug rules but server is running
-        await get().stopServer();
-      }
-    } catch (e) {
-      set({ error: String(e) });
+  syncWithRules: () => {
+    // Callers overlap (page load, rule events, saves). Running them one at a
+    // time keeps two of them from both starting the server, where the second
+    // would fail with "already running". A call that arrives while a sync is
+    // running gets one more pass, so it still sees the latest rules.
+    if (_ruleSync) {
+      _ruleSyncAgain = true;
+      return _ruleSync;
     }
+    _ruleSync = (async () => {
+      do {
+        _ruleSyncAgain = false;
+        try {
+          const hasDebugRules = await invoke<boolean>("has_active_debug_rules");
+          const currentStatus = await get().fetchStatus();
+          const debugPort = useProxyStore.getState().config.debugPort;
+
+          if (hasDebugRules && !currentStatus.is_running) {
+            // Start server if debug rules exist but server is not running
+            await get().startServer(debugPort);
+          } else if (!hasDebugRules && currentStatus.is_running) {
+            // Stop server if no debug rules but server is running
+            await get().stopServer();
+          }
+        } catch (e) {
+          set({ error: String(e) });
+        }
+      } while (_ruleSyncAgain);
+      _ruleSync = null;
+    })();
+    return _ruleSync;
   },
 
   startServer: async (port?: number) => {
@@ -221,6 +240,8 @@ export const useDebugStore = create<DebugState>((set, get) => ({
         sessionId,
         limit: 1000,
       });
+      // The user may have picked another session in the meantime
+      if (get().selectedSessionId !== (sessionId ?? null)) return;
       set({ logs });
       applyFilters(get, set);
     } catch (e) {
@@ -240,6 +261,7 @@ export const useDebugStore = create<DebugState>((set, get) => ({
   fetchErrors: async (sessionId) => {
     try {
       const errors = await invoke<PageError[]>("get_page_errors", { sessionId });
+      if (get().selectedSessionId !== sessionId) return;
       set({ errors });
     } catch (e) {
       set({ error: String(e) });
@@ -249,6 +271,9 @@ export const useDebugStore = create<DebugState>((set, get) => ({
   fetchNetworkRequests: async (sessionId) => {
     try {
       const networkRequests = await invoke<PageNetworkRequest[]>("get_network_requests", { sessionId });
+      if (get().selectedSessionId !== sessionId) return;
+      // The backend returns them in no particular order
+      networkRequests.sort((a, b) => a.timestamp - b.timestamp);
       set({ networkRequests });
     } catch (e) {
       set({ error: String(e) });

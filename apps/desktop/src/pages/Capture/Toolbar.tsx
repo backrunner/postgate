@@ -15,11 +15,12 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useCaptureStore, useRequests } from "@/stores/capture";
-import { useProxyStore } from "@/stores/proxy";
+import { selectAllowLan, useProxyStore } from "@/stores/proxy";
 import { useProxy, fetchRequestBodyBytes, fetchResponseBodyBytes } from "@/hooks/useProxy";
 import { useState, useCallback, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { exportToHar, importFromHar } from "@/lib/export";
+import { ErrorBanner } from "@/components/layout/ErrorBanner";
 
 interface NetworkAddress {
   ip: string;
@@ -42,32 +43,34 @@ export function Toolbar() {
   const requests = useRequests();
   const status = useProxyStore((state) => state.status);
   const config = useProxyStore((state) => state.config);
+  const allowLan = useProxyStore(selectAllowLan);
   const proxyError = useProxyStore((state) => state.error);
   const setError = useProxyStore((state) => state.setError);
   const { startProxy, stopProxy } = useProxy();
   const [showFilters, setShowFilters] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [harError, setHarError] = useState<string | null>(null);
   const [addresses, setAddresses] = useState<NetworkAddress[]>([]);
+  const [addressesOpen, setAddressesOpen] = useState(false);
   const [copiedIp, setCopiedIp] = useState<string | null>(null);
 
   const isRunning = status === "running";
   const isTransitioning = status === "starting" || status === "stopping";
 
-  // Fetch network addresses on mount
+  // The computer's addresses change when it joins another network.
   useEffect(() => {
     invoke<NetworkAddress[]>("get_local_ip")
       .then(setAddresses)
       .catch(() => setAddresses([{ ip: "127.0.0.1", name: "Localhost", is_default: false }]));
-  }, []);
+  }, [addressesOpen, allowLan]);
 
-  // The proxy server binds to 127.0.0.1 by default, so only show addresses
-  // that are actually reachable for the current listener.
-  const proxyAddresses = addresses.filter((a) => a.ip === "127.0.0.1");
+  // Only show addresses that the proxy listens on.
+  const proxyAddresses = addresses.filter((a) => allowLan || a.ip === "127.0.0.1");
   const displayAddresses = proxyAddresses.length > 0
     ? proxyAddresses
     : [{ ip: "127.0.0.1", name: "Localhost", is_default: false }];
-  const defaultAddr = displayAddresses[0];
+  const defaultAddr = displayAddresses.find((a) => a.is_default) ?? displayAddresses[0];
   const displayIp = defaultAddr?.ip || "127.0.0.1";
 
   const handleToggleProxy = async () => {
@@ -91,13 +94,14 @@ export function Toolbar() {
 
   const handleImport = useCallback(async () => {
     setIsImporting(true);
+    setHarError(null);
     try {
       const importedRequests = await importFromHar();
       if (importedRequests.length > 0) {
         addRequests(importedRequests);
       }
     } catch (error) {
-      console.error("Failed to import HAR:", error);
+      setHarError(error instanceof Error ? error.message : String(error));
     } finally {
       setIsImporting(false);
     }
@@ -106,6 +110,7 @@ export function Toolbar() {
   const handleExportAllHar = useCallback(async () => {
     if (requests.length === 0 || isExporting) return;
     setIsExporting(true);
+    setHarError(null);
     try {
       const reqBodies = new Map<string, Uint8Array>();
       const resBodies = new Map<string, Uint8Array>();
@@ -129,9 +134,9 @@ export function Toolbar() {
           })
         );
       }
-      exportToHar(requests, reqBodies, resBodies);
+      await exportToHar(requests, reqBodies, resBodies);
     } catch (error) {
-      console.error("Failed to export HAR:", error);
+      setHarError(`Failed to export HAR: ${error}`);
     } finally {
       setIsExporting(false);
     }
@@ -163,6 +168,7 @@ export function Toolbar() {
           </Button>
         </div>
       )}
+      <ErrorBanner message={harError} onDismiss={() => setHarError(null)} />
       <div className="flex h-12 items-center gap-2 px-4">
         {/* Page identity — matches PageHeader treatment on other pages */}
         <div className="flex items-center gap-2 shrink-0">
@@ -216,7 +222,7 @@ export function Toolbar() {
         </Button>
 
         {/* Proxy Address with Popover */}
-        <Popover>
+        <Popover open={addressesOpen} onOpenChange={setAddressesOpen}>
           <PopoverTrigger asChild>
             <button
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-mono text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors cursor-pointer select-none"
@@ -257,6 +263,12 @@ export function Toolbar() {
                   </div>
                 </button>
               ))}
+              {allowLan && defaultAddr && (
+                <p className="max-w-[280px] px-2 py-1.5 text-[10px] text-muted-foreground">
+                  To set up another device, open http://{displayIp}:{config.port} on it while the
+                  proxy is running.
+                </p>
+              )}
             </div>
           </PopoverContent>
         </Popover>

@@ -1,5 +1,5 @@
 import { useState, useMemo } from 'react';
-import { MoreVertical, Trash2, Edit, Power, PowerOff, Pencil, FileCode, FolderOpen } from 'lucide-react';
+import { ArrowDown, ArrowUp, MoreVertical, Trash2, Edit, Power, PowerOff, Pencil, FileCode, FolderOpen } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
@@ -38,6 +38,7 @@ import {
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { PanelEmptyState } from '@/components/layout/PanelEmptyState';
 import { useRulesStore, RuleGroup } from '@/stores/rules';
+import { useDiscardConfirm } from '@/hooks/useDiscardConfirm';
 import { cn } from '@/lib/utils';
 
 interface RuleGroupListProps {
@@ -46,7 +47,17 @@ interface RuleGroupListProps {
 }
 
 export function RuleGroupList({ className, filter }: RuleGroupListProps) {
-  const { groups, selectedGroupId, selectGroup, toggleGroup, deleteGroup, renameGroup } = useRulesStore();
+  const {
+    groups,
+    selectedGroupId,
+    isReordering,
+    selectGroup,
+    toggleGroup,
+    moveGroup,
+    deleteGroup,
+    renameGroup,
+  } = useRulesStore();
+  const { confirmDiscard, discardDialog } = useDiscardConfirm(() => useRulesStore.getState().isDirty);
   
   // Filter groups
   const filteredGroups = useMemo(() => {
@@ -56,6 +67,11 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
       group.name.toLowerCase().includes(query) || group.folder?.toLowerCase().includes(query)
     );
   }, [groups, filter]);
+
+  // With a filter, the neighbour a group would swap with may be hidden
+  const canReorder = !isReordering && filteredGroups.length === groups.length;
+  const firstId = groups[0]?.id;
+  const lastId = groups[groups.length - 1]?.id;
 
   const sections = useMemo(() => {
     return filteredGroups.reduce<Array<{ folder: string | null; groups: RuleGroup[] }>>((result, group) => {
@@ -76,9 +92,19 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
   const [targetGroup, setTargetGroup] = useState<RuleGroup | null>(null);
   const [newName, setNewName] = useState('');
 
-  const handleToggle = async (e: React.MouseEvent, group: RuleGroup) => {
-    e.stopPropagation();
-    await toggleGroup(group.id, !group.enabled);
+  const [renameError, setRenameError] = useState<string | null>(null);
+
+  const handleSelect = (group: RuleGroup) => {
+    if (group.id === selectedGroupId) return;
+    confirmDiscard(() => selectGroup(group.id));
+  };
+
+  const handleToggle = async (group: RuleGroup) => {
+    try {
+      await toggleGroup(group.id, !group.enabled);
+    } catch (e) {
+      useRulesStore.setState({ error: `Failed to toggle "${group.name}": ${e}` });
+    }
   };
 
   const openDeleteDialog = (group: RuleGroup) => {
@@ -88,7 +114,11 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
 
   const handleDelete = async () => {
     if (targetGroup) {
-      await deleteGroup(targetGroup.id);
+      try {
+        await deleteGroup(targetGroup.id);
+      } catch (e) {
+        useRulesStore.setState({ error: `Failed to delete "${targetGroup.name}": ${e}` });
+      }
       setDeleteDialogOpen(false);
       setTargetGroup(null);
     }
@@ -97,12 +127,18 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
   const openRenameDialog = (group: RuleGroup) => {
     setTargetGroup(group);
     setNewName(group.name);
+    setRenameError(null);
     setRenameDialogOpen(true);
   };
 
   const handleRename = async () => {
     if (targetGroup && newName.trim()) {
-      await renameGroup(targetGroup.id, newName.trim());
+      try {
+        await renameGroup(targetGroup.id, newName.trim());
+      } catch (e) {
+        setRenameError(String(e));
+        return;
+      }
       setRenameDialogOpen(false);
       setTargetGroup(null);
       setNewName('');
@@ -128,12 +164,15 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
           ? 'bg-accent text-accent-foreground'
           : 'hover:bg-muted/50'
       )}
-      onClick={() => selectGroup(group.id)}
+      onClick={() => handleSelect(group)}
     >
       {/* Toggle switch */}
       <Switch
         checked={group.enabled}
-        onClick={(e) => handleToggle(e, group)}
+        onClick={(e) => {
+          e.stopPropagation();
+          void handleToggle(group);
+        }}
         className="scale-[0.7] shrink-0"
       />
       
@@ -162,8 +201,9 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
             <MoreVertical className="h-3 w-3" />
           </Button>
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end">
-          <DropdownMenuItem onClick={() => selectGroup(group.id)}>
+        {/* Menu clicks bubble through React to the row, which would select the group */}
+        <DropdownMenuContent align="end" onClick={(e) => e.stopPropagation()}>
+          <DropdownMenuItem onClick={() => handleSelect(group)}>
             <Edit className="h-4 w-4 mr-2" />
             Edit
           </DropdownMenuItem>
@@ -171,7 +211,7 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
             <Pencil className="h-4 w-4 mr-2" />
             Rename
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={() => toggleGroup(group.id, !group.enabled)}>
+          <DropdownMenuItem onClick={() => void handleToggle(group)}>
             {group.enabled ? (
               <>
                 <PowerOff className="h-4 w-4 mr-2" />
@@ -183,6 +223,20 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
                 Enable
               </>
             )}
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            disabled={!canReorder || group.id === firstId}
+            onClick={() => void moveGroup(group.id, -1)}
+          >
+            <ArrowUp className="h-4 w-4 mr-2" />
+            Move up
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            disabled={!canReorder || group.id === lastId}
+            onClick={() => void moveGroup(group.id, 1)}
+          >
+            <ArrowDown className="h-4 w-4 mr-2" />
+            Move down
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem
@@ -216,7 +270,7 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
                       {renderGroupItem(group)}
                     </ContextMenuTrigger>
                     <ContextMenuContent>
-                      <ContextMenuItem onClick={() => selectGroup(group.id)}>
+                      <ContextMenuItem onClick={() => handleSelect(group)}>
                         <Edit className="h-4 w-4 mr-2" />
                         Edit
                       </ContextMenuItem>
@@ -224,7 +278,7 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
                         <Pencil className="h-4 w-4 mr-2" />
                         Rename
                       </ContextMenuItem>
-                      <ContextMenuItem onClick={() => toggleGroup(group.id, !group.enabled)}>
+                      <ContextMenuItem onClick={() => void handleToggle(group)}>
                         {group.enabled ? (
                           <>
                             <PowerOff className="h-4 w-4 mr-2" />
@@ -236,6 +290,20 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
                             Enable
                           </>
                         )}
+                      </ContextMenuItem>
+                      <ContextMenuItem
+                        disabled={!canReorder || group.id === firstId}
+                        onClick={() => void moveGroup(group.id, -1)}
+                      >
+                        <ArrowUp className="h-4 w-4 mr-2" />
+                        Move up
+                      </ContextMenuItem>
+                      <ContextMenuItem
+                        disabled={!canReorder || group.id === lastId}
+                        onClick={() => void moveGroup(group.id, 1)}
+                      >
+                        <ArrowDown className="h-4 w-4 mr-2" />
+                        Move down
                       </ContextMenuItem>
                       <ContextMenuSeparator />
                       <ContextMenuItem
@@ -251,8 +319,13 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
               </div>
             </div>
           ))}
+          <p className="px-2 pt-2 text-[10px] leading-4 text-muted-foreground">
+            Rules apply from top to bottom. When two set the same thing, the first one wins.
+          </p>
         </div>
       </ScrollArea>
+
+      {discardDialog}
 
       {/* Delete Confirmation Dialog */}
       <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
@@ -296,6 +369,7 @@ export function RuleGroupList({ className, filter }: RuleGroupListProps) {
               }}
               autoFocus
             />
+            {renameError && <p className="mt-2 text-xs text-destructive break-all">{renameError}</p>}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setRenameDialogOpen(false)}>

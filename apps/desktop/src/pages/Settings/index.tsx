@@ -8,6 +8,7 @@ import {
   Check, 
   Loader2,
   Server,
+  Smartphone,
   Globe,
   Bug,
   FileDown,
@@ -17,6 +18,7 @@ import {
   Moon,
   Monitor,
   LockKeyhole,
+  History,
 } from "lucide-react";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
@@ -24,7 +26,7 @@ import { Separator } from "@/components/ui/separator";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
-import { useProxyStore } from "@/stores/proxy";
+import { selectAllowLan, useProxyStore } from "@/stores/proxy";
 import { useThemeStore } from "@/stores/theme";
 import { useUpdaterStore, type UpdateChannel } from "@/stores/updater";
 import { invoke } from "@tauri-apps/api/core";
@@ -36,12 +38,22 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { cn } from "@/lib/utils";
 import { useRulesStore } from "@/stores/rules";
 import { useValuesStore } from "@/stores/values";
 import { useReplayStore } from "@/stores/replay";
-import { useColumnsStore, type ColumnConfig } from "@/stores/columns";
+import { useColumnsStore, withCurrentLabels, type ColumnConfig } from "@/stores/columns";
 import { McpAccessSection } from "./McpAccessSection";
 import {
   formatTimestamp,
@@ -80,6 +92,7 @@ interface ProxySettingsBackup {
   enableQuic: boolean;
   quicPort: number | null;
   debugPort: number;
+  allowLan?: boolean;
 }
 
 interface AppSettingsBackup {
@@ -164,7 +177,8 @@ const defaultSyncSettings: SyncSettings = {
 };
 
 export function SettingsPage() {
-  const { config, status: proxyStatus, setConfig } = useProxyStore();
+  const { config, status: proxyStatus, setConfig, persistHistory, setPersistHistory } = useProxyStore();
+  const allowLan = useProxyStore(selectAllowLan);
   const { theme, setTheme } = useThemeStore();
   const columns = useColumnsStore((state) => state.columns);
   const loadRuleGroups = useRulesStore((state) => state.loadGroups);
@@ -207,6 +221,8 @@ export function SettingsPage() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncReady, setSyncReady] = useState(false);
+  /** Set while the user has to choose between the iCloud copy and local data. */
+  const [syncConflict, setSyncConflict] = useState<SyncStatus | null>(null);
   const [runtimeCapabilities, setRuntimeCapabilities] = useState<RuntimeCapabilities | null>(null);
 
   useEffect(() => {
@@ -350,14 +366,15 @@ export function SettingsPage() {
         ? settings.columns
         : settings.columns.state?.columns;
       if (Array.isArray(nextColumns)) {
+        const columns = withCurrentLabels(nextColumns);
         localStorage.setItem(
           "postgate-columns",
           JSON.stringify({
-            state: { columns: nextColumns },
+            state: { columns },
             version: 0,
           }),
         );
-        useColumnsStore.setState({ columns: nextColumns });
+        useColumnsStore.setState({ columns });
       }
     }
   };
@@ -455,57 +472,85 @@ export function SettingsPage() {
     }
   };
 
-  const handleICloudSync = async () => {
+  const runSync = async (action: () => Promise<void>) => {
     setSyncBusy(true);
     setSyncError(null);
     setSyncStatusText(null);
     try {
-      const nextSettings: SyncSettings = {
-        ...syncSettings,
-        enabled: true,
-        provider: "cloudkit",
-        remotePath: null,
-      };
-      const status = await invoke<SyncStatus>("save_sync_settings", {
-        settings: nextSettings,
-      });
-      setSyncSettings(normalizeSyncSettings(status.config));
-
-      const firstSync = !status.config.cloudkitChangeTag;
-      const remoteChanged =
-        (status.remoteChangeTag ?? null) !== (status.config.cloudkitChangeTag ?? null);
-      const preserveLocalData = firstSync && status.localDataAvailable;
-      if (status.remoteAvailable && remoteChanged && !preserveLocalData) {
-        const result = await invoke<SyncPullResult>("pull_sync_profile");
-        await applyImportedSettings(result.importResult.appSettings);
-        if (result.importResult.syncSettings) {
-          setSyncSettings(normalizeSyncSettings(result.importResult.syncSettings));
-        }
-        await refreshDataStores();
-        setSyncStatusText("Synced from iCloud.");
-      } else {
-        if (status.remoteAvailable && preserveLocalData) {
-          const adoptedSettings = {
-            ...status.config,
-            cloudkitChangeTag: status.remoteChangeTag,
-          };
-          await invoke<SyncStatus>("save_sync_settings", {
-            settings: adoptedSettings,
-          });
-          setSyncSettings(normalizeSyncSettings(adoptedSettings));
-        }
-        await invoke<ProfileSummary>("push_sync_profile", {
-          appSettings: currentAppSettings(),
-        });
-        setSyncStatusText("Synced to iCloud.");
-      }
-
+      await action();
       await loadSyncStatus();
     } catch (e) {
       setSyncError(String(e));
     } finally {
       setSyncBusy(false);
     }
+  };
+
+  const pushToICloud = async () => {
+    await invoke<ProfileSummary>("push_sync_profile", {
+      appSettings: currentAppSettings(),
+    });
+    setSyncStatusText("Synced to iCloud.");
+  };
+
+  const handleICloudSync = () =>
+    runSync(async () => {
+      // Use the stored change tag, not the one this page loaded earlier: the
+      // choice below depends on it
+      const stored = await invoke<SyncStatus>("get_sync_status");
+      const status = await invoke<SyncStatus>("save_sync_settings", {
+        settings: {
+          ...syncSettings,
+          cloudkitChangeTag: stored.config.cloudkitChangeTag,
+          lastSyncedAt: stored.config.lastSyncedAt,
+          enabled: true,
+          provider: "cloudkit",
+          remotePath: null,
+        } satisfies SyncSettings,
+      });
+      setSyncSettings(normalizeSyncSettings(status.config));
+
+      const lastTag = status.config.cloudkitChangeTag;
+      const remoteUnchanged = !!lastTag && lastTag === status.remoteChangeTag;
+      if (!status.remoteAvailable || remoteUnchanged) {
+        await pushToICloud();
+      } else {
+        // Either direction would overwrite something, so the user decides
+        setSyncConflict(status);
+      }
+    });
+
+  const handleUseICloudCopy = () =>
+    runSync(async () => {
+      const result = await invoke<SyncPullResult>("pull_sync_profile");
+      await applyImportedSettings(result.importResult.appSettings);
+      await refreshDataStores();
+      setSyncStatusText("Synced from iCloud.");
+    });
+
+  const handleKeepLocalData = (conflict: SyncStatus) =>
+    runSync(async () => {
+      // Pushing is only accepted against the remote version the user was told
+      // about. If it fails, forget that version again: keeping it would make
+      // the next sync overwrite iCloud without asking.
+      await invoke<SyncStatus>("save_sync_settings", {
+        settings: { ...conflict.config, cloudkitChangeTag: conflict.remoteChangeTag },
+      });
+      try {
+        await pushToICloud();
+      } catch (e) {
+        // Saved as disabled because enabled settings are only stored after
+        // reaching iCloud, which may be what just failed. Syncing enables it.
+        await invoke<SyncStatus>("save_sync_settings", {
+          settings: { ...conflict.config, enabled: false },
+        });
+        throw e;
+      }
+    });
+
+  const handlePersistHistoryChange = (enabled: boolean) => {
+    setPersistHistory(enabled);
+    invoke("set_persistence_enabled", { enabled }).catch(() => setPersistHistory(!enabled));
   };
 
   const handleInstallCertificate = async () => {
@@ -736,6 +781,18 @@ export function SettingsPage() {
               </SettingRow>
 
               <SettingRow
+                icon={<Smartphone className="h-4 w-4" />}
+                label="Allow Other Devices"
+                description="Let phones and computers on your network use the proxy. Anyone on the network can connect, so only turn this on in networks you trust."
+              >
+                <Switch
+                  checked={allowLan}
+                  onCheckedChange={(checked) => setConfig({ allowLan: checked })}
+                  disabled={proxyConfigLocked}
+                />
+              </SettingRow>
+
+              <SettingRow
                 icon={<Globe className="h-4 w-4" />}
                 label="HTTP/2"
                 description="Enable HTTP/2 protocol support"
@@ -759,6 +816,14 @@ export function SettingsPage() {
                   onCheckedChange={(checked) => setConfig({ enableQuic: checked })}
                   disabled={proxyConfigLocked || runtimeCapabilities?.quic !== true}
                 />
+              </SettingRow>
+
+              <SettingRow
+                icon={<History className="h-4 w-4" />}
+                label="Keep Capture History"
+                description="Save captured requests to disk so they are still listed after a restart"
+              >
+                <Switch checked={persistHistory} onCheckedChange={handlePersistHistoryChange} />
               </SettingRow>
 
               <SettingRow
@@ -963,6 +1028,35 @@ export function SettingsPage() {
               </div>
 
               <StatusLine status={syncStatusText} error={syncError} />
+
+              <AlertDialog
+                open={syncConflict !== null}
+                onOpenChange={(open) => !open && setSyncConflict(null)}
+              >
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Which data do you want to keep?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      {syncConflict?.config.cloudkitChangeTag
+                        ? "The iCloud copy has changed since this Mac last synced."
+                        : "iCloud already has a copy that this Mac has never synced with."}{" "}
+                      The two are not merged: the rules, values, replay requests and settings you do
+                      not choose are replaced.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
+                    <AlertDialogAction
+                      onClick={() => syncConflict && void handleKeepLocalData(syncConflict)}
+                    >
+                      Keep This Mac's Data
+                    </AlertDialogAction>
+                    <AlertDialogAction onClick={() => void handleUseICloudCopy()}>
+                      Use iCloud Copy
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
             </div>
           </Section>
 

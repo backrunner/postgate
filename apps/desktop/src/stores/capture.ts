@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { applyPersistenceSetting } from "@/stores/proxy";
 
 export type Protocol = "http1" | "http2" | "quic" | "websocket" | "sse";
 
@@ -40,6 +41,8 @@ export interface CapturedRequest {
   responseSize: number | null;
   remoteAddr: string | null;
   timing?: RequestTiming | null;
+  /** Why the request failed, when it did. */
+  error?: string | null;
 }
 
 export interface FilterOptions {
@@ -210,6 +213,7 @@ function convertStoredToCaptured(stored: StoredCapturedRequest): CapturedRequest
     requestSize: stored.requestSize,
     responseSize: stored.responseSize,
     remoteAddr: stored.remoteAddr,
+    error: stored.error,
   };
 }
 
@@ -408,6 +412,7 @@ export const useCaptureStore = create<CaptureState>()((set, get) => ({
               durationMs: request.durationMs ?? existing.durationMs,
               responseSize: request.responseSize ?? existing.responseSize,
               timing: request.timing ?? existing.timing,
+              error: request.error ?? existing.error,
             });
           }
         }
@@ -525,6 +530,7 @@ export const useCaptureStore = create<CaptureState>()((set, get) => ({
     set({ isLoadingHistory: true });
 
     try {
+      await applyPersistenceSetting();
       // Load first page of history (most recent requests)
       const result = await invoke<PaginatedResult<StoredCapturedRequest>>(
         "load_captured_history",
@@ -627,6 +633,12 @@ function isFilterEmpty(filter: FilterOptions): boolean {
     filter.protocols.length === 0;
 }
 
+function matchesContentType(contentType: string, type: string): boolean {
+  // "js" is a substring of "json", so match the script MIME types instead
+  if (type === "js") return /(?:java|ecma)script/.test(contentType);
+  return contentType.includes(type.toLowerCase());
+}
+
 function matchesFilter(req: CapturedRequest, filter: FilterOptions): boolean {
   const searchLower = filter.search.toLowerCase();
   if (searchLower &&
@@ -643,7 +655,7 @@ function matchesFilter(req: CapturedRequest, filter: FilterOptions): boolean {
   }
   if (filter.contentTypes.length > 0) {
     const contentType = req.contentType?.toLowerCase();
-    if (!contentType || !filter.contentTypes.some((type) => contentType.includes(type.toLowerCase()))) {
+    if (!contentType || !filter.contentTypes.some((type) => matchesContentType(contentType, type))) {
       return false;
     }
   }

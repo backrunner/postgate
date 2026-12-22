@@ -22,6 +22,7 @@ export interface ProxyConfig {
   enableQuic: boolean;
   quicPort: number | null;
   debugPort?: number;
+  allowLan?: boolean;
 }
 
 export interface ProxyStatusResponse {

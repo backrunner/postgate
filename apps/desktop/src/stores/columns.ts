@@ -26,10 +26,18 @@ const defaultColumns: ColumnConfig[] = [
   { id: "protocol", label: "Protocol", visible: false, width: 75, minWidth: 60, resizable: true },
   { id: "host", label: "Host", visible: true, width: 180, minWidth: 100, resizable: true },
   { id: "path", label: "Path", visible: true, width: 0, minWidth: 120, resizable: true }, // 0 = flex
-  { id: "remoteAddr", label: "Server IP", visible: false, width: 140, minWidth: 100, resizable: true },
+  { id: "remoteAddr", label: "Client", visible: false, width: 140, minWidth: 100, resizable: true },
   { id: "duration", label: "Time", visible: true, width: 65, minWidth: 50, resizable: true },
   { id: "size", label: "Size", visible: true, width: 60, minWidth: 45, resizable: true },
 ];
+
+/** Labels are not user data: use the current ones over saved or imported ones. */
+export function withCurrentLabels(columns: ColumnConfig[]): ColumnConfig[] {
+  return columns.map((col) => ({
+    ...col,
+    label: defaultColumns.find((c) => c.id === col.id)?.label ?? col.label,
+  }));
+}
 
 interface ColumnsState {
   columns: ColumnConfig[];
@@ -61,6 +69,11 @@ export const useColumnsStore = create<ColumnsState>()(
     }),
     {
       name: "postgate-columns",
+      merge: (persisted, current) => {
+        const saved = (persisted as Partial<ColumnsState> | undefined)?.columns;
+        if (!Array.isArray(saved)) return current;
+        return { ...current, columns: withCurrentLabels(saved) };
+      },
     }
   )
 );

@@ -1,4 +1,6 @@
 import { CapturedRequest } from '@/stores/capture';
+import { hasLossyNumbers } from '@/lib/json';
+import { saveFile } from '@/lib/saveFile';
 
 // HAR (HTTP Archive) format types
 interface HarEntry {
@@ -190,10 +192,13 @@ export function requestsToHar(
     }));
 
     const responseHeaders = safeResponseHeaders
-      ? Object.entries(safeResponseHeaders).map(([name, value]) => ({
-          name,
-          value,
-        }))
+      ? Object.entries(safeResponseHeaders).flatMap(([name, value]) =>
+          // Repeated Set-Cookie headers are captured joined with newlines
+          (name.toLowerCase() === 'set-cookie' ? value.split('\n') : [value]).map((v) => ({
+            name,
+            value: v,
+          }))
+        )
       : [];
 
     // Parse cookies from headers
@@ -292,25 +297,17 @@ export function requestsToHar(
 }
 
 /**
- * Export requests as HAR file
+ * Export requests as HAR file (asks the user where to save it)
  */
-export function exportToHar(
+export async function exportToHar(
   requests: CapturedRequest[],
   requestBodies?: Map<string, Uint8Array>,
   responseBodies?: Map<string, Uint8Array>,
   options?: ExportOptions
-): void {
+): Promise<void> {
   const har = requestsToHar(requests, requestBodies, responseBodies, options);
   const json = JSON.stringify(har, null, 2);
-  const blob = new Blob([json], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `postgate-export-${new Date().toISOString().split('T')[0]}.har`;
-  a.click();
-  
-  URL.revokeObjectURL(url);
+  await saveFile(`postgate-export-${new Date().toISOString().split('T')[0]}.har`, json);
 }
 
 /**
@@ -417,7 +414,7 @@ export function requestToFetch(
     if (text !== null) {
       const contentType = getHeader(effectiveHeaders, 'content-type') || '';
       
-      if (contentType.includes('json')) {
+      if (contentType.includes('json') && !hasLossyNumbers(text)) {
         try {
           const json = JSON.parse(text);
           optionsList.push(`body: JSON.stringify(${JSON.stringify(json, null, 2).split('\n').join('\n  ')})`);
@@ -461,8 +458,8 @@ function parseCookies(cookieHeader: string): Array<{ name: string; value: string
 function parseSetCookies(setCookieHeader: string): Array<{ name: string; value: string }> {
   if (!setCookieHeader) return [];
   
-  // Set-Cookie headers are typically one per header, but may be combined
-  return setCookieHeader.split(/,(?=[^;]*=)/).map(cookie => {
+  // Repeated Set-Cookie headers are captured joined with newlines
+  return setCookieHeader.split('\n').map(cookie => {
     const [nameValue] = cookie.split(';');
     const [name, ...valueParts] = nameValue.trim().split('=');
     return {
@@ -532,7 +529,11 @@ export function parseHar(harContent: string): CapturedRequest[] {
     
     const responseHeaders: Record<string, string> = {};
     for (const header of entry.response.headers) {
-      responseHeaders[header.name.toLowerCase()] = header.value;
+      const name = header.name.toLowerCase();
+      responseHeaders[name] =
+        name === 'set-cookie' && responseHeaders[name]
+          ? `${responseHeaders[name]}\n${header.value}`
+          : header.value;
     }
     
     // Parse protocol

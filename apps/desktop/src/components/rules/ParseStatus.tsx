@@ -22,13 +22,14 @@ export function ParseStatus({ className, onCollapse }: ParseStatusProps) {
   const isParsing = !parseResult;
   const hasErrors = errors.length > 0;
   const hasWarnings = warnings.length > 0;
+  const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`;
   const summary = isParsing
     ? 'Parsing'
-    : hasErrors
-      ? `${errors.length} ${errors.length === 1 ? 'error' : 'errors'}`
-      : hasWarnings
-        ? `${warnings.length} ${warnings.length === 1 ? 'warning' : 'warnings'}`
-        : `${rules.length} ${rules.length === 1 ? 'rule' : 'rules'}`;
+    : [
+        hasErrors && count(errors.length, 'error'),
+        hasWarnings && count(warnings.length, 'warning'),
+        (rules.length > 0 || !(hasErrors || hasWarnings)) && count(rules.length, 'rule'),
+      ].filter(Boolean).join(', ');
 
   return (
     <section className={cn('flex min-h-0 flex-col overflow-hidden bg-background', className)}>
@@ -60,22 +61,18 @@ export function ParseStatus({ className, onCollapse }: ParseStatusProps) {
 
       {!isParsing && (
         <ScrollArea className="min-h-0 flex-1">
-          {(hasErrors || hasWarnings) ? (
-            <div className="divide-y divide-border/60">
-              {errors.map((error, index) => (
-                <DiagnosticItem key={`error-${index}`} diagnostic={error} tone="error" />
-              ))}
-              {warnings.map((warning, index) => (
-                <DiagnosticItem key={`warning-${index}`} diagnostic={warning} tone="warning" />
-              ))}
-            </div>
-          ) : (
-            <div className="divide-y divide-border/60">
+          <div className="divide-y divide-border/60">
+            {errors.map((error, index) => (
+              <DiagnosticItem key={`error-${index}`} diagnostic={error} tone="error" />
+            ))}
+            {warnings.map((warning, index) => (
+              <DiagnosticItem key={`warning-${index}`} diagnostic={warning} tone="warning" />
+            ))}
+            {/* Valid lines still run when others have errors */}
             {rules.map((rule, index) => (
               <RuleItem key={rule.id || index} rule={rule} />
             ))}
-            </div>
-          )}
+          </div>
         </ScrollArea>
       )}
     </section>
@@ -228,7 +225,7 @@ function formatTarget(actions: RuleAction[]): string | null {
     ) {
       return summarizeBodyContent(action.content);
     }
-    if (action.type === 'StatusCode' && action.code) {
+    if ((action.type === 'StatusCode' || action.type === 'ReplaceStatus') && action.code) {
       return `HTTP ${action.code}`;
     }
     if ((action.type === 'Json' || action.type === 'JsonBody') && (action.value !== undefined || action.json !== undefined)) {
@@ -284,6 +281,7 @@ function getMainActionType(actions: RuleAction[]): string {
     RequestBody: 'req-body',
     ResBody: 'res-body',
     StatusCode: 'status',
+    ReplaceStatus: 'res-status',
     Redirect: 'redirect',
     Json: 'json',
     JsonBody: 'json',

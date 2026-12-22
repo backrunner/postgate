@@ -14,12 +14,14 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { X, Copy, Send, FileCode, Download, Terminal, Code, Radio, ArrowDown, ArrowUp, Zap, Eye, EyeOff } from "lucide-react";
 import { useCaptureStore } from "@/stores/capture";
-import { useReplayStore } from "@/stores/replay";
+import { hasUnsavedReplayEdits, useReplayStore } from "@/stores/replay";
+import { useDiscardConfirm } from "@/hooks/useDiscardConfirm";
 import { useRequestBody, fetchUnredactedCaptureHeaders, type UnredactedCaptureHeaders } from "@/hooks/useProxy";
 import { BodyPreview } from "@/components/capture/BodyPreview";
 import { MatchedRulesDisplay } from "@/components/capture/MatchedRulesDisplay";
 import { CookieDisplay } from "@/components/capture/CookieDisplay";
 import { SimpleTimingDisplay, TimingWaterfall } from "@/components/capture/TimingWaterfall";
+import { ErrorBanner } from "@/components/layout/ErrorBanner";
 import { copyAsCurl, requestToFetch, exportToHar } from "@/lib/export";
 import {
   cn,
@@ -64,13 +66,13 @@ export function RequestDetail({ request }: RequestDetailProps) {
   } | null>(null);
   const unredactedHeaders =
     unredactedEntry?.id === request.id ? unredactedEntry.headers : null;
+  const { confirmDiscard, discardDialog } = useDiscardConfirm(
+    hasUnsavedReplayEdits,
+    "The request open in Replay has unsaved edits that will be lost."
+  );
+  const [actionError, setActionError] = useState<{ id: string; message: string } | null>(null);
 
-  const resolvedTab =
-    activeTab === "stream" && !isStreamRequest
-      ? "response"
-      : activeTab === "response" && isStreamRequest
-        ? "stream"
-        : activeTab;
+  const resolvedTab = activeTab === "stream" && !isStreamRequest ? "response" : activeTab;
 
   useEffect(() => {
     if (!showSensitive) return;
@@ -143,7 +145,7 @@ export function RequestDetail({ request }: RequestDetailProps) {
       setUnredactedEntry({ id: request.id, headers });
       return {
         ...request,
-        requestHeaders: headers.requestHeaders,
+        requestHeaders: headers.requestHeaders ?? request.requestHeaders,
         responseHeaders: headers.responseHeaders ?? request.responseHeaders,
       };
     }
@@ -165,14 +167,36 @@ export function RequestDetail({ request }: RequestDetailProps) {
     showCopied('fetch');
   };
 
-  const handleExportHar = () => {
+  const handleExportHar = async () => {
     const bodies = new Map<string, Uint8Array>();
     if (requestBody) bodies.set(request.id, requestBody);
     
     const resBodies = new Map<string, Uint8Array>();
     if (responseBody) resBodies.set(request.id, responseBody);
     
-    exportToHar([request], bodies, resBodies);
+    try {
+      await exportToHar([request], bodies, resBodies);
+    } catch (error) {
+      setActionError({ id: request.id, message: `Failed to export HAR: ${error}` });
+    }
+  };
+
+  const handleSendToReplay = async () => {
+    try {
+      const exportReq = await resolveRequestForExport();
+      await importFromCapture({
+        id: exportReq.id,
+        method: exportReq.method,
+        url: exportReq.url,
+        path: exportReq.path,
+        request_headers: exportReq.requestHeaders,
+        // The backend has no body for requests imported from a HAR file
+        body: exportReq.id.startsWith('har-') ? exportReq.requestBody : null,
+      });
+      navigate('/replay');
+    } catch (error) {
+      setActionError({ id: request.id, message: `Failed to send to Replay: ${error}` });
+    }
   };
 
   // Format header name like Chrome DevTools: "content-type" → "Content-Type"
@@ -201,7 +225,7 @@ export function RequestDetail({ request }: RequestDetailProps) {
   };
 
   const displayedRequestHeaders =
-    showSensitive && unredactedHeaders
+    showSensitive && unredactedHeaders?.requestHeaders
       ? unredactedHeaders.requestHeaders
       : request.requestHeaders;
 
@@ -306,21 +330,7 @@ export function RequestDetail({ request }: RequestDetailProps) {
           <Button
             variant="ghost"
             size="icon-sm"
-            onClick={async () => {
-              try {
-                const exportReq = await resolveRequestForExport();
-                await importFromCapture({
-                  id: exportReq.id,
-                  method: exportReq.method,
-                  url: exportReq.url,
-                  path: exportReq.path,
-                  request_headers: exportReq.requestHeaders,
-                });
-                navigate('/replay');
-              } catch (error) {
-                console.error('Failed to send to replay:', error);
-              }
-            }}
+            onClick={() => confirmDiscard(() => void handleSendToReplay())}
             title="Send to Replay"
           >
             <Send className="h-4 w-4" />
@@ -336,12 +346,20 @@ export function RequestDetail({ request }: RequestDetailProps) {
         </div>
       </div>
 
+      <ErrorBanner
+        message={actionError?.id === request.id ? actionError.message : null}
+        onDismiss={() => setActionError(null)}
+      />
+
+      {discardDialog}
+
       {/* Tabs */}
       <Tabs value={resolvedTab} onValueChange={setActiveTab} className="flex-1 flex flex-col overflow-hidden">
         <TabsList className="mx-3 mt-2 w-fit">
           <TabsTrigger value="overview">Overview</TabsTrigger>
           <TabsTrigger value="request">Request</TabsTrigger>
-          {isStreamRequest ? (
+          <TabsTrigger value="response">Response</TabsTrigger>
+          {isStreamRequest && (
             <TabsTrigger value="stream" className="flex items-center gap-1">
               <Radio className="h-3 w-3" />
               Stream
@@ -349,8 +367,6 @@ export function RequestDetail({ request }: RequestDetailProps) {
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
               )}
             </TabsTrigger>
-          ) : (
-            <TabsTrigger value="response">Response</TabsTrigger>
           )}
           <TabsTrigger value="timing">Timing</TabsTrigger>
         </TabsList>
@@ -358,6 +374,15 @@ export function RequestDetail({ request }: RequestDetailProps) {
         <TabsContent value="overview" className="flex-1 overflow-hidden mt-0 px-3">
           <ScrollArea className="h-full">
             <div className="space-y-3 py-3">
+              {request.error && (
+                <section>
+                  <h3 className="font-semibold mb-1.5 text-xs uppercase text-muted-foreground">Error</h3>
+                  <div className="text-xs font-mono break-all bg-destructive/10 border border-destructive/20 text-destructive p-2 rounded">
+                    {request.error}
+                  </div>
+                </section>
+              )}
+
               {/* General Info */}
               <section>
                 <h3 className="font-semibold mb-1.5 text-xs uppercase text-muted-foreground">General</h3>
@@ -375,7 +400,7 @@ export function RequestDetail({ request }: RequestDetailProps) {
                     <span>{request.durationMs !== null ? formatDuration(request.durationMs) : "-"}</span>
                   </div>
                   <div>
-                    <span className="text-muted-foreground">Server IP: </span>
+                    <span className="text-muted-foreground">Client: </span>
                     <span>{request.remoteAddr || "-"}</span>
                   </div>
                   <div>

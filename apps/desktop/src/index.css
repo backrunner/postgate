@@ -192,3 +192,32 @@
   text-rendering: optimizeSpeed;
   -webkit-font-smoothing: antialiased;
 }
+
+/* Rule editor line markers (Monaco decorations) */
+.rule-line-error {
+  background-color: rgb(239 68 68 / 0.12);
+}
+
+.rule-line-warning {
+  background-color: rgb(245 158 11 / 0.12);
+}
+
+.rule-glyph-error::after,
+.rule-glyph-warning::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 8px;
+  height: 8px;
+  border-radius: 9999px;
+  transform: translate(-50%, -50%);
+}
+
+.rule-glyph-error::after {
+  background-color: rgb(239 68 68);
+}
+
+.rule-glyph-warning::after {
+  background-color: rgb(245 158 11);
+}

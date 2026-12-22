@@ -13,6 +13,7 @@ import {
   FolderOpen,
 } from 'lucide-react';
 import Editor, { OnChange } from '@monaco-editor/react';
+import '@/lib/editor/monaco';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
@@ -39,6 +40,8 @@ import { PanelEmptyState } from '@/components/layout/PanelEmptyState';
 import { WorkspaceSidebar } from '@/components/layout/WorkspaceSidebar';
 import { useValuesStore, ValueEntry } from '@/stores/values';
 import { useThemeStore } from '@/stores/theme';
+import { ErrorBanner } from '@/components/layout/ErrorBanner';
+import { useDiscardConfirm } from '@/hooks/useDiscardConfirm';
 import { cn } from '@/lib/utils';
 
 /** Infer a Monaco language id from the value name's extension. */
@@ -128,13 +131,17 @@ export function ValuesPage() {
     createValue,
     renameValue,
     deleteValue,
+    error,
   } = useValuesStore();
+  const { confirmDiscard, discardDialog } = useDiscardConfirm(() => useValuesStore.getState().isDirty);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [createOpen, setCreateOpen] = useState(false);
   const [newValueName, setNewValueName] = useState('');
   const [isCreating, setIsCreating] = useState(false);
+  /** Error of the create or rename dialog, whichever is open. */
+  const [dialogError, setDialogError] = useState<string | null>(null);
 
   const [renameTarget, setRenameTarget] = useState<string | null>(null);
   const [renameInput, setRenameInput] = useState('');
@@ -183,7 +190,7 @@ export function ValuesPage() {
       if ((e.metaKey || e.ctrlKey) && e.key === 's') {
         e.preventDefault();
         if (isDirty && selectedName) {
-          saveCurrent().catch((err) => console.error('Failed to save value:', err));
+          saveCurrent().catch(() => {}); // shown in the error banner
         }
       }
     };
@@ -212,12 +219,13 @@ export function ValuesPage() {
     const name = newValueName.trim();
     if (!name) return;
     setIsCreating(true);
+    setDialogError(null);
     try {
       await createValue(name);
       setNewValueName('');
       setCreateOpen(false);
     } catch (e) {
-      console.error('Failed to create value:', e);
+      setDialogError(e instanceof Error ? e.message : String(e));
     } finally {
       setIsCreating(false);
     }
@@ -234,7 +242,7 @@ export function ValuesPage() {
       await renameValue(renameTarget, next);
       setRenameTarget(null);
     } catch (e) {
-      console.error('Failed to rename value:', e);
+      setDialogError(String(e));
     }
   };
 
@@ -244,8 +252,21 @@ export function ValuesPage() {
       await deleteValue(deleteTarget);
       setDeleteTarget(null);
     } catch (e) {
-      console.error('Failed to delete value:', e);
+      setDeleteTarget(null);
+      useValuesStore.setState({ error: `Failed to delete "${deleteTarget}": ${e}` });
     }
+  };
+
+  // The new value is opened right after it is created
+  const openCreateDialog = () =>
+    confirmDiscard(() => {
+      setDialogError(null);
+      setCreateOpen(true);
+    });
+
+  const handleSelect = (name: string | null) => {
+    if (name === selectedName) return;
+    confirmDiscard(() => selectValue(name));
   };
 
   const editorTheme =
@@ -306,7 +327,7 @@ export function ValuesPage() {
                     'h-8 px-3 gap-1.5 text-xs transition-all',
                     isDirty ? 'shadow-sm' : 'text-muted-foreground',
                   )}
-                  onClick={() => saveCurrent().catch(console.error)}
+                  onClick={() => saveCurrent().catch(() => {})}
                   disabled={!isDirty}
                 >
                   <Save className="h-3.5 w-3.5" />
@@ -318,6 +339,8 @@ export function ValuesPage() {
           </>
         )}
       </PageHeader>
+
+      <ErrorBanner message={error} onDismiss={() => useValuesStore.setState({ error: null })} />
 
       {/* Content */}
       <div className="flex flex-1 overflow-hidden">
@@ -333,7 +356,7 @@ export function ValuesPage() {
                   size="icon"
                   variant="ghost"
                   className="h-7 w-7"
-                  onClick={() => setCreateOpen(true)}
+                  onClick={openCreateDialog}
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </Button>
@@ -372,8 +395,9 @@ export function ValuesPage() {
                     expanded={expanded}
                     toggleFolder={toggleFolder}
                     selectedName={selectedName}
-                    onSelect={selectValue}
+                    onSelect={handleSelect}
                     onRename={(name) => {
+                      setDialogError(null);
                       setRenameTarget(name);
                       setRenameInput(name);
                     }}
@@ -389,6 +413,8 @@ export function ValuesPage() {
         <div className="flex-1 flex flex-col min-w-0 bg-background/65">
           {selectedName ? (
             <Editor
+              // One editor per value, so undo cannot bring back another value's text
+              key={selectedName}
               height="100%"
               language={editorLanguage}
               theme={editorTheme}
@@ -419,7 +445,7 @@ export function ValuesPage() {
                   : 'Select a value from the sidebar to edit its content.'
               }
               action={values.length === 0 ? (
-                <Button onClick={() => setCreateOpen(true)}>
+                <Button onClick={openCreateDialog}>
                   <Plus className="h-4 w-4 mr-2" />
                   Create Value
                 </Button>
@@ -429,6 +455,8 @@ export function ValuesPage() {
           )}
         </div>
       </div>
+
+      {discardDialog}
 
       {/* Create dialog */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
@@ -451,6 +479,7 @@ export function ValuesPage() {
               }}
               autoFocus
             />
+            {dialogError && <p className="mt-2 text-xs text-destructive break-all">{dialogError}</p>}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setCreateOpen(false)}>
@@ -481,6 +510,7 @@ export function ValuesPage() {
               }}
               autoFocus
             />
+            {dialogError && <p className="mt-2 text-xs text-destructive break-all">{dialogError}</p>}
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setRenameTarget(null)}>

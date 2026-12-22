@@ -76,10 +76,11 @@ pub struct ProfileSnapshot {
     pub app_settings: Option<AppSettings>,
     #[serde(default)]
     pub sync_settings: Option<SyncSettings>,
-    #[serde(default)]
-    pub rules: Vec<RuleGroupBackup>,
-    #[serde(default)]
-    pub values: Vec<ValueEntry>,
+    /// `None` means "not part of this profile"; an empty list means "no rules".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Vec<RuleGroupBackup>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<ValueEntry>>,
     #[serde(default)]
     pub replay: Option<ReplayBackup>,
     #[serde(default)]
@@ -141,6 +142,8 @@ pub struct ProxySettings {
     pub quic_port: Option<u16>,
     #[serde(default = "default_debug_port")]
     pub debug_port: u16,
+    #[serde(default)]
+    pub allow_lan: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,11 +291,17 @@ pub(crate) async fn export_profile_core(
     state: &Arc<AppState>,
     input: ProfileExportInput,
 ) -> Result<ProfileSummary> {
+    // MCP/CLI callers don't have the sync settings at hand; use the saved ones.
+    let sync_settings = match input.sync_settings {
+        Some(settings) => Some(settings),
+        None if input.options.include_sync_settings => read_sync_config(state).await?,
+        None => None,
+    };
     let snapshot = build_snapshot(
         state,
         input.options,
         input.app_settings,
-        input.sync_settings,
+        sync_settings,
     )
     .await?;
     write_snapshot(Path::new(&input.path), &snapshot).await?;
@@ -410,8 +419,20 @@ pub(crate) async fn push_sync_profile_core(
     validate_sync_provider_available(&sync_settings)?;
     validate_sync_settings(&sync_settings)?;
 
-    let snapshot = build_snapshot(state, ProfileOptions::for_sync(), app_settings, None).await?;
     let path = sync_location(state, &sync_settings)?;
+    // App settings live in the frontend. A push from MCP/CLI has none to offer,
+    // so carry over the ones already in the remote profile instead of dropping them.
+    let app_settings = match app_settings {
+        Some(settings) => Some(settings),
+        None if sync_remote_state(&sync_settings, &path).await?.available => {
+            read_sync_snapshot(&sync_settings, &path)
+                .await?
+                .snapshot
+                .app_settings
+        }
+        None => None,
+    };
+    let snapshot = build_snapshot(state, ProfileOptions::for_sync(), app_settings, None).await?;
     let change_tag = write_sync_snapshot(&sync_settings, &path, &snapshot).await?;
     if change_tag.is_some() {
         sync_settings.cloudkit_change_tag = change_tag;
@@ -462,20 +483,22 @@ async fn build_snapshot(
     let db = state.get_database().await?;
 
     let rules = if options.include_rules {
-        db.get_rule_groups()
-            .await?
-            .into_iter()
-            .map(RuleGroupBackup::from)
-            .collect()
+        Some(
+            db.get_rule_groups()
+                .await?
+                .into_iter()
+                .map(RuleGroupBackup::from)
+                .collect(),
+        )
     } else {
-        Vec::new()
+        None
     };
 
     let values = if options.include_values {
         state.ensure_values_loaded().await?;
-        db.list_values().await?
+        Some(db.list_values().await?)
     } else {
-        Vec::new()
+        None
     };
 
     let replay = if options.include_replay {
@@ -522,8 +545,8 @@ async fn local_sync_data_available(state: &Arc<AppState>) -> Result<bool> {
 }
 
 fn snapshot_has_sync_data(snapshot: &ProfileSnapshot) -> bool {
-    !snapshot.rules.is_empty()
-        || !snapshot.values.is_empty()
+    snapshot.rules.as_ref().is_some_and(|rules| !rules.is_empty())
+        || snapshot.values.as_ref().is_some_and(|values| !values.is_empty())
         || snapshot.replay.as_ref().is_some_and(|replay| {
             !replay.collections.is_empty() || !replay.saved_requests.is_empty()
         })
@@ -538,18 +561,21 @@ async fn apply_snapshot(
     let db = state.get_database().await?;
     let profile_options = &options.profile_options;
 
-    let restored_groups = if profile_options.include_rules {
-        Some(
-            snapshot
-                .rules
+    // Sections the profile does not contain leave local data untouched.
+    let restored_groups = match &snapshot.rules {
+        Some(rules) if profile_options.include_rules => Some(
+            rules
                 .iter()
                 .map(RuleGroupBackup::to_rule_group)
                 .collect::<Result<Vec<_>>>()?,
-        )
-    } else {
-        None
+        ),
+        _ => None,
     };
-    if profile_options.include_values && !options.replace_existing {
+    let restored_values = snapshot
+        .values
+        .as_deref()
+        .filter(|_| profile_options.include_values);
+    if restored_values.is_some() && !options.replace_existing {
         state.ensure_values_loaded().await?;
     }
     let replay = profile_options
@@ -559,9 +585,7 @@ async fn apply_snapshot(
 
     db.restore_profile_data(
         restored_groups.as_deref(),
-        profile_options
-            .include_values
-            .then_some(snapshot.values.as_slice()),
+        restored_values,
         replay.map(|value| value.collections.as_slice()),
         replay.map(|value| value.saved_requests.as_slice()),
         options.replace_existing,
@@ -579,11 +603,11 @@ async fn apply_snapshot(
         crate::rule_events::notify_rule_groups_changed(state).await;
     }
 
-    if profile_options.include_values {
+    if let Some(values) = restored_values {
         if options.replace_existing {
             state.values_store.clear();
         }
-        for value in &snapshot.values {
+        for value in values {
             state
                 .values_store
                 .insert(value.name.clone(), value.content.clone());
@@ -728,8 +752,8 @@ fn snapshot_summary(snapshot: &ProfileSnapshot) -> ProfileSummary {
 
     ProfileSummary {
         exported_at: snapshot.exported_at,
-        rule_groups: snapshot.rules.len(),
-        values: snapshot.values.len(),
+        rule_groups: snapshot.rules.as_ref().map_or(0, Vec::len),
+        values: snapshot.values.as_ref().map_or(0, Vec::len),
         collections,
         saved_requests,
         includes_certificate: snapshot.certificate.is_some(),
@@ -1234,8 +1258,8 @@ mod tests {
             exported_at: 0,
             app_settings: None,
             sync_settings: None,
-            rules: Vec::new(),
-            values: Vec::new(),
+            rules: Some(Vec::new()),
+            values: Some(Vec::new()),
             replay: None,
             certificate: None,
         }
@@ -1274,13 +1298,130 @@ mod tests {
         let mut snapshot = empty_snapshot();
         assert!(!snapshot_has_sync_data(&snapshot));
 
-        snapshot.values.push(ValueEntry {
+        snapshot.values = Some(vec![ValueEntry {
             name: "smoke".into(),
             content: "ok".into(),
             created_at: 0,
             updated_at: 0,
-        });
+        }]);
         assert!(snapshot_has_sync_data(&snapshot));
+    }
+
+    fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new_headless(dir.path().to_path_buf()).unwrap());
+        (dir, state)
+    }
+
+    fn options(rules: bool, values: bool, sync_settings: bool) -> ProfileOptions {
+        ProfileOptions {
+            include_rules: rules,
+            include_values: values,
+            include_replay: false,
+            include_certificate: false,
+            include_app_settings: false,
+            include_sync_settings: sync_settings,
+        }
+    }
+
+    async fn save_value(state: &Arc<AppState>, name: &str) {
+        let db = state.get_database().await.unwrap();
+        db.upsert_value(name, name).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn importing_a_partial_profile_keeps_sections_it_does_not_contain() {
+        let (dir, state) = test_state();
+        save_value(&state, "exported").await;
+        let path = dir.path().join("partial.json").to_string_lossy().to_string();
+        export_profile_core(
+            &state,
+            ProfileExportInput {
+                path: path.clone(),
+                app_settings: None,
+                sync_settings: None,
+                options: options(true, false, false),
+            },
+        )
+        .await
+        .unwrap();
+
+        import_profile_core(
+            &state,
+            ProfileImportInput {
+                path,
+                options: ImportOptions {
+                    profile_options: options(true, true, false),
+                    replace_existing: true,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        let db = state.get_database().await.unwrap();
+        assert_eq!(db.list_values().await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn profiles_with_empty_sections_still_parse_as_present() {
+        let mut json = serde_json::to_value(empty_snapshot()).unwrap();
+        let parsed: ProfileSnapshot = serde_json::from_value(json.clone()).unwrap();
+        assert!(parsed.rules.is_some_and(|rules| rules.is_empty()));
+        json.as_object_mut().unwrap().remove("rules");
+        let parsed: ProfileSnapshot = serde_json::from_value(json).unwrap();
+        assert!(parsed.rules.is_none());
+    }
+
+    #[tokio::test]
+    async fn export_without_supplied_sync_settings_uses_the_saved_ones() {
+        let (dir, state) = test_state();
+        write_sync_config(&state, &webdav_settings(true, "https://dav.example.com"))
+            .await
+            .unwrap();
+        let path = dir.path().join("p.json").to_string_lossy().to_string();
+        export_profile_core(
+            &state,
+            ProfileExportInput {
+                path: path.clone(),
+                app_settings: None,
+                sync_settings: None,
+                options: options(false, false, true),
+            },
+        )
+        .await
+        .unwrap();
+        let snapshot = read_snapshot(Path::new(&path)).await.unwrap();
+        let webdav = snapshot.sync_settings.unwrap().webdav.unwrap();
+        assert_eq!(webdav.endpoint, "https://dav.example.com");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn push_without_app_settings_keeps_the_remote_ones() {
+        let (dir, state) = test_state();
+        save_value(&state, "v").await;
+        let remote = dir.path().join("icloud");
+        let settings = SyncSettings {
+            enabled: true,
+            provider: SyncProvider::Icloud,
+            remote_path: Some(remote.to_string_lossy().to_string()),
+            ..SyncSettings::default()
+        };
+        write_sync_config(&state, &settings).await.unwrap();
+        push_sync_profile_core(
+            &state,
+            Some(AppSettings {
+                theme: Some("dark".into()),
+                ..AppSettings::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        push_sync_profile_core(&state, None).await.unwrap();
+        let snapshot = read_snapshot(&remote.join(SYNC_FILE_NAME)).await.unwrap();
+        assert_eq!(snapshot.app_settings.unwrap().theme.as_deref(), Some("dark"));
+        assert_eq!(snapshot.values.unwrap().len(), 1);
     }
 
     #[test]
@@ -1299,6 +1440,7 @@ mod tests {
                 enable_quic: false,
                 quic_port: None,
                 debug_port: 9229,
+                allow_lan: false,
             }),
             ..AppSettings::default()
         });

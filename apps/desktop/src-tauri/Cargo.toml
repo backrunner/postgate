@@ -37,6 +37,7 @@ bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = "0.26"
 webpki-roots = "1"
+rustls-native-certs = "0.8"
 hyper-rustls = { version = "0.27", default-features = false, features = ["aws-lc-rs", "http1", "http2", "tls12", "webpki-tokio"] }
 
 # Certificate Generation

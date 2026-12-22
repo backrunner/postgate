@@ -31,22 +31,42 @@ const DNS_CACHE_MAX_CAPACITY: u64 = 4096;
 const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 tokio::task_local! {
-    /// Task-scoped `/etc/hosts`-style DNS override `(hostname, target_ip)` used
-    /// when a bare `host://IP` rule maps an HTTPS/WSS domain to an IP literal so
-    /// TLS SNI, certificate verification, and `:authority` stay on the domain.
-    pub static DNS_HOST_OVERRIDE: (String, IpAddr);
+    /// Task-scoped `/etc/hosts`-style override, used when a `host://` rule sends
+    /// an HTTPS/WSS domain to another server so TLS SNI, certificate
+    /// verification, and `:authority` stay on the domain.
+    pub static DNS_HOST_OVERRIDE: HostOverride;
 }
 
-fn check_task_dns_override(host: &str) -> Option<IpAddr> {
-    let bare = strip_ipv6_brackets(host);
-    DNS_HOST_OVERRIDE
-        .try_with(|(ov_host, ov_ip)| {
-            strip_ipv6_brackets(ov_host)
-                .eq_ignore_ascii_case(bare)
-                .then_some(*ov_ip)
-        })
-        .ok()
-        .flatten()
+/// Connect to `target` (an IP address or another hostname) for `host`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HostOverride {
+    pub host: String,
+    pub target: String,
+}
+
+impl HostOverride {
+    fn target_for(&self, host: &str) -> Option<String> {
+        strip_ipv6_brackets(&self.host)
+            .eq_ignore_ascii_case(strip_ipv6_brackets(host))
+            .then(|| self.target.clone())
+    }
+
+    /// Whether connections end up on this machine.
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_host(&self.target)
+    }
+}
+
+/// `localhost`, `*.localhost`, `127.0.0.0/8` and `::1`.
+pub fn is_loopback_host(host: &str) -> bool {
+    let bare = strip_ipv6_brackets(host).trim_end_matches('.');
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => {
+            let bare = bare.to_ascii_lowercase();
+            bare == "localhost" || bare.ends_with(".localhost")
+        }
+    }
 }
 
 /// Resolved IP address list shared across cache hits.
@@ -56,6 +76,8 @@ type CachedIps = Arc<Vec<IpAddr>>;
 pub struct CachingDnsResolver {
     cache: Cache<String, CachedIps>,
     in_flight: Arc<DashMap<String, Arc<Notify>>>,
+    /// Override that applies to every lookup made through this handle.
+    host_override: Option<Arc<HostOverride>>,
 }
 
 impl Default for CachingDnsResolver {
@@ -72,7 +94,26 @@ impl CachingDnsResolver {
                 .time_to_live(DNS_CACHE_TTL)
                 .build(),
             in_flight: Arc::new(DashMap::new()),
+            host_override: None,
         }
+    }
+
+    /// A resolver sharing this cache that always applies `host_override`.
+    pub fn with_host_override(&self, host_override: HostOverride) -> Self {
+        Self {
+            host_override: Some(Arc::new(host_override)),
+            ..self.clone()
+        }
+    }
+
+    fn override_for(&self, host: &str) -> Option<String> {
+        if let Some(fixed) = &self.host_override {
+            return fixed.target_for(host);
+        }
+        DNS_HOST_OVERRIDE
+            .try_with(|ov| ov.target_for(host))
+            .ok()
+            .flatten()
     }
 
     /// Clear all cached DNS entries (e.g. when network changes or requested by user/agent).
@@ -106,11 +147,8 @@ impl CachingDnsResolver {
 
     /// Resolve a hostname into a list of `IpAddr`s with caching + single-flight coalescing.
     pub async fn resolve_ips(&self, host: &str) -> io::Result<CachedIps> {
-        if let Some(ip) = check_task_dns_override(host) {
-            return Ok(Arc::new(vec![ip]));
-        }
-
-        let bare = strip_ipv6_brackets(host);
+        let overridden = self.override_for(host);
+        let bare = strip_ipv6_brackets(overridden.as_deref().unwrap_or(host));
 
         // Fast zero-syscall bypass for IP literals.
         if let Ok(ip) = bare.parse::<IpAddr>() {
@@ -119,7 +157,7 @@ impl CachingDnsResolver {
 
         // Fast loopback bypass for `localhost` (prefer IPv4 first so local dev servers
         // bound only to 127.0.0.1 connect immediately without IPv6 ECONNREFUSED).
-        if bare.eq_ignore_ascii_case("localhost") {
+        if is_loopback_host(bare) {
             return Ok(Arc::new(vec![
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -354,14 +392,6 @@ impl Service<Name> for CachingDnsResolver {
     fn call(&mut self, name: Name) -> Self::Future {
         let resolver = self.clone();
         let host = name.as_str().to_string();
-        if let Some(ip) = check_task_dns_override(&host) {
-            return Box::pin(async move {
-                Ok(ResolvedAddrs {
-                    ips: Arc::new(vec![ip]),
-                    index: 0,
-                })
-            });
-        }
         Box::pin(async move {
             let ips = resolver.resolve_ips(&host).await?;
             Ok(ResolvedAddrs { ips, index: 0 })

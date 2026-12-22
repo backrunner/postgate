@@ -6,9 +6,10 @@ use crate::commands::rules::{WhistleImportInput, WhistleImportResult};
 use crate::error::{PostGateError, Result};
 use crate::rules::{
     apply_request_rules_with_values, apply_response_rules_with_values, capture_enabled,
-    parse_rules_with_external_includes, parse_rules_with_inline, rules_require_request_body,
+    parse_rules_report, parse_rules_with_external_includes, parse_rules_with_inline,
+    rules_require_request_body,
     rules_require_response_body_for_response, should_abort, should_passthrough_tls, ResolveCtx,
-    Rule, RuleAction, RuleEngine, RuleGroup,
+    RuleEngine, RuleGroup, RuleIssue,
 };
 use crate::values::RequestCtx;
 use std::collections::HashMap;
@@ -53,26 +54,22 @@ impl PostGateApi {
         // Do NOT expand filesystem `@file` / `includeFile://` includes during
         // read-only validation: `postgate.rules.validate` only requires
         // `rules:read` scope and must never read arbitrary host files.
-        match parse_rules_with_inline(content) {
-            Ok((rules, _inline_values)) => {
-                let warnings = collect_parse_warnings(content, &rules);
-                RuleParseResult {
-                    success: true,
-                    rules,
-                    errors: vec![],
-                    warnings,
-                }
-            }
-            Err(e) => RuleParseResult {
-                success: false,
-                rules: vec![],
-                errors: vec![RuleParseIssue {
-                    line: 1,
-                    message: e.to_string(),
-                    content: String::new(),
-                }],
-                warnings: vec![],
-            },
+        let parsed = parse_rules_report(content);
+        let issues = |issues: Vec<RuleIssue>| {
+            issues
+                .into_iter()
+                .map(|issue| RuleParseIssue {
+                    line: issue.line,
+                    message: issue.message,
+                    content: issue.content,
+                })
+                .collect()
+        };
+        RuleParseResult {
+            success: parsed.errors.is_empty(),
+            rules: parsed.rules,
+            errors: issues(parsed.errors),
+            warnings: issues(parsed.warnings),
         }
     }
 
@@ -254,6 +251,7 @@ impl PostGateApi {
             query: &query_map,
             req_cookies: &empty_cookies,
             now_ms,
+            response: None,
         };
         let resolve_ctx = ResolveCtx {
             store: Some(&self.state.values_store),
@@ -338,29 +336,4 @@ impl PostGateApi {
             response_headers_removed: res_mod.headers_to_remove,
         })
     }
-}
-
-fn collect_parse_warnings(content: &str, rules: &[Rule]) -> Vec<RuleParseIssue> {
-    rules
-        .iter()
-        .flat_map(|rule| {
-            rule.actions.iter().filter_map(move |action| {
-                if let RuleAction::Unsupported { protocol, value } = action {
-                    let needle = rule.raw_line.trim();
-                    let line = content
-                        .lines()
-                        .position(|l| l.trim() == needle)
-                        .map(|idx| idx + 1)
-                        .unwrap_or(0);
-                    Some(RuleParseIssue {
-                        line,
-                        message: format!("Unsupported Whistle protocol: {}://{}", protocol, value),
-                        content: rule.raw_line.clone(),
-                    })
-                } else {
-                    None
-                }
-            })
-        })
-        .collect()
 }

@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 pub struct DirectResponseContext<'a, 'r> {
     pub matched_rules: &'a [MatchedRule],
-    pub url: &'a str,
+    /// The request as the client sent it, which is what rule filters refer to.
+    pub original_url: &'a str,
+    pub original_method: &'a str,
     pub method: &'a str,
     pub request_headers: &'a HashMap<String, String>,
     pub status: u16,
@@ -32,11 +34,15 @@ pub struct FinalizedDirectResponse {
     pub headers: HeaderMap,
     pub flat_headers: HashMap<String, String>,
     pub body: Bytes,
+    pub speed_kbps: Option<u64>,
 }
 
 pub struct BufferedUpstreamContext<'a, 'r> {
     pub app_state: &'a Arc<AppState>,
     pub matched_rules: &'a [MatchedRule],
+    /// The request as the client sent it, which is what rule filters refer to.
+    pub original_url: &'a str,
+    pub original_method: &'a str,
     pub request_id: &'a str,
     pub timestamp: i64,
     pub url: &'a str,
@@ -74,8 +80,8 @@ pub async fn finalize_direct_response(
     let content_type = ctx.response_headers.get("content-type").cloned();
     let response_modification = apply_response_rules_with_values(
         ctx.matched_rules,
-        ctx.url,
-        ctx.method,
+        ctx.original_url,
+        ctx.original_method,
         ctx.request_headers,
         &ctx.response_headers,
         ctx.status,
@@ -98,10 +104,6 @@ pub async fn finalize_direct_response(
                 final_body = Bytes::from(injector.inject_into_html(html));
             }
         }
-    }
-
-    if let Some(speed_kbps) = response_modification.speed_kbps {
-        final_body = super::throttle::apply_throttle(final_body, Some(speed_kbps)).await;
     }
 
     let mut modified_for_finalize = ResponseModification {
@@ -143,6 +145,7 @@ pub async fn finalize_direct_response(
         headers: final_header_map,
         flat_headers: final_flat_headers,
         body: final_body,
+        speed_kbps: response_modification.speed_kbps.filter(|&k| k > 0),
     }
 }
 
@@ -166,8 +169,8 @@ pub async fn finalize_buffered_upstream_response(
 
     let mut response_modification = apply_response_rules_with_values(
         ctx.matched_rules,
-        ctx.url,
-        ctx.method,
+        ctx.original_url,
+        ctx.original_method,
         ctx.request_headers,
         ctx.upstream_headers,
         ctx.upstream_status,
@@ -293,6 +296,8 @@ pub async fn finalize_buffered_upstream_response(
     }
 
     let body_was_modified = !bytes_equal_fast(&working_final_body, working_body);
+    // `resWrite://` stores readable content, not the compressed transfer form.
+    let written_body = working_final_body.clone();
     let wire_body = if body_was_modified {
         working_final_body
     } else {
@@ -313,7 +318,7 @@ pub async fn finalize_buffered_upstream_response(
             method: ctx.method,
             status: final_status,
             headers: &final_flat_headers,
-            body: &wire_body,
+            body: &written_body,
             force: ctx.force_res_write,
         },
     );
@@ -442,6 +447,8 @@ mod tests {
 
         let finalized = finalize_buffered_upstream_response(BufferedUpstreamContext {
             app_state: &app_state,
+            original_url: "https://example.com/",
+            original_method: "GET",
             matched_rules: &matched,
             request_id: "req-1",
             timestamp: 0,

@@ -5,7 +5,7 @@ use crate::proxy::body::{collect_body, CapturedBody, RequestCapturingBody, MAX_B
 use crate::proxy::error_page::ProxyErrorKind;
 use crate::proxy::headers::{
     apply_headers_to_response_builder, apply_owned_headers_to_response_builder,
-    build_forward_request_headers_with_host, build_forward_response_headers, headermap_to_flat,
+    build_forward_request_headers, build_forward_response_headers, headermap_to_flat,
     strip_hop_by_hop_request_headers, sync_request_body_headers,
 };
 use crate::proxy::sse;
@@ -16,7 +16,8 @@ use crate::rules::{
     apply_request_rules_with_values, apply_response_rules_with_values, feature, is_enabled,
     persist_request_writes, remote_resource_urls_for_request,
     remote_resource_urls_for_response_context, rules_have_response_actions,
-    rules_may_short_circuit_request, rules_may_use_values, rules_require_request_body,
+    is_url_mapping, rules_may_short_circuit_request, rules_may_use_values,
+    rules_require_request_body,
     rules_require_response_body_for_response, MatchedRule, RequestModification,
     RequestWriteContext, ResolveCtx, ResolvedResources, RuleEngine,
 };
@@ -34,10 +35,13 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::dns::{CachingDnsResolver, DNS_HOST_OVERRIDE};
+use super::chain::{open_tunnel, BoxedStream, PrefixedStream, Stream};
+use super::dns::{CachingDnsResolver, HostOverride, DNS_HOST_OVERRIDE};
 use super::forward::{apply_request_url_modifications, ForwardTarget};
 use super::passthrough::{PassthroughCapturingBody, PassthroughMeta, PassthroughTimingBase};
 use super::resource::RemoteResourceCache;
@@ -45,9 +49,12 @@ use super::tls::TlsAcceptor;
 use super::tunnel::tunnel_connection;
 use super::upstream::{SharedClient, UpstreamTimingSample, UPSTREAM_TIMING};
 
+/// The active CA, replaced when the user regenerates or imports one.
+pub type SharedCa = Arc<parking_lot::RwLock<Arc<CertificateAuthority>>>;
+
 /// Context passed through the proxy pipeline
 pub struct ProxyContext {
-    pub ca: parking_lot::RwLock<Arc<CertificateAuthority>>,
+    pub ca: SharedCa,
     pub listen_port: AtomicU16,
     pub rule_engine: Arc<RuleEngine>,
     pub body_storage: Arc<BodyStorage>,
@@ -60,13 +67,17 @@ pub struct ProxyContext {
     pub dns_resolver: CachingDnsResolver,
     /// Shared cache for remote `http(s)` resources referenced by whistle rules.
     pub remote_resource_cache: RemoteResourceCache,
+    /// Cancelled when the proxy is stopped, which ends all connections.
+    pub shutdown: CancellationToken,
 }
 
-/// Resolved upstream URL plus optional `/etc/hosts`-style DNS / `Host` header overrides.
+/// Where to send a request.
 pub(crate) struct ResolvedUpstreamTarget {
     pub url: String,
-    pub dns_override: Option<(String, IpAddr)>,
-    pub fallback_host_header: Option<String>,
+    /// Connect somewhere else than `url` says.
+    pub host_override: Option<HostOverride>,
+    /// `Host` header to send instead of the one derived from `url`.
+    pub host_header: Option<String>,
 }
 
 pub(crate) fn resolve_upstream_target(
@@ -82,59 +93,48 @@ pub(crate) fn resolve_upstream_target(
     if !url_modified {
         return Ok(ResolvedUpstreamTarget {
             url: original_url.to_string(),
-            dns_override: None,
-            fallback_host_header: None,
+            host_override: None,
+            host_header: modification.host_header.clone(),
         });
     }
 
-    let mut dns_override = None;
-    let mut fallback_host_header = None;
+    let mut host_override = None;
+    let mut host_header = None;
 
     let base_url = if let Some(raw_target) = &modification.target_host {
+        let raw_target = raw_target.trim();
         let remaining_path = modification.remaining_path.as_deref().unwrap_or("");
-        let ft = ForwardTarget::parse(raw_target, remaining_path, original_scheme)?;
+        let mut target = ForwardTarget::parse(raw_target, remaining_path, original_scheme)?;
 
-        let orig_bare = original_host
-            .strip_prefix('[')
-            .and_then(|h| h.strip_suffix(']'))
-            .unwrap_or(original_host);
-        let orig_is_domain =
-            !orig_bare.is_empty() && orig_bare != "unknown" && orig_bare.parse::<IpAddr>().is_err();
-        let is_bare_ip_rule = !raw_target.trim().contains("://");
-
-        if is_bare_ip_rule && orig_is_domain {
-            if let Some(ip) = ft.target_ip() {
-                if matches!(ft.scheme.as_str(), "https" | "wss") {
-                    // Keep the domain in the URL so TLS SNI, X.509 cert validation,
-                    // and HTTP/2 `:authority` stay on `original_host`, while DNS
-                    // routes the TCP socket to `ip`.
-                    dns_override = Some((original_host.to_string(), ip));
-                    let domain_ft = ForwardTarget {
+        // `host://1.2.3.4` only picks another server; to the server it must look
+        // like the original request. A full URL replaces the origin altogether.
+        if !is_url_mapping(raw_target) {
+            if !has_explicit_port(raw_target) {
+                target.port = original_port;
+            }
+            if matches!(target.scheme.as_str(), "https" | "wss") {
+                // TLS SNI, certificate validation and `:authority` follow the
+                // URL, so keep the domain there and only redirect the socket.
+                if strip_brackets(original_host).parse::<IpAddr>().is_err() {
+                    host_override = Some(HostOverride {
                         host: original_host.to_string(),
-                        ..ft
-                    };
-                    domain_ft.build_url()
-                } else {
-                    if !ip.is_loopback() || ft.port == original_port {
-                        let default_port = if matches!(original_scheme, "https" | "wss") {
-                            443
-                        } else {
-                            80
-                        };
-                        fallback_host_header = Some(if original_port == default_port {
-                            original_host.to_string()
-                        } else {
-                            format!("{}:{}", original_host, original_port)
-                        });
-                    }
-                    ft.build_url()
+                        target: std::mem::replace(&mut target.host, original_host.to_string()),
+                    });
                 }
             } else {
-                ft.build_url()
+                let default_port = if matches!(original_scheme, "https" | "wss") {
+                    443
+                } else {
+                    80
+                };
+                host_header = Some(if original_port == default_port {
+                    original_host.to_string()
+                } else {
+                    format!("{}:{}", bracket_ipv6(original_host), original_port)
+                });
             }
-        } else {
-            ft.build_url()
         }
+        target.build_url()
     } else {
         original_url.to_string()
     };
@@ -147,32 +147,119 @@ pub(crate) fn resolve_upstream_target(
 
     Ok(ResolvedUpstreamTarget {
         url,
-        dns_override,
-        fallback_host_header,
+        host_override,
+        host_header: modification.host_header.clone().or(host_header),
     })
 }
 
-/// Detect requests whose target resolves directly back to PostGate's own
-/// listener port on loopback (preventing recursive proxy connection bombs).
-pub(crate) fn is_self_proxy_loop(target_url: &str, listen_port: u16) -> bool {
-    if listen_port == 0 {
-        return false;
-    }
-    let Ok(parsed) = url::Url::parse(target_url) else {
-        return false;
-    };
-    if parsed.port_or_known_default() != Some(listen_port) {
-        return false;
-    }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let bare = host
-        .strip_prefix('[')
+fn strip_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    bare.eq_ignore_ascii_case("localhost")
-        || matches!(bare, "127.0.0.1" | "::1" | "0.0.0.0" | "::")
+        .unwrap_or(host)
+}
+
+fn bracket_ipv6(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    }
+}
+
+/// Whether a `host[:port]` target names a port.
+fn has_explicit_port(target: &str) -> bool {
+    match target.rsplit_once(']') {
+        Some((_, rest)) => rest.starts_with(':'),
+        None => target.matches(':').count() == 1,
+    }
+}
+
+/// Makes hyper close the client connection without sending a response, as
+/// `enable://abort` asks for.
+#[derive(Debug)]
+pub(crate) struct ConnectionAborted;
+
+impl std::fmt::Display for ConnectionAborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(ABORTED_BY_RULE)
+    }
+}
+
+impl std::error::Error for ConnectionAborted {}
+
+pub(crate) const ABORTED_BY_RULE: &str = "Connection aborted by rule";
+
+pub(crate) type ServiceResult =
+    std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, ConnectionAborted>;
+
+/// Makes sure that a request doesn't stay pending in the capture list when its
+/// handler ends early, which happens when the client goes away.
+pub(crate) struct PendingRequest {
+    app_state: Option<Arc<AppState>>,
+    request_id: String,
+    start_time: std::time::Instant,
+}
+
+impl PendingRequest {
+    pub(crate) fn new(
+        ctx: &ProxyContext,
+        capture: bool,
+        request_id: &str,
+        start_time: std::time::Instant,
+    ) -> Self {
+        Self {
+            app_state: capture.then(|| Arc::clone(&ctx.app_state)),
+            request_id: request_id.to_string(),
+            start_time,
+        }
+    }
+
+    /// From here on the streaming response body reports the outcome.
+    pub(crate) fn hand_over(&mut self) {
+        self.app_state = None;
+    }
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        if let Some(app_state) = self.app_state.take() {
+            app_state.emit_request_cancelled(
+                std::mem::take(&mut self.request_id),
+                self.start_time.elapsed().as_millis() as u64,
+            );
+        }
+    }
+}
+
+/// Status of the error page shown when the upstream server can't be reached.
+pub(crate) fn upstream_error_status(error: &PostGateError) -> u16 {
+    match error {
+        PostGateError::UpstreamTimeout(_) => 504,
+        _ => 502,
+    }
+}
+
+/// A complete response body, sent slowly if `resSpeed://` says so.
+pub(crate) fn response_body_at_speed(
+    body: Bytes,
+    speed_kbps: Option<u64>,
+) -> BoxBody<Bytes, hyper::Error> {
+    match speed_kbps {
+        Some(kbps) => ThrottledBody::new(body, ThrottleConfig::from_kbps(kbps))
+            .map_err(|_: std::convert::Infallible| unreachable!())
+            .boxed(),
+        None => Full::new(body).map_err(|_| unreachable!()).boxed(),
+    }
+}
+
+pub(crate) fn emit_error(ctx: &ProxyContext, capture: bool, data: CapturedRequestData) {
+    if capture {
+        ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
+            id: data.id.clone(),
+            event_type: RequestEventType::Error,
+            data,
+        });
+    }
 }
 
 /// Build an infallible `Response<BoxBody<Bytes, hyper::Error>>`, degrading to a
@@ -232,7 +319,7 @@ async fn handle_request(
     client_ip: Arc<str>,
     peer_addr_str: Arc<str>,
     ctx: Arc<ProxyContext>,
-) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
+) -> ServiceResult {
     let request_id = Uuid::new_v4().to_string();
     let start_time = std::time::Instant::now();
     let timestamp = chrono::Utc::now().timestamp_millis();
@@ -282,21 +369,27 @@ async fn handle_request(
         req.uri().to_string()
     };
 
+    if let Some(page) = ctx.own_page(&method, &uri).await {
+        return Ok(page);
+    }
+
     // Check if this is a WebSocket upgrade request
     if websocket::is_websocket_upgrade(&request_headers) {
-        let original_request_headers = req.headers().clone();
         return handle_websocket_upgrade(
             req,
-            &request_id,
-            timestamp,
-            &host,
-            &path,
-            port,
-            matches!(protocol.as_str(), "https" | "wss"),
-            &original_request_headers,
-            &request_headers,
-            peer_addr,
-            ctx,
+            WebSocketRequest {
+                request_id,
+                timestamp,
+                host: &host,
+                path: &path,
+                port,
+                secure: matches!(protocol.as_str(), "https" | "wss"),
+                headers: &request_headers,
+                client_ip: &client_ip,
+                remote_addr: peer_addr_str.to_string(),
+                tls_version: None,
+            },
+            &ctx,
         )
         .await;
     }
@@ -390,6 +483,7 @@ async fn handle_request(
                 query: &query_map,
                 req_cookies: &cookie_map,
                 now_ms,
+                response: None,
             };
             let remote_urls = remote_resource_urls_for_request(&matched_rules);
             let remote_resources: ResolvedResources = if remote_urls.is_empty() {
@@ -436,25 +530,32 @@ async fn handle_request(
         query: &query_map,
         req_cookies: &cookie_map,
         now_ms,
+        response: None,
     };
 
-    // `enable://abort` — tear down the connection without a normal response.
-    // Maps to whistle's abort feature, used to simulate peer resets during
-    // testing. We send `Connection: close` with an empty body and 444; hyper
-    // then closes the TCP connection after flushing.
+    let capture = !has_matched_rules || crate::rules::capture_enabled(&request_modification);
+
+    // `enable://abort` — close the connection without a response.
     if has_matched_rules && crate::rules::should_abort(&request_modification) {
-        tracing::debug!("abort:// matched for {}; closing connection", uri);
-        return Ok(build_box_response(
-            Response::builder()
-                .status(444) // nginx convention: "no response"
-                .header("connection", "close"),
-            Empty::<Bytes>::new()
-                .map_err(|_: std::convert::Infallible| unreachable!())
-                .boxed(),
-        ));
+        tracing::debug!("abort matched for {}; closing connection", uri);
+        emit_error_event(
+            &ctx,
+            capture,
+            &request_id,
+            timestamp,
+            &method,
+            &uri,
+            &host,
+            &path,
+            &request_headers,
+            &matched_rule_ids,
+            Some(&peer_addr_str),
+            start_time.elapsed().as_millis() as u64,
+            ABORTED_BY_RULE,
+        );
+        return Err(ConnectionAborted);
     }
 
-    let capture = !has_matched_rules || crate::rules::capture_enabled(&request_modification);
     let force_res_write =
         has_matched_rules && is_enabled(&request_modification, feature::FORCE_RES_WRITE);
 
@@ -491,11 +592,11 @@ async fn handle_request(
         || request_modification.query_params.is_some();
     let resolved_target =
         resolve_upstream_target(&uri, &host, port, &protocol, &request_modification);
-    let (target_uri, dns_override, fallback_host_header) = match &resolved_target {
+    let (target_uri, host_override, host_header) = match &resolved_target {
         Ok(rt) => (
             rt.url.clone(),
-            rt.dns_override.clone(),
-            rt.fallback_host_header.clone(),
+            rt.host_override.clone(),
+            rt.host_header.clone(),
         ),
         Err(e) => {
             tracing::error!("Failed to apply URL modifications for {}: {}", uri, e);
@@ -508,19 +609,17 @@ async fn handle_request(
     } else {
         path.clone()
     };
-    let target_is_plain_http = target_uri.starts_with("http://");
 
     // Build the outgoing request headers: when no rules matched (or matched
     // rules did not alter request headers), strip hop-by-hop headers in place
     // without cloning `parts.headers`!
     let forward_header_map: HeaderMap = if has_matched_rules {
-        build_forward_request_headers_with_host(
+        build_forward_request_headers(
             &parts.headers,
             &request_headers,
             &request_modification.headers,
             &request_modification.headers_to_remove,
-            target_is_plain_http,
-            fallback_host_header.as_deref(),
+            host_header.as_deref(),
         )
     } else {
         let mut hm = parts.headers;
@@ -544,14 +643,6 @@ async fn handle_request(
     // Emit request started event (after rule match so `disable://capture`
     // can suppress it). Users typically care about the Completed event in
     // the UI, but we still want to surface Started for long-running requests.
-    if let (true, Some(request_body)) = (capture, request_body.as_ref()) {
-        if request_body.size > 0 {
-            ctx.body_storage
-                .store_request_body_sync(&request_id, request_body.clone());
-            ctx.app_state
-                .persist_body(request_id.clone(), request_body.capture_bytes(), true);
-        }
-    }
     if capture {
         ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
             id: request_id.clone(),
@@ -573,6 +664,21 @@ async fn handle_request(
         });
     }
 
+    if let (true, Some(request_body)) = (capture, request_body.as_ref()) {
+        if request_body.size > 0 {
+            ctx.body_storage
+                .store_request_body_sync(&request_id, request_body.clone());
+            ctx.app_state
+                .persist_body(request_id.clone(), request_body.capture_bytes(), true);
+        }
+    }
+    let mut pending = PendingRequest::new(&ctx, capture, &request_id, start_time);
+
+    // `reqDelay://` also delays responses made up by rules and plugins.
+    if let Some(delay_ms) = request_modification.delay_ms {
+        tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+    }
+
     // Handle short-circuit responses (e.g., redirect, file, statusCode)
     if let Some(short_circuit) = request_modification.short_circuit {
         let response_headers = short_circuit.headers;
@@ -581,8 +687,8 @@ async fn handle_request(
             &ctx,
             &mut remote_resources,
             &matched_rules,
-            &display_uri,
-            &final_method_str,
+            &uri,
+            &method,
             &request_headers,
             &response_headers,
             short_circuit.status,
@@ -597,7 +703,8 @@ async fn handle_request(
         let final_response = super::direct_response::finalize_direct_response(
             super::direct_response::DirectResponseContext {
                 matched_rules: &matched_rules,
-                url: &display_uri,
+                original_url: &uri,
+                original_method: &method,
                 method: &final_method_str,
                 request_headers: &request_headers,
                 status: short_circuit.status,
@@ -654,9 +761,7 @@ async fn handle_request(
         let builder = apply_headers_to_response_builder(builder, &final_response.headers);
         return Ok(build_box_response(
             builder,
-            Full::new(final_response.body)
-                .map_err(|_| unreachable!())
-                .boxed(),
+            response_body_at_speed(final_response.body, final_response.speed_kbps),
         ));
     }
 
@@ -713,8 +818,8 @@ async fn handle_request(
                     &ctx,
                     &mut remote_resources,
                     &matched_rules,
-                    &display_uri,
-                    &final_method_str,
+                    &uri,
+                    &method,
                     &request_headers,
                     &response_headers,
                     modified.status,
@@ -729,7 +834,8 @@ async fn handle_request(
                 let final_response = super::direct_response::finalize_direct_response(
                     super::direct_response::DirectResponseContext {
                         matched_rules: &matched_rules,
-                        url: &display_uri,
+                        original_url: &uri,
+                        original_method: &method,
                         method: &final_method_str,
                         request_headers: &request_headers,
                         status: modified.status,
@@ -788,9 +894,7 @@ async fn handle_request(
                 let builder = apply_headers_to_response_builder(builder, &final_response.headers);
                 return Ok(build_box_response(
                     builder,
-                    Full::new(final_response.body)
-                        .map_err(|_| unreachable!())
-                        .boxed(),
+                    response_body_at_speed(final_response.body, final_response.speed_kbps),
                 ));
             }
             Ok(None) => {}
@@ -827,11 +931,7 @@ async fn handle_request(
         ));
     }
 
-    if is_self_proxy_loop(&target_uri, ctx.listen_port.load(Ordering::Relaxed)) {
-        let loop_msg = format!(
-            "Proxy loop detected: target '{}' resolves back to PostGate listener port",
-            target_uri
-        );
+    if let Some(refusal) = ctx.refuse_target(&target_uri, &client_ip).await {
         emit_error_event(
             &ctx,
             capture,
@@ -845,14 +945,13 @@ async fn handle_request(
             &matched_rule_ids,
             Some(&peer_addr_str),
             start_time.elapsed().as_millis() as u64,
-            &loop_msg,
+            &refusal.message,
         );
-        return Ok(error_response(508, ProxyErrorKind::Request, &loop_msg));
-    }
-
-    // Apply request delay if specified
-    if let Some(delay_ms) = request_modification.delay_ms {
-        tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+        return Ok(error_response(
+            refusal.status,
+            ProxyErrorKind::Request,
+            &refusal.message,
+        ));
     }
 
     // Avoid boxing `RequestCapturingBody` on body-less requests (GET/HEAD/etc.).
@@ -882,49 +981,18 @@ async fn handle_request(
     let forward_start = std::time::Instant::now();
     let upstream_timing = UpstreamTimingSample::new();
     let dispatch_fut = async {
-        if let Some(ref proxy) = request_modification.upstream_proxy {
-            super::upstream::forward_stream_via_proxy(
-                &ctx.upstream_client,
-                final_method.clone(),
-                &target_uri,
-                &forward_header_map,
-                outgoing_body,
-                proxy,
-                request_modification.timeout_ms,
-            )
-            .await
-            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })
-        } else {
-            let mut new_req = Request::builder()
-                .method(final_method.clone())
-                .uri(&target_uri);
-            if let Some(dst) = new_req.headers_mut() {
-                *dst = forward_header_map;
-            }
-            let req = new_req
-                .body(outgoing_body)
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-            let req_fut = ctx.upstream_client.request(req);
-            let resp = match request_modification.timeout_ms {
-                Some(ms) => {
-                    match tokio::time::timeout(std::time::Duration::from_millis(ms), req_fut).await
-                    {
-                        Ok(r) => r.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                            Box::new(e)
-                        })?,
-                        Err(_) => {
-                            return Err(format!("Upstream request timed out after {} ms", ms).into());
-                        }
-                    }
-                }
-                None => req_fut
-                    .await
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?,
-            };
-            Ok(resp.into_parts())
-        }
+        super::upstream::forward_stream(
+            &ctx.upstream_client,
+            final_method.clone(),
+            &target_uri,
+            forward_header_map,
+            outgoing_body,
+            request_modification.upstream_proxy.as_ref(),
+            request_modification.timeout_ms,
+        )
+        .await
     };
-    let stream_response = if let Some(ov) = dns_override {
+    let stream_response = if let Some(ov) = host_override {
         UPSTREAM_TIMING
             .scope(
                 Arc::clone(&upstream_timing),
@@ -978,7 +1046,7 @@ async fn handle_request(
                 &e.to_string(),
             );
             return Ok(error_response(
-                502,
+                upstream_error_status(&e),
                 ProxyErrorKind::Upstream,
                 &e.to_string(),
             ));
@@ -1006,8 +1074,8 @@ async fn handle_request(
             };
             let response_modification = apply_response_rules_with_values(
                 &matched_rules,
-                &display_uri,
-                &final_method_str,
+                &uri,
+                &method,
                 &request_headers,
                 &upstream_flat,
                 status,
@@ -1058,6 +1126,7 @@ async fn handle_request(
             });
         }
 
+        pending.hand_over();
         let wrapped_body = SseCapturingBody::new_with_meta(
             body,
             request_id,
@@ -1094,6 +1163,7 @@ async fn handle_request(
         } else {
             HashMap::new()
         };
+        pending.hand_over();
         let wrapped = PassthroughCapturingBody::new(
             body,
             PassthroughMeta {
@@ -1132,8 +1202,8 @@ async fn handle_request(
     let response_headers = headermap_to_flat(&original_resp_headers);
     let need_buffer = rules_require_response_body_for_response(
         &matched_rules,
-        &display_uri,
-        &final_method_str,
+        &uri,
+        &method,
         &request_headers,
         &response_headers,
         status,
@@ -1146,8 +1216,8 @@ async fn handle_request(
             &ctx,
             &mut remote_resources,
             &matched_rules,
-            &display_uri,
-            &final_method_str,
+            &uri,
+            &method,
             &request_headers,
             &response_headers,
             status,
@@ -1161,8 +1231,8 @@ async fn handle_request(
         };
         let response_modification = apply_response_rules_with_values(
             &matched_rules,
-            &display_uri,
-            &final_method_str,
+            &uri,
+            &method,
             &request_headers,
             &response_headers,
             status,
@@ -1187,6 +1257,7 @@ async fn handle_request(
             tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
         }
 
+        pending.hand_over();
         let wrapped = PassthroughCapturingBody::new(
             body,
             PassthroughMeta {
@@ -1253,8 +1324,8 @@ async fn handle_request(
         &ctx,
         &mut remote_resources,
         &matched_rules,
-        &display_uri,
-        &final_method_str,
+        &uri,
+        &method,
         &request_headers,
         &response_headers,
         status,
@@ -1270,6 +1341,8 @@ async fn handle_request(
         super::direct_response::BufferedUpstreamContext {
             app_state: &ctx.app_state,
             matched_rules: &matched_rules,
+            original_url: &uri,
+            original_method: &method,
             request_id: &request_id,
             timestamp,
             url: &display_uri,
@@ -1334,17 +1407,7 @@ async fn handle_request(
 
     let builder = Response::builder().status(finalized.status);
     let builder = apply_owned_headers_to_response_builder(builder, finalized.headers);
-    let outgoing_resp_body: BoxBody<Bytes, hyper::Error> =
-        if let Some(kbps) = finalized.speed_kbps {
-            ThrottledBody::new(finalized.body, ThrottleConfig::from_kbps(kbps))
-                .map_err(|_: std::convert::Infallible| unreachable!())
-                .boxed()
-        } else {
-            Full::new(finalized.body)
-                .map_err(|_| unreachable!())
-                .boxed()
-        };
-    Ok(build_box_response(builder, outgoing_resp_body))
+    Ok(build_box_response(builder, response_body_at_speed(finalized.body, finalized.speed_kbps)))
 }
 
 /// Handle CONNECT request for HTTPS tunneling
@@ -1354,10 +1417,11 @@ async fn handle_connect(
     timestamp: i64,
     peer_addr: SocketAddr,
     ctx: Arc<ProxyContext>,
-) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
+) -> ServiceResult {
     // Validate and extract hostname
     let host = match req.uri().host() {
-        Some(h) if !h.is_empty() => h.to_string(),
+        // `example.com.` is the same host as `example.com`.
+        Some(h) if !h.is_empty() => h.trim_end_matches('.').to_string(),
         _ => {
             tracing::warn!("CONNECT request with missing or empty hostname");
             return Ok(error_response(
@@ -1410,207 +1474,55 @@ async fn handle_connect(
         crate::rules::RequestModification::default()
     };
 
-    if !connect_rules.is_empty() && crate::rules::should_abort(&connect_mod) {
-        return Ok(build_box_response(
-            Response::builder()
-                .status(444)
-                .header("connection", "close"),
-            Empty::<Bytes>::new()
-                .map_err(|_: std::convert::Infallible| unreachable!())
-                .boxed(),
-        ));
-    }
-
     let passthrough_tls =
         !connect_rules.is_empty() && crate::rules::should_passthrough_tls(&connect_mod);
-    let capture = connect_rules.is_empty() || crate::rules::capture_enabled(&connect_mod);
-    let connect_url = format!("{}:{}", host, port);
-    if is_self_proxy_loop(
-        &format!("http://{}", connect_url),
-        ctx.listen_port.load(Ordering::Relaxed),
-    ) {
+    let tunnel = Tunnel {
+        ctx: ctx.clone(),
+        request_id: request_id.to_string(),
+        timestamp,
+        start_time: std::time::Instant::now(),
+        host,
+        port,
+        client_addr: peer_addr,
+        capture: connect_rules.is_empty() || crate::rules::capture_enabled(&connect_mod),
+        matched_rules: connect_rules
+            .iter()
+            .map(|r| r.rule.raw_line.clone())
+            .collect(),
+        modification: connect_mod,
+    };
+
+    if !connect_rules.is_empty() && crate::rules::should_abort(&tunnel.modification) {
+        tunnel.report_error(ABORTED_BY_RULE.to_string());
+        return Err(ConnectionAborted);
+    }
+
+    let tunnel_url = format!("http://{}", tunnel.authority());
+    if let Some(refusal) = ctx.refuse_target(&tunnel_url, &client_ip).await {
         return Ok(error_response(
-            508,
+            refusal.status,
             ProxyErrorKind::Tunnel,
-            "CONNECT loop detected: target resolves back to PostGate listener port",
+            &refusal.message,
         ));
     }
 
     tracing::debug!(
-        "CONNECT request to {}:{} (passthrough={})",
-        host,
-        port,
+        "CONNECT request to {} (passthrough={})",
+        tunnel.authority(),
         passthrough_tls
     );
 
-    // Emit started event for passthrough tunnels only; MITM tunnels emit full
-    // decrypted inner HTTPS/H2/WSS requests (and surface tunnel errors if TLS
-    // handshake fails), preventing orphan forever-Pending CONNECT spinners.
-    let peer_addr_string = peer_addr.to_string();
-    if capture && passthrough_tls {
-        ctx.app_state.emit_request_event_owned(CapturedRequestEvent {
-            id: request_id.to_string(),
-            event_type: RequestEventType::Started,
-            data: CapturedRequestData {
-                id: request_id.to_string(),
-                timestamp,
-                method: "CONNECT".to_string(),
-                url: connect_url.clone(),
-                host: host.clone(),
-                path: "/".to_string(),
-                protocol: "tunnel".to_string(),
-                remote_addr: Some(peer_addr_string.clone()),
-                ..Default::default()
-            },
-        });
-    }
-
-    let ca = ctx.ca.read().clone();
-    let request_id = request_id.to_string();
-    let ctx_clone = ctx.clone();
-
-    if passthrough_tls {
-        // Zero-MITM raw TCP passthrough tunnel: start upstream TCP connect
-        // concurrently with HTTP upgrade, then splice raw encrypted bytes.
-        tokio::task::spawn(async move {
-            let start = std::time::Instant::now();
-            let (upgrade_res, upstream_res) = tokio::join!(
-                hyper::upgrade::on(req),
-                ctx_clone
-                    .dns_resolver
-                    .connect_tcp(&host, port, std::time::Duration::from_secs(30))
-            );
-            match (upgrade_res, upstream_res) {
-                (Ok(upgraded), Ok(mut upstream)) => {
-                    let mut client_io = TokioIo::new(upgraded);
-                    match tokio::io::copy_bidirectional(&mut client_io, &mut upstream).await {
-                        Ok((tx, rx)) => {
-                            if capture {
-                                ctx_clone.app_state.emit_request_event_owned(
-                                    CapturedRequestEvent {
-                                        id: request_id.clone(),
-                                        event_type: RequestEventType::Completed,
-                                        data: CapturedRequestData {
-                                            id: request_id,
-                                            timestamp,
-                                            method: "CONNECT".to_string(),
-                                            url: connect_url,
-                                            host,
-                                            path: "/".to_string(),
-                                            response_status: Some(200),
-                                            duration_ms: Some(start.elapsed().as_millis() as u64),
-                                            protocol: "tunnel".to_string(),
-                                            request_size: tx,
-                                            response_size: Some(rx),
-                                            remote_addr: Some(peer_addr_string),
-                                            ..Default::default()
-                                        },
-                                    },
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            tracing::debug!("Passthrough tunnel ended for {}: {}", request_id, e);
-                            if capture {
-                                ctx_clone.app_state.emit_request_event_owned(
-                                    CapturedRequestEvent {
-                                        id: request_id.clone(),
-                                        event_type: RequestEventType::Error,
-                                        data: CapturedRequestData {
-                                            id: request_id,
-                                            timestamp,
-                                            method: "CONNECT".to_string(),
-                                            url: connect_url,
-                                            host,
-                                            path: "/".to_string(),
-                                            duration_ms: Some(start.elapsed().as_millis() as u64),
-                                            protocol: "tunnel".to_string(),
-                                            error: Some(e.to_string()),
-                                            remote_addr: Some(peer_addr_string),
-                                            ..Default::default()
-                                        },
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
-                (Err(e), _) => {
-                    tracing::error!("Passthrough upgrade error: {}", e);
-                    if capture {
-                        ctx_clone.app_state.emit_request_event_owned(CapturedRequestEvent {
-                            id: request_id.clone(),
-                            event_type: RequestEventType::Error,
-                            data: CapturedRequestData {
-                                id: request_id,
-                                timestamp,
-                                method: "CONNECT".to_string(),
-                                url: connect_url,
-                                host,
-                                path: "/".to_string(),
-                                duration_ms: Some(start.elapsed().as_millis() as u64),
-                                protocol: "tunnel".to_string(),
-                                error: Some(e.to_string()),
-                                remote_addr: Some(peer_addr_string),
-                                ..Default::default()
-                            },
-                        });
-                    }
-                }
-                (_, Err(e)) => {
-                    tracing::debug!("Passthrough upstream connect error for {}:{}: {}", host, port, e);
-                    if capture {
-                        ctx_clone.app_state.emit_request_event_owned(CapturedRequestEvent {
-                            id: request_id.clone(),
-                            event_type: RequestEventType::Error,
-                            data: CapturedRequestData {
-                                id: request_id,
-                                timestamp,
-                                method: "CONNECT".to_string(),
-                                url: connect_url,
-                                host,
-                                path: "/".to_string(),
-                                duration_ms: Some(start.elapsed().as_millis() as u64),
-                                protocol: "tunnel".to_string(),
-                                error: Some(e.to_string()),
-                                remote_addr: Some(peer_addr_string),
-                                ..Default::default()
-                            },
-                        });
-                    }
-                }
+    let shutdown = ctx.shutdown.clone();
+    tokio::spawn(async move {
+        let run = async {
+            if passthrough_tls {
+                tunnel.pass_through(req).await
+            } else {
+                tunnel.intercept(req).await
             }
-        });
-    } else {
-        // MITM tunnel: run cold host certificate generation CONCURRENTLY with
-        // `hyper::upgrade::on(req)` so signing overlaps with the 200 flush.
-        tokio::task::spawn(async move {
-            let (upgrade_res, acceptor_res) = tokio::join!(
-                hyper::upgrade::on(req),
-                TlsAcceptor::get_or_create_async(
-                    ca.clone(),
-                    host.clone(),
-                    ctx_clone.enable_http2,
-                )
-            );
-            match (upgrade_res, acceptor_res) {
-                (Ok(upgraded), Ok(acceptor)) => {
-                    let io = TokioIo::new(upgraded);
-                    if let Err(e) =
-                        tunnel_connection(io, acceptor, &host, port, ca, ctx_clone, client_ip).await
-                    {
-                        tracing::debug!("Tunnel error for {}: {}", request_id, e);
-                    }
-                }
-                (Err(e), _) => {
-                    tracing::error!("Upgrade error: {}", e);
-                }
-                (_, Err(e)) => {
-                    tracing::error!("Failed to create TLS acceptor for {}: {}", host, e);
-                }
-            }
-        });
-    }
+        };
+        shutdown.run_until_cancelled(run).await;
+    });
 
     // Return 200 Connection Established
     Ok(build_box_response(
@@ -1619,6 +1531,258 @@ async fn handle_connect(
             .map_err(|_: std::convert::Infallible| unreachable!())
             .boxed(),
     ))
+}
+
+/// How long a client may stay silent after CONNECT before the tunnel is assumed
+/// to carry a protocol in which the server speaks first (SMTP, MySQL, …).
+const CLIENT_HELLO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What the first bytes a client sends through a tunnel reveal.
+#[derive(Debug, PartialEq, Eq)]
+enum TunnelProtocol {
+    Tls,
+    Http,
+    Other,
+}
+
+fn detect_tunnel_protocol(start: &[u8]) -> TunnelProtocol {
+    const METHODS: [&[u8]; 8] = [
+        b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"OPTIONS ", b"PATCH ", b"TRACE ",
+    ];
+    match start.first() {
+        // TLS handshake record
+        Some(0x16) => TunnelProtocol::Tls,
+        Some(_)
+            if METHODS
+                .iter()
+                .any(|m| m.starts_with(start) || start.starts_with(m)) =>
+        {
+            TunnelProtocol::Http
+        }
+        _ => TunnelProtocol::Other,
+    }
+}
+
+/// A tunnel opened by a CONNECT request.
+struct Tunnel {
+    ctx: Arc<ProxyContext>,
+    request_id: String,
+    timestamp: i64,
+    start_time: std::time::Instant,
+    host: String,
+    port: u16,
+    client_addr: SocketAddr,
+    capture: bool,
+    matched_rules: Vec<String>,
+    modification: RequestModification,
+}
+
+impl Tunnel {
+    fn authority(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
+
+    fn report(&self, event_type: RequestEventType, outcome: CapturedRequestData) {
+        if !self.capture {
+            return;
+        }
+        self.ctx
+            .app_state
+            .emit_request_event_owned(CapturedRequestEvent {
+                id: self.request_id.clone(),
+                event_type,
+                data: CapturedRequestData {
+                    id: self.request_id.clone(),
+                    timestamp: self.timestamp,
+                    method: "CONNECT".to_string(),
+                    url: self.authority(),
+                    host: self.host.clone(),
+                    path: "/".to_string(),
+                    protocol: "tunnel".to_string(),
+                    matched_rules: self.matched_rules.clone(),
+                    remote_addr: Some(self.client_addr.to_string()),
+                    ..outcome
+                },
+            });
+    }
+
+    fn report_error(&self, error: String) {
+        tracing::debug!("Tunnel to {} failed: {}", self.authority(), error);
+        self.report(
+            RequestEventType::Error,
+            CapturedRequestData {
+                duration_ms: Some(self.start_time.elapsed().as_millis() as u64),
+                error: Some(error),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Connect to the server, honoring `proxy://` and `host://ip:port`.
+    async fn connect_server(&self) -> Result<BoxedStream> {
+        let (host, port) = match self.modification.target_host.as_deref().map(str::trim) {
+            Some(target) if !is_url_mapping(target) => {
+                let parsed = ForwardTarget::parse(target, "", "https")?;
+                let port = if has_explicit_port(target) {
+                    parsed.port
+                } else {
+                    self.port
+                };
+                (parsed.host, port)
+            }
+            _ => (self.host.clone(), self.port),
+        };
+        let dns = &self.ctx.dns_resolver;
+        match &self.modification.upstream_proxy {
+            Some(proxy) => open_tunnel(dns, proxy, &host, port).await,
+            None => Ok(Box::new(
+                dns.connect_tcp(&host, port, std::time::Duration::from_secs(30))
+                    .await?,
+            )),
+        }
+    }
+
+    /// Forward the encrypted bytes without looking at them.
+    async fn pass_through(&self, req: Request<Incoming>) {
+        self.report(RequestEventType::Started, CapturedRequestData::default());
+        let _pending = self.pending();
+        // Connect while the client is still being told to go ahead.
+        let (client, server) = tokio::join!(hyper::upgrade::on(req), self.connect_server());
+        match client {
+            Ok(client) => self.splice(TokioIo::new(client), server).await,
+            Err(e) => self.report_error(e.to_string()),
+        }
+    }
+
+    fn pending(&self) -> PendingRequest {
+        PendingRequest::new(&self.ctx, self.capture, &self.request_id, self.start_time)
+    }
+
+    async fn splice(&self, mut client: impl Stream, server: Result<BoxedStream>) {
+        let mut server = match server {
+            Ok(server) => server,
+            Err(e) => return self.report_error(e.to_string()),
+        };
+        match tokio::io::copy_bidirectional(&mut client, &mut server).await {
+            Ok((sent, received)) => self.report(
+                RequestEventType::Completed,
+                CapturedRequestData {
+                    response_status: Some(200),
+                    duration_ms: Some(self.start_time.elapsed().as_millis() as u64),
+                    request_size: sent,
+                    response_size: Some(received),
+                    ..Default::default()
+                },
+            ),
+            Err(e) => self.report_error(e.to_string()),
+        }
+    }
+
+    /// Decrypt TLS and handle the requests inside. Clients also tunnel plain
+    /// HTTP (`ws://` in particular), and sometimes something else entirely.
+    ///
+    /// The tunnel itself only shows up in the capture list if it fails.
+    async fn intercept(&self, req: Request<Incoming>) {
+        let ca = self.ctx.ca.read().clone();
+        // Sign the certificate while the client is still being told to go ahead.
+        let (client, acceptor) = tokio::join!(
+            hyper::upgrade::on(req),
+            TlsAcceptor::get_or_create_async(ca, self.host.clone(), self.ctx.enable_http2)
+        );
+        let mut client = match client {
+            Ok(client) => TokioIo::new(client),
+            Err(e) => return tracing::debug!("CONNECT upgrade failed: {}", e),
+        };
+
+        let mut start = [0u8; 8];
+        let read = tokio::time::timeout(CLIENT_HELLO_TIMEOUT, client.read(&mut start)).await;
+        let start = match read {
+            // Browsers open connections in advance and may never use them.
+            Ok(Ok(0)) | Ok(Err(_)) => return,
+            Ok(Ok(n)) => &start[..n],
+            Err(_) => &[],
+        };
+        let protocol = detect_tunnel_protocol(start);
+        let client = PrefixedStream::new(Bytes::copy_from_slice(start), client);
+
+        match protocol {
+            TunnelProtocol::Tls => {
+                let acceptor = match acceptor {
+                    Ok(acceptor) => acceptor,
+                    Err(e) => return self.report_error(e.to_string()),
+                };
+                let tls = match acceptor.accept(client).await {
+                    Ok(tls) => tls,
+                    Err(e) => {
+                        return self.report_error(format!(
+                            "TLS handshake with the client failed, it may not trust the \
+                             PostGate certificate: {e}"
+                        ))
+                    }
+                };
+                let client_ip = self.client_addr.ip().to_string();
+                if let Err(e) =
+                    tunnel_connection(tls, &self.host, self.port, self.ctx.clone(), client_ip).await
+                {
+                    tracing::debug!("Tunnel error for {}: {}", self.request_id, e);
+                }
+            }
+            TunnelProtocol::Http => {
+                let authority = if self.port == 80 {
+                    self.host.clone()
+                } else {
+                    self.authority()
+                };
+                let served =
+                    serve_plain_tunnel(client, authority, self.client_addr, self.ctx.clone());
+                if let Err(e) = served.await {
+                    tracing::debug!("Plain HTTP tunnel to {} ended: {}", self.authority(), e);
+                }
+            }
+            TunnelProtocol::Other => {
+                self.report(RequestEventType::Started, CapturedRequestData::default());
+                let _pending = self.pending();
+                self.splice(client, self.connect_server().await).await;
+            }
+        }
+    }
+}
+
+/// Handle unencrypted HTTP requests sent through a tunnel to `authority`.
+///
+/// Returns a boxed future because `handle_request` can lead back here.
+fn serve_plain_tunnel(
+    stream: impl Stream + 'static,
+    authority: String,
+    client_addr: SocketAddr,
+    ctx: Arc<ProxyContext>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = hyper::Result<()>> + Send>> {
+    let client_ip: Arc<str> = Arc::from(client_addr.ip().to_string());
+    let client_addr_str: Arc<str> = Arc::from(client_addr.to_string());
+    let connection = http1::Builder::new()
+        .preserve_header_case(true)
+        .title_case_headers(true)
+        .serve_connection(
+            TokioIo::new(stream),
+            service_fn(move |mut req: Request<Incoming>| {
+                // Inside the tunnel only the path is sent.
+                if req.uri().authority().is_none() {
+                    let path = req.uri().path_and_query().map_or("/", |pq| pq.as_str());
+                    if let Ok(uri) = format!("http://{authority}{path}").parse() {
+                        *req.uri_mut() = uri;
+                    }
+                }
+                handle_request(
+                    req,
+                    client_addr,
+                    Arc::clone(&client_ip),
+                    Arc::clone(&client_addr_str),
+                    ctx.clone(),
+                )
+            }),
+        )
+        .with_upgrades();
+    Box::pin(connection)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1729,52 +1893,20 @@ fn extract_authority_port(authority: &str) -> Option<u16> {
     }
 }
 
-/// Validate hostname for CONNECT requests
-/// Allows localhost, IP addresses, and valid domain names
+/// Whether a CONNECT host can be a host name or IP address. This only rejects
+/// garbage: names in private networks break the rules for public ones, for
+/// example by using underscores.
 fn is_valid_hostname(host: &str) -> bool {
-    // Allow localhost
-    if host == "localhost" {
+    if strip_brackets(host).parse::<IpAddr>().is_ok() {
         return true;
     }
-
-    // Allow IP addresses (both IPv4 and IPv6, with or without URI brackets)
-    let bare = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    if bare.parse::<std::net::IpAddr>().is_ok() {
-        return true;
-    }
-
-    // Basic domain name validation
-    // - Must not be empty
-    // - Must not start or end with a dot or hyphen
-    // - Labels must be 1-63 characters
-    // - Total length must be <= 253 characters
-    if host.is_empty() || host.len() > 253 {
-        return false;
-    }
-
-    if host.starts_with('.') || host.ends_with('.') || host.starts_with('-') || host.ends_with('-')
-    {
-        return false;
-    }
-
-    // Check each label
-    for label in host.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return false;
-        }
-        if label.starts_with('-') || label.ends_with('-') {
-            return false;
-        }
-        // Allow alphanumeric and hyphens
-        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return false;
-        }
-    }
-
-    true
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
 }
 
 /// Create an error response
@@ -1834,153 +1966,208 @@ fn emit_error_event(
     });
 }
 
+/// A WebSocket handshake request and where it came from.
+pub(crate) struct WebSocketRequest<'a> {
+    pub request_id: String,
+    pub timestamp: i64,
+    pub host: &'a str,
+    pub path: &'a str,
+    pub port: u16,
+    pub secure: bool,
+    pub headers: &'a HashMap<String, String>,
+    pub client_ip: &'a str,
+    pub remote_addr: String,
+    pub tls_version: Option<String>,
+}
+
 /// Handle WebSocket upgrade request
-#[allow(clippy::too_many_arguments)]
-async fn handle_websocket_upgrade(
+pub(crate) async fn handle_websocket_upgrade(
     req: Request<Incoming>,
-    request_id: &str,
-    timestamp: i64,
-    host: &str,
-    path: &str,
-    port: u16,
-    secure: bool,
-    original_request_headers: &HeaderMap,
-    request_headers: &HashMap<String, String>,
-    peer_addr: SocketAddr,
-    ctx: Arc<ProxyContext>,
-) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, hyper::Error> {
+    ws: WebSocketRequest<'_>,
+    ctx: &ProxyContext,
+) -> ServiceResult {
+    let start_time = std::time::Instant::now();
     let method = req.method().to_string();
-    let base_ws_url = websocket::build_ws_url(host, port, path, secure);
-    let client_ip = peer_addr.ip().to_string();
-    let rule_protocol = if secure { "wss" } else { "ws" };
+    let base_url = websocket::build_ws_url(ws.host, ws.port, ws.path, ws.secure);
+    let scheme = if ws.secure { "wss" } else { "ws" };
     let matched_rules = ctx.rule_engine.match_request_with_client_ip(
         &method,
-        host,
-        path,
-        rule_protocol,
-        port,
-        request_headers,
-        Some(&client_ip),
+        ws.host,
+        ws.path,
+        scheme,
+        ws.port,
+        ws.headers,
+        Some(ws.client_ip),
     );
-    let matched_rule_ids: Vec<String> = matched_rules
-        .iter()
-        .map(|r| r.rule.raw_line.clone())
-        .collect();
 
-    let request_modification = if !matched_rules.is_empty() {
+    let query_map = build_query_map(&base_url);
+    let cookie_map = build_cookie_map(ws.headers);
+    let values_ctx = RequestCtx {
+        url: &base_url,
+        method: &method,
+        client_ip: ws.client_ip,
+        req_headers: ws.headers,
+        query: &query_map,
+        req_cookies: &cookie_map,
+        now_ms: ws.timestamp,
+        response: None,
+    };
+    let mut remote_resources = ResolvedResources::new();
+    let mut modification = if matched_rules.is_empty() {
+        RequestModification::default()
+    } else {
         let _ = ctx.app_state.ensure_values_loaded().await;
-        let query_map = build_query_map(&base_ws_url);
-        let cookie_map = build_cookie_map(request_headers);
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let values_ctx = RequestCtx {
-            url: &base_ws_url,
-            method: &method,
-            client_ip: &client_ip,
-            req_headers: request_headers,
-            query: &query_map,
-            req_cookies: &cookie_map,
-            now_ms,
-        };
-        let remote_resources = ResolvedResources::new();
-        let resolve_ctx = ResolveCtx {
-            store: Some(&ctx.app_state.values_store),
-            ctx: Some(&values_ctx),
-            remote_resources: Some(&remote_resources),
-        };
+        remote_resources = ctx
+            .remote_resource_cache
+            .fetch_all(
+                &ctx.upstream_client,
+                &remote_resource_urls_for_request(&matched_rules),
+            )
+            .await;
         apply_request_rules_with_values(
             &matched_rules,
-            &base_ws_url,
+            &base_url,
             &method,
-            request_headers,
+            ws.headers,
             None,
-            &resolve_ctx,
+            &ResolveCtx {
+                store: Some(&ctx.app_state.values_store),
+                ctx: Some(&values_ctx),
+                remote_resources: Some(&remote_resources),
+            },
         )
-    } else {
-        crate::rules::RequestModification::default()
     };
 
-    if !matched_rules.is_empty() && crate::rules::should_abort(&request_modification) {
-        return Ok(build_box_response(
-            Response::builder()
-                .status(444)
-                .header("connection", "close"),
-            Empty::<Bytes>::new()
-                .map_err(|_: std::convert::Infallible| unreachable!())
-                .boxed(),
-        ));
+    let mut meta = websocket::WebSocketCaptureMeta {
+        request_id: ws.request_id,
+        timestamp: ws.timestamp,
+        method: method.clone(),
+        url: base_url.clone(),
+        host: ws.host.to_string(),
+        path: ws.path.to_string(),
+        request_headers: ws.headers.clone(),
+        matched_rules: matched_rules
+            .iter()
+            .map(|r| r.rule.raw_line.clone())
+            .collect(),
+        tls_version: ws.tls_version,
+        remote_addr: Some(ws.remote_addr),
+        capture: matched_rules.is_empty() || crate::rules::capture_enabled(&modification),
+        response_headers: HashMap::new(),
+    };
+    let report_error = |meta: &websocket::WebSocketCaptureMeta, message: &str| {
+        if meta.capture {
+            let duration = start_time.elapsed().as_millis() as u64;
+            websocket::emit_error(&ctx.app_state, meta, message, duration);
+        }
+    };
+
+    if !matched_rules.is_empty() && crate::rules::should_abort(&modification) {
+        report_error(&meta, ABORTED_BY_RULE);
+        return Err(ConnectionAborted);
     }
 
-    if let Some(delay_ms) = request_modification.delay_ms {
+    if let Some(delay_ms) = modification.delay_ms {
         tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
     }
 
-    let resolved = match resolve_upstream_target(
-        &base_ws_url,
-        host,
-        port,
-        rule_protocol,
-        &request_modification,
-    ) {
-        Ok(mut rt) => {
-            if let Some(rest) = rt.url.strip_prefix("http://") {
-                rt.url = format!("ws://{}", rest);
-            } else if let Some(rest) = rt.url.strip_prefix("https://") {
-                rt.url = format!("wss://{}", rest);
-            }
-            rt
+    // `statusCode://`, `file://`, … answer instead of the WebSocket server.
+    if let Some(direct) = modification.short_circuit.take() {
+        let response = super::direct_response::finalize_direct_response(
+            super::direct_response::DirectResponseContext {
+                matched_rules: &matched_rules,
+                original_url: &base_url,
+                original_method: &method,
+                method: &method,
+                request_headers: ws.headers,
+                status: direct.status,
+                response_headers: direct.headers,
+                body: direct.body,
+                resolve_ctx: &ResolveCtx {
+                    store: Some(&ctx.app_state.values_store),
+                    ctx: Some(&values_ctx),
+                    remote_resources: Some(&remote_resources),
+                },
+                force_res_write: is_enabled(&modification, feature::FORCE_RES_WRITE),
+                debug_port: ctx.app_state.debug_port_fast(),
+            },
+        )
+        .await;
+        if meta.capture {
+            websocket::emit_rejected(
+                &ctx.app_state,
+                &meta,
+                response.status,
+                response.flat_headers,
+                &response.body,
+                start_time.elapsed().as_millis() as u64,
+            );
         }
-        Err(e) => {
-            return Ok(error_response(502, ProxyErrorKind::Request, &e.to_string()));
-        }
-    };
-
-    if is_self_proxy_loop(&resolved.url, ctx.listen_port.load(Ordering::Relaxed)) {
-        return Ok(error_response(
-            508,
-            ProxyErrorKind::Request,
-            "WebSocket proxy loop detected: target resolves back to PostGate listener port",
+        let builder = Response::builder().status(response.status);
+        let builder = apply_owned_headers_to_response_builder(builder, response.headers);
+        return Ok(build_box_response(
+            builder,
+            response_body_at_speed(response.body, response.speed_kbps),
         ));
     }
 
-    let forward_headers = if !matched_rules.is_empty() {
-        build_forward_request_headers_with_host(
-            original_request_headers,
-            request_headers,
-            &request_modification.headers,
-            &request_modification.headers_to_remove,
-            true,
-            resolved.fallback_host_header.as_deref(),
-        )
-    } else {
-        original_request_headers.clone()
+    let target = match resolve_upstream_target(&base_url, ws.host, ws.port, scheme, &modification) {
+        Ok(mut target) => {
+            if let Some(rest) = target.url.strip_prefix("http") {
+                target.url = format!("ws{}", rest);
+            }
+            target
+        }
+        Err(e) => {
+            let message = e.to_string();
+            report_error(&meta, &message);
+            return Ok(error_response(502, ProxyErrorKind::Request, &message));
+        }
     };
-    let display_path = path_and_query_from_url(&resolved.url).unwrap_or_else(|| path.to_string());
-    let display_host = url::Url::parse(&resolved.url)
+
+    if let Some(refusal) = ctx.refuse_target(&target.url, ws.client_ip).await {
+        report_error(&meta, &refusal.message);
+        return Ok(error_response(
+            refusal.status,
+            ProxyErrorKind::Request,
+            &refusal.message,
+        ));
+    }
+
+    let forward_headers = if matched_rules.is_empty() {
+        req.headers().clone()
+    } else {
+        build_forward_request_headers(
+            req.headers(),
+            ws.headers,
+            &modification.headers,
+            &modification.headers_to_remove,
+            target.host_header.as_deref(),
+        )
+    };
+    if let Some(path) = path_and_query_from_url(&target.url) {
+        meta.path = path;
+    }
+    if let Some(host) = url::Url::parse(&target.url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_else(|| host.to_string());
-
-    let capture = matched_rules.is_empty() || crate::rules::capture_enabled(&request_modification);
-    let meta = websocket::WebSocketCaptureMeta {
-        request_id: request_id.to_string(),
-        timestamp,
-        method,
-        url: resolved.url.clone(),
-        host: display_host,
-        path: display_path,
-        request_headers: headermap_to_flat(&forward_headers),
-        matched_rules: matched_rule_ids,
-        tls_version: None,
-        remote_addr: Some(peer_addr.to_string()),
-        capture,
-    };
+    {
+        meta.host = host;
+    }
+    meta.url = target.url.clone();
+    meta.request_headers = headermap_to_flat(&forward_headers);
 
     match websocket::handle_hyper_upgrade(
         req,
-        resolved.url,
+        target.url,
         forward_headers,
-        &ctx.dns_resolver,
-        resolved.dns_override,
+        websocket::WsUpstream {
+            dns: &ctx.dns_resolver,
+            host_override: target.host_override,
+            proxy: modification.upstream_proxy.as_ref(),
+            timeout_ms: modification.timeout_ms,
+            shutdown: ctx.shutdown.clone(),
+        },
         ctx.app_state.clone(),
         meta,
     )
@@ -1988,7 +2175,7 @@ async fn handle_websocket_upgrade(
     {
         Ok(response) => Ok(response),
         Err(e) => Ok(error_response(
-            502,
+            upstream_error_status(&e),
             ProxyErrorKind::Upstream,
             &e.to_string(),
         )),
@@ -2041,13 +2228,16 @@ impl SseCapturingBody {
         capture: bool,
         complete_meta: Option<SseCompleteMeta>,
     ) -> Self {
+        let encoding = complete_meta
+            .as_ref()
+            .and_then(|meta| meta.response_headers.get("content-encoding"));
         Self {
+            parser: sse::SseParser::with_encoding(encoding.map(String::as_str)),
             inner,
             connection_id,
             app_state,
             capture,
             complete_meta,
-            parser: sse::SseParser::new(),
             message_count: 0,
             total_bytes: 0,
             start_time: std::time::Instant::now(),
@@ -2250,4 +2440,91 @@ fn build_cookie_map(headers: &HashMap<String, String>) -> HashMap<String, String
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resolve(url: &str, target: &str, host_header: Option<&str>) -> ResolvedUpstreamTarget {
+        let parsed = url::Url::parse(url).unwrap();
+        let modification = RequestModification {
+            target_host: Some(target.to_string()),
+            remaining_path: Some("/p?q=1".to_string()),
+            host_header: host_header.map(str::to_string),
+            ..Default::default()
+        };
+        resolve_upstream_target(
+            url,
+            parsed.host_str().unwrap(),
+            parsed.port_or_known_default().unwrap(),
+            parsed.scheme(),
+            &modification,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn host_rule_keeps_the_original_host_header() {
+        // Also for a dev server on this machine listening on another port.
+        for target in ["127.0.0.1:3000", "10.0.0.1:3000", "localhost:3000"] {
+            let resolved = resolve("http://example.com/p?q=1", target, None);
+            assert_eq!(resolved.url, format!("http://{target}/p?q=1"));
+            assert_eq!(resolved.host_header.as_deref(), Some("example.com"));
+            assert_eq!(resolved.host_override, None);
+        }
+        let resolved = resolve("http://example.com:8080/p?q=1", "10.0.0.1", None);
+        assert_eq!(resolved.url, "http://10.0.0.1:8080/p?q=1");
+        assert_eq!(resolved.host_header.as_deref(), Some("example.com:8080"));
+    }
+
+    #[test]
+    fn host_rule_on_https_only_changes_the_connection() {
+        for target in ["10.0.0.1", "backend.internal"] {
+            let resolved = resolve("https://example.com:8443/p?q=1", target, None);
+            assert_eq!(resolved.url, "https://example.com:8443/p?q=1");
+            assert_eq!(
+                resolved.host_override,
+                Some(HostOverride {
+                    host: "example.com".into(),
+                    target: target.into()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn url_mapping_uses_the_host_of_the_target() {
+        let resolved = resolve("http://example.com/p?q=1", "http://127.0.0.1:3000", None);
+        assert_eq!(resolved.url, "http://127.0.0.1:3000/p?q=1");
+        assert_eq!(resolved.host_header, None);
+        // … unless a rule says otherwise.
+        let resolved = resolve(
+            "https://example.com/p?q=1",
+            "https://backend.internal",
+            Some("example.com"),
+        );
+        assert_eq!(resolved.host_header.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn tunnel_protocol_is_detected_from_the_first_bytes() {
+        assert_eq!(detect_tunnel_protocol(&[0x16, 3, 1]), TunnelProtocol::Tls);
+        for start in [&b"GET / HT"[..], b"OPTIONS ", b"G"] {
+            assert_eq!(detect_tunnel_protocol(start), TunnelProtocol::Http);
+        }
+        for start in [&b""[..], b"SSH-2.0-", b"GETX"] {
+            assert_eq!(detect_tunnel_protocol(start), TunnelProtocol::Other);
+        }
+    }
+
+    #[test]
+    fn hostnames_of_private_networks_are_valid() {
+        for host in ["localhost", "my_service.internal", "a-.b", "10.0.0.1", "[::1]"] {
+            assert!(is_valid_hostname(host), "{host}");
+        }
+        for host in ["", "a..b", "a b", "a/b", "[::1"] {
+            assert!(!is_valid_hostname(host), "{host}");
+        }
+    }
 }

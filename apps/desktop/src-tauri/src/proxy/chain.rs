@@ -4,38 +4,46 @@
 //! Supports whistle's `proxy://`, `http-proxy://`, `https-proxy://`, and
 //! `socks://` (SOCKS4/SOCKS5) rules.
 
-use crate::error::{PostGateError, Result};
-use crate::proxy::body::{collect_body, CapturedBody, MAX_BODY_SIZE};
-use crate::proxy::dns::CachingDnsResolver;
-use crate::proxy::tls::{create_tls_connector_with_alpn, parse_server_name};
+use crate::error::{describe_error, PostGateError, Result};
+use crate::proxy::dns::{is_loopback_host, CachingDnsResolver};
+use crate::proxy::tls::{create_h1_tls_connector, parse_server_name};
 use crate::proxy::upstream::UpstreamBody;
 use crate::rules::{ProxyCreds, UpstreamProxy, UpstreamProxyKind};
 use bytes::Bytes;
 use dashmap::DashMap;
-use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1::SendRequest;
-use hyper::header::{HeaderMap, HeaderName, HeaderValue};
-use hyper::{Request, Response};
+use hyper::header::{HeaderMap, HeaderValue};
+use hyper::Request;
 use hyper_util::rt::TokioIo;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 use url::Url;
 
 const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CHAIN_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 const CHAIN_POOL_MAX_PER_KEY: usize = 8;
 
-/// An async stream that yields buffered prefix bytes (read past `\r\n\r\n`
-/// during a CONNECT handshake) before delegating reads to `inner`.
-struct PrefixedStream<S> {
+/// Any bidirectional byte stream.
+pub(crate) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+pub(crate) type BoxedStream = Box<dyn Stream>;
+
+/// An async stream that yields bytes that were already read from `inner`
+/// before delegating reads to it.
+pub(crate) struct PrefixedStream<S> {
     prefix: Bytes,
     inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    pub(crate) fn new(prefix: Bytes, inner: S) -> Self {
+        Self { prefix, inner }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PrefixedStream<S> {
@@ -117,15 +125,17 @@ fn make_pool_key(proxy: &UpstreamProxy, target_authority: String, target_is_http
     }
 }
 
+/// Take an idle connection. A connection goes back to the pool as soon as the
+/// response head arrived, so it isn't ready while its last body is streaming.
 fn checkout_pooled_sender(key: &ChainPoolKey) -> Option<SendRequest<UpstreamBody>> {
     let mut entry = chain_pool().get_mut(key)?;
     let now = Instant::now();
-    while let Some(item) = entry.pop_front() {
-        if now.duration_since(item.last_used) <= CHAIN_POOL_IDLE_TTL && !item.sender.is_closed() {
-            return Some(item.sender);
-        }
-    }
-    None
+    entry.retain(|item| {
+        !item.sender.is_closed()
+            && (!item.sender.is_ready() || now.duration_since(item.last_used) <= CHAIN_POOL_IDLE_TTL)
+    });
+    let idle = entry.iter().position(|item| item.sender.is_ready())?;
+    entry.remove(idle).map(|item| item.sender)
 }
 
 fn return_pooled_sender(key: ChainPoolKey, sender: SendRequest<UpstreamBody>) {
@@ -133,96 +143,18 @@ fn return_pooled_sender(key: ChainPoolKey, sender: SendRequest<UpstreamBody>) {
         return;
     }
     let mut entry = chain_pool().entry(key).or_default();
-    let now = Instant::now();
-    while entry
-        .front()
-        .is_some_and(|item| now.duration_since(item.last_used) > CHAIN_POOL_IDLE_TTL)
-    {
-        entry.pop_front();
-    }
     if entry.len() < CHAIN_POOL_MAX_PER_KEY {
         entry.push_back(PooledChainSender {
             sender,
-            last_used: now,
+            last_used: Instant::now(),
         });
     }
 }
 
-/// Forward a request through an upstream HTTP/HTTPS/SOCKS proxy and collect
-/// the response body.
+/// Forward a request through an upstream HTTP/HTTPS/SOCKS proxy, reusing
+/// keep-alive proxy tunnels when available, and return `(Parts, Incoming)` as
+/// soon as the response head arrives.
 pub async fn forward_via_proxy(
-    dns: &CachingDnsResolver,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HashMap<String, String>,
-    body: Bytes,
-    proxy: &UpstreamProxy,
-    timeout_ms: Option<u64>,
-) -> Result<(Response<()>, CapturedBody)> {
-    let mut header_map = HeaderMap::with_capacity(headers.len());
-    for (k, v) in headers {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            header_map.append(name, val);
-        }
-    }
-    let upstream_body: UpstreamBody = Full::new(body).map_err(|_| unreachable!()).boxed();
-
-    let fut = async {
-        let (parts, incoming) = forward_via_proxy_stream_inner(
-            dns,
-            method,
-            absolute_url,
-            &header_map,
-            upstream_body,
-            proxy,
-        )
-        .await?;
-        let captured = collect_body(incoming, MAX_BODY_SIZE)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Failed to read proxied response: {}", e)))?;
-        Ok((Response::from_parts(parts, ()), captured))
-    };
-
-    match timeout_ms {
-        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
-            Ok(r) => r,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
-    }
-}
-
-/// Streaming chained-proxy forwarder: reuses keep-alive proxy tunnels when
-/// available and returns `(Parts, Incoming)` immediately on response headers.
-pub async fn forward_via_proxy_stream(
-    dns: &CachingDnsResolver,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HeaderMap,
-    body: UpstreamBody,
-    proxy: &UpstreamProxy,
-    timeout_ms: Option<u64>,
-) -> Result<(hyper::http::response::Parts, hyper::body::Incoming)> {
-    let fut = forward_via_proxy_stream_inner(dns, method, absolute_url, headers, body, proxy);
-    match timeout_ms {
-        Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), fut).await {
-            Ok(r) => r,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
-    }
-}
-
-async fn forward_via_proxy_stream_inner(
     dns: &CachingDnsResolver,
     method: hyper::Method,
     absolute_url: &str,
@@ -253,29 +185,29 @@ async fn forward_via_proxy_stream_inner(
         target_is_https,
     );
 
-    let req = if use_absolute_form {
-        build_absolute_form_request(method, absolute_url, headers, body, proxy)?
+    let mut req = if use_absolute_form {
+        build_absolute_form_request(method, &parsed, headers, body, proxy)?
     } else {
         build_origin_form_request(method, &parsed, headers, body)?
     };
 
-    // Fast path: reuse an idle keep-alive sender if one is ready.
-    if let Some(mut sender) = checkout_pooled_sender(&pool_key) {
-        if sender.ready().await.is_ok() {
-            match sender.send_request(req).await {
-                Ok(resp) => {
-                    return_pooled_sender(pool_key, sender);
-                    return Ok(resp.into_parts());
-                }
-                Err(err) => {
-                    // Pooled connection went stale — callers cannot re-send a
-                    // consumed streaming body, so surface the error cleanly.
-                    return Err(PostGateError::Proxy(format!(
-                        "Pooled chained proxy request failed: {}",
-                        err
-                    )));
-                }
+    // Fast path: reuse an idle keep-alive sender.
+    while let Some(mut sender) = checkout_pooled_sender(&pool_key) {
+        match sender.try_send_request(req).await {
+            Ok(resp) => {
+                return_pooled_sender(pool_key, sender);
+                return Ok(resp.into_parts());
             }
+            Err(mut err) => match err.take_message() {
+                // The connection had gone stale and nothing was sent.
+                Some(unsent) => req = unsent,
+                None => {
+                    return Err(PostGateError::Proxy(format!(
+                        "Chained proxy request failed: {}",
+                        describe_error(&err.into_error())
+                    )))
+                }
+            },
         }
     }
 
@@ -293,7 +225,12 @@ async fn forward_via_proxy_stream_inner(
     let resp = sender
         .send_request(req)
         .await
-        .map_err(|e| PostGateError::Proxy(format!("Chained proxy request failed: {}", e)))?;
+        .map_err(|e| {
+            PostGateError::Proxy(format!(
+                "Chained proxy request failed: {}",
+                describe_error(&e)
+            ))
+        })?;
     return_pooled_sender(pool_key, sender);
     Ok(resp.into_parts())
 }
@@ -306,73 +243,64 @@ async fn establish_chained_sender(
     target_is_https: bool,
     use_absolute_form: bool,
 ) -> Result<SendRequest<UpstreamBody>> {
+    if use_absolute_form {
+        return handshake_http1(TokioIo::new(connect_to_proxy(dns, proxy).await?)).await;
+    }
+    let tunnel = open_tunnel(dns, proxy, target_host, target_port).await?;
+    if target_is_https {
+        let tls = create_h1_tls_connector(is_loopback_host(target_host))?
+            .connect(parse_server_name(target_host)?, tunnel)
+            .await
+            .map_err(|e| {
+                PostGateError::Proxy(format!("TLS to {} through proxy failed: {}", target_host, e))
+            })?;
+        handshake_http1(TokioIo::new(tls)).await
+    } else {
+        handshake_http1(TokioIo::new(tunnel)).await
+    }
+}
+
+/// Connect to an HTTP or HTTPS proxy server itself.
+async fn connect_to_proxy(dns: &CachingDnsResolver, proxy: &UpstreamProxy) -> Result<BoxedStream> {
     let tcp = dns
         .connect_tcp(&proxy.host, proxy.port, PROXY_CONNECT_TIMEOUT)
         .await
-        .map_err(|e| PostGateError::Proxy(format!("Proxy connect error: {}", e)))?;
-
-    match proxy.kind {
-        UpstreamProxyKind::Socks4 | UpstreamProxyKind::Socks5 => {
-            let tunneled = match proxy.kind {
-                UpstreamProxyKind::Socks5 => {
-                    socks5_handshake(tcp, target_host, target_port, proxy.auth.as_ref()).await?
-                }
-                UpstreamProxyKind::Socks4 => {
-                    socks4_handshake(tcp, target_host, target_port, proxy.auth.as_ref()).await?
-                }
-                _ => unreachable!(),
-            };
-            if target_is_https {
-                let connector = create_tls_connector_with_alpn(&[b"http/1.1"])?;
-                let server_name = parse_server_name(target_host)?;
-                let tls = connector
-                    .connect(server_name, tunneled)
-                    .await
-                    .map_err(|e| PostGateError::Proxy(format!("TLS over SOCKS failed: {}", e)))?;
-                handshake_http1(TokioIo::new(tls)).await
-            } else {
-                handshake_http1(TokioIo::new(tunneled)).await
-            }
-        }
-        UpstreamProxyKind::Http => {
-            if use_absolute_form {
-                handshake_http1(TokioIo::new(tcp)).await
-            } else {
-                let tunneled = connect_tunnel(tcp, proxy, target_host, target_port).await?;
-                let connector = create_tls_connector_with_alpn(&[b"http/1.1"])?;
-                let server_name = parse_server_name(target_host)?;
-                let tls = connector
-                    .connect(server_name, tunneled)
-                    .await
-                    .map_err(|e| PostGateError::Proxy(format!("TLS over proxy failed: {}", e)))?;
-                handshake_http1(TokioIo::new(tls)).await
-            }
-        }
-        UpstreamProxyKind::Https => {
-            // Wrap the leg to the HTTPS proxy itself in TLS!
-            let proxy_connector = create_tls_connector_with_alpn(&[b"http/1.1"])?;
-            let proxy_server_name = parse_server_name(&proxy.host)?;
-            let proxy_tls = proxy_connector
-                .connect(proxy_server_name, tcp)
-                .await
-                .map_err(|e| PostGateError::Proxy(format!("TLS to HTTPS proxy failed: {}", e)))?;
-
-            if use_absolute_form {
-                handshake_http1(TokioIo::new(proxy_tls)).await
-            } else {
-                let tunneled = connect_tunnel(proxy_tls, proxy, target_host, target_port).await?;
-                let target_connector = create_tls_connector_with_alpn(&[b"http/1.1"])?;
-                let target_server_name = parse_server_name(target_host)?;
-                let target_tls = target_connector
-                    .connect(target_server_name, tunneled)
-                    .await
-                    .map_err(|e| {
-                        PostGateError::Proxy(format!("TLS over HTTPS proxy failed: {}", e))
-                    })?;
-                handshake_http1(TokioIo::new(target_tls)).await
-            }
-        }
+        .map_err(|e| {
+            PostGateError::Proxy(format!(
+                "Cannot connect to proxy {}:{}: {}",
+                proxy.host, proxy.port, e
+            ))
+        })?;
+    if proxy.kind != UpstreamProxyKind::Https {
+        return Ok(Box::new(tcp));
     }
+    let tls = create_h1_tls_connector(is_loopback_host(&proxy.host))?
+        .connect(parse_server_name(&proxy.host)?, tcp)
+        .await
+        .map_err(|e| PostGateError::Proxy(format!("TLS to HTTPS proxy failed: {}", e)))?;
+    Ok(Box::new(tls))
+}
+
+/// Open a raw byte stream to `target_host:target_port` through `proxy`.
+pub(crate) async fn open_tunnel(
+    dns: &CachingDnsResolver,
+    proxy: &UpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+) -> Result<BoxedStream> {
+    let stream = connect_to_proxy(dns, proxy).await?;
+    let auth = proxy.auth.as_ref();
+    Ok(match proxy.kind {
+        UpstreamProxyKind::Socks5 => {
+            Box::new(socks5_handshake(stream, target_host, target_port, auth).await?)
+        }
+        UpstreamProxyKind::Socks4 => {
+            Box::new(socks4_handshake(stream, target_host, target_port, auth).await?)
+        }
+        UpstreamProxyKind::Http | UpstreamProxyKind::Https => {
+            Box::new(connect_tunnel(stream, proxy, target_host, target_port).await?)
+        }
+    })
 }
 
 async fn handshake_http1<T>(io: TokioIo<T>) -> Result<SendRequest<UpstreamBody>>
@@ -461,20 +389,20 @@ where
         Bytes::new()
     };
 
-    Ok(PrefixedStream {
-        prefix: leftover,
-        inner: stream,
-    })
+    Ok(PrefixedStream::new(leftover, stream))
 }
 
 fn build_absolute_form_request(
     method: hyper::Method,
-    absolute_url: &str,
+    target_url: &Url,
     headers: &HeaderMap,
     body: UpstreamBody,
     proxy: &UpstreamProxy,
 ) -> Result<Request<UpstreamBody>> {
-    let mut builder = Request::builder().method(method).uri(absolute_url);
+    let mut builder = Request::builder().method(method).uri(target_url.as_str());
+    if !headers.contains_key("host") {
+        builder = builder.header("host", host_header(target_url));
+    }
     for (name, value) in headers.iter() {
         let key = name.as_str();
         if matches!(
@@ -512,14 +440,11 @@ fn build_origin_form_request(
         .map(|q| format!("?{}", q))
         .unwrap_or_default();
     let uri = format!("{}{}", path, query);
-    let host_value = if let Some(port) = target_url.port() {
-        format!("{}:{}", target_url.host_str().unwrap_or(""), port)
-    } else {
-        target_url.host_str().unwrap_or("").to_string()
-    };
 
     let mut builder = Request::builder().method(method).uri(&uri);
-    let mut host_sent = false;
+    if !headers.contains_key("host") {
+        builder = builder.header("host", host_header(target_url));
+    }
     for (name, value) in headers.iter() {
         let key = name.as_str();
         if matches!(
@@ -528,23 +453,19 @@ fn build_origin_form_request(
         ) {
             continue;
         }
-        if key == "host" {
-            if let Ok(val) = HeaderValue::from_str(&host_value) {
-                builder = builder.header("host", val);
-            }
-            host_sent = true;
-            continue;
-        }
         builder = builder.header(name.clone(), value.clone());
-    }
-    if !host_sent {
-        if let Ok(val) = HeaderValue::from_str(&host_value) {
-            builder = builder.header("host", val);
-        }
     }
     builder
         .body(body)
         .map_err(|e| PostGateError::Proxy(format!("Failed to build tunneled request: {}", e)))
+}
+
+fn host_header(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("");
+    match url.port() {
+        Some(port) => format!("{}:{}", host, port),
+        None => host.to_string(),
+    }
 }
 
 fn proxy_auth_header(creds: &ProxyCreds) -> String {
@@ -555,11 +476,11 @@ fn proxy_auth_header(creds: &ProxyCreds) -> String {
 }
 
 async fn socks5_handshake(
-    mut stream: TcpStream,
+    mut stream: BoxedStream,
     target_host: &str,
     target_port: u16,
     auth: Option<&ProxyCreds>,
-) -> Result<TcpStream> {
+) -> Result<BoxedStream> {
     let greeting: Vec<u8> = if auth.is_some() {
         vec![0x05, 0x02, 0x00, 0x02]
     } else {
@@ -721,11 +642,11 @@ async fn socks5_handshake(
 }
 
 async fn socks4_handshake(
-    mut stream: TcpStream,
+    mut stream: BoxedStream,
     target_host: &str,
     target_port: u16,
     auth: Option<&ProxyCreds>,
-) -> Result<TcpStream> {
+) -> Result<BoxedStream> {
     let userid = auth.map(|a| a.username.as_str()).unwrap_or("");
     let userid_bytes = userid.as_bytes();
     let bare_host = target_host

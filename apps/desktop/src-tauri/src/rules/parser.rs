@@ -11,7 +11,7 @@
 //! - host://127.0.0.1:8080 example.com (reverse syntax)
 
 use super::types::{
-    is_delimited_regex, parse_regex_with_flags, BodyContent, CookieOptions, HeaderModifications,
+    is_delimited_regex, parse_regex_with_flags, property_filter, BodyContent, CookieOptions, HeaderModifications,
     Pattern, ProxyAuth, Rule, RuleAction, RuleFilters, UrlParamModifications,
 };
 use crate::error::{PostGateError, Result};
@@ -29,6 +29,26 @@ pub fn parse_rules(content: &str) -> Result<Vec<Rule>> {
     parse_rules_with_inline(content).map(|(rules, _)| rules)
 }
 
+/// A line that could not be parsed completely.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleIssue {
+    /// 1-based line in the content that was parsed.
+    pub line: usize,
+    pub message: String,
+    pub content: String,
+}
+
+/// Everything found in a rule text, including the lines that had to be skipped.
+#[derive(Debug, Clone, Default)]
+pub struct ParsedRules {
+    pub rules: Vec<Rule>,
+    pub inline_values: HashMap<String, String>,
+    /// Lines that are not running because they are invalid.
+    pub errors: Vec<RuleIssue>,
+    /// Lines that run, but not entirely as written.
+    pub warnings: Vec<RuleIssue>,
+}
+
 /// Parse rules AND inline value definitions from a rule-group's raw content.
 ///
 /// Inline values are fenced blocks of the form:
@@ -42,33 +62,68 @@ pub fn parse_rules(content: &str) -> Result<Vec<Rule>> {
 /// until a matching closing fence of three backticks on its own line. These
 /// definitions have higher precedence than the global Values store
 /// (whistle v1.12.12+ behaviour).
+///
+/// Invalid lines are skipped; use [`parse_rules_report`] to find out which.
 pub fn parse_rules_with_inline(content: &str) -> Result<(Vec<Rule>, HashMap<String, String>)> {
-    let (rule_lines, inline_values) = extract_inline_values(content);
+    let parsed = parse_rules_report(content);
+    for issue in &parsed.errors {
+        tracing::warn!(
+            "Skipping invalid rule at line {}: {} - {}",
+            issue.line,
+            issue.content,
+            issue.message
+        );
+    }
+    Ok((parsed.rules, parsed.inline_values))
+}
 
-    let mut rules = Vec::new();
-    for (line_num, line) in rule_lines.lines().enumerate() {
+/// Parse rules and report every line that is invalid or only partly supported.
+pub fn parse_rules_report(content: &str) -> ParsedRules {
+    let (rule_lines, inline_values) = extract_inline_values(content);
+    let mut parsed = ParsedRules {
+        inline_values,
+        ..Default::default()
+    };
+
+    for (index, line) in rule_lines.lines().enumerate() {
         let line = line.trim();
 
-        // Skip empty lines and comments.
-        // Whistle: only `#` starts a comment. `//` is NOT a comment (no-schema pattern).
-        if line.is_empty() || line.starts_with('#') {
+        // Whistle: only `#` starts a comment. `//` is NOT a comment (no-schema
+        // pattern). File includes are expanded by `rules::external`.
+        if line.is_empty() || line.starts_with('#') || super::external::is_external_include(line) {
             continue;
         }
 
-        match parse_rule_line(line) {
-            Ok(mut parsed_rules) => rules.append(&mut parsed_rules),
-            Err(e) => {
-                tracing::warn!(
-                    "Failed to parse rule at line {}: {} - {}",
-                    line_num + 1,
-                    line,
-                    e
+        let issue = |message: String| RuleIssue {
+            line: index + 1,
+            message,
+            content: line.to_string(),
+        };
+        let mut unknown = Vec::new();
+        match parse_rule_line(line, &mut unknown) {
+            Ok(rules) => {
+                for action in rules.iter().flat_map(|rule| &rule.actions) {
+                    if let RuleAction::Unsupported { protocol, value } = action {
+                        let warning =
+                            issue(format!("Unsupported Whistle protocol: {protocol}://{value}"));
+                        if !parsed.warnings.contains(&warning) {
+                            parsed.warnings.push(warning);
+                        }
+                    }
+                }
+                parsed.warnings.extend(
+                    unknown
+                        .iter()
+                        .map(|token| issue(format!("Ignored, not a rule action or filter: {token}"))),
                 );
+                parsed.rules.extend(rules);
             }
+            Err(PostGateError::RuleParse(message)) => parsed.errors.push(issue(message)),
+            Err(e) => parsed.errors.push(issue(e.to_string())),
         }
     }
 
-    Ok((rules, inline_values))
+    parsed
 }
 
 /// Strip fenced ``` name\n…\n``` blocks from `content`, returning the cleaned
@@ -80,6 +135,7 @@ fn extract_inline_values(content: &str) -> (String, HashMap<String, String>) {
     let mut in_block = false;
     let mut current_name = String::new();
     let mut current_body = String::new();
+    let mut first_body_line = true;
 
     for line in content.lines() {
         let trimmed = line.trim_start();
@@ -89,8 +145,10 @@ fn extract_inline_values(content: &str) -> (String, HashMap<String, String>) {
                 values.insert(current_name.clone(), current_body.clone());
                 current_name.clear();
                 current_body.clear();
+                first_body_line = true;
                 in_block = false;
                 // Drop the closing fence from rule content.
+                cleaned.push('\n');
                 continue;
             } else {
                 // Opening fence: anything after the backticks is the name.
@@ -100,6 +158,7 @@ fn extract_inline_values(content: &str) -> (String, HashMap<String, String>) {
                     current_name = name.to_string();
                     current_body.clear();
                     in_block = true;
+                    cleaned.push('\n');
                     continue;
                 }
                 // Fence with no name → treat as literal rule content.
@@ -107,10 +166,14 @@ fn extract_inline_values(content: &str) -> (String, HashMap<String, String>) {
         }
 
         if in_block {
-            if !current_body.is_empty() {
+            if !first_body_line {
                 current_body.push('\n');
             }
+            first_body_line = false;
             current_body.push_str(line);
+            // Blank lines stand in for the block so that reported line
+            // numbers match the editor.
+            cleaned.push('\n');
         } else {
             cleaned.push_str(line);
             cleaned.push('\n');
@@ -131,7 +194,8 @@ fn extract_inline_values(content: &str) -> (String, HashMap<String, String>) {
 
 /// Parse a single rule line, returning one or more rules.
 /// Supports both normal syntax (pattern op1 op2 filter) and reverse syntax (op1 pattern1 pattern2).
-fn parse_rule_line(line: &str) -> Result<Vec<Rule>> {
+/// Tokens that are neither an action nor a filter are collected in `unknown`.
+fn parse_rule_line(line: &str, unknown: &mut Vec<String>) -> Result<Vec<Rule>> {
     let tokens = split_action_string(line);
 
     if tokens.len() < 2 {
@@ -149,23 +213,27 @@ fn parse_rule_line(line: &str) -> Result<Vec<Rule>> {
 
     if pattern_index == 0 {
         // Normal syntax: pattern op1 op2 filter1 filter2
-        parse_normal_syntax(&tokens, line)
+        parse_normal_syntax(&tokens, line, unknown)
     } else if pattern_index > 0 {
         // Reverse syntax: op1 [op2] pattern1 [pattern2]
         parse_reverse_syntax(&tokens, pattern_index, line)
     } else {
         // Couldn't determine pattern — treat first token as pattern (fallback)
-        parse_normal_syntax(&tokens, line)
+        parse_normal_syntax(&tokens, line, unknown)
     }
 }
 
 /// Normal syntax: first token is pattern, rest are operators + filters
-fn parse_normal_syntax(tokens: &[String], raw_line: &str) -> Result<Vec<Rule>> {
+fn parse_normal_syntax(
+    tokens: &[String],
+    raw_line: &str,
+    unknown: &mut Vec<String>,
+) -> Result<Vec<Rule>> {
     let pattern_str = &tokens[0];
     let rest = &tokens[1..];
 
     let (negated, pattern) = parse_pattern(pattern_str)?;
-    let (actions, filters) = parse_actions_and_filters_from_tokens(rest)?;
+    let (actions, filters) = parse_actions_and_filters_from_tokens(rest, unknown)?;
 
     if actions.is_empty() {
         return Err(PostGateError::RuleParse(format!(
@@ -231,8 +299,8 @@ fn parse_reverse_syntax(
     // Generate cross-product
     let mut rules = Vec::new();
     for op_str in &operators {
-        let action = parse_single_action(op_str)?;
-        if let Some(action) = action {
+        let actions = parse_action_token(op_str)?;
+        if !actions.is_empty() {
             for pat_str in &patterns {
                 let (negated, pattern) = parse_pattern(pat_str)?;
                 rules.push(Rule {
@@ -243,7 +311,7 @@ fn parse_reverse_syntax(
                     } else {
                         Some(filters.clone())
                     },
-                    actions: vec![action.clone()],
+                    actions: actions.clone(),
                     enabled: true,
                     priority: 0,
                     raw_line: raw_line.to_string(),
@@ -276,7 +344,7 @@ fn index_of_pattern(tokens: &[String]) -> usize {
         if is_pattern_token(token) {
             return i;
         }
-        if !has_protocol(token) {
+        if !has_protocol(token) && !is_filter_token(token) {
             if is_host_value(token).is_none() {
                 // Not a protocol action, not a bare IP — must be a pattern
                 return i;
@@ -288,6 +356,11 @@ fn index_of_pattern(tokens: &[String]) -> usize {
 
     // Fallback: first IP-like token is the pattern
     ip_index.unwrap_or(0)
+}
+
+/// Whether a token is a filter such as `m:GET` or `excludeFilter:///x/`.
+fn is_filter_token(token: &str) -> bool {
+    !matches!(parse_filter_token(token, &mut RuleFilters::default()), Ok(false))
 }
 
 /// Check if a token looks like a pattern (not an operator).
@@ -468,10 +541,18 @@ fn has_protocol(token: &str) -> bool {
                 | "httpsproxy"
                 | "xproxy"
                 | "xhttp-proxy"
+                | "xhttps-proxy"
+                | "xsocks"
+                | "rawfile"
+                | "xfile"
+                | "xrawfile"
+                | "tpl"
+                | "xtpl"
                 | "socks"
                 | "socks5"
                 | "socks4"
                 | "jsonbody"
+                | "json"
                 | "timeout"
                 | "delete"
                 | "echo"
@@ -522,22 +603,30 @@ fn is_host_value(token: &str) -> Option<(String, Option<u16>)> {
         return None;
     }
 
-    // IPv4 or numeric IP with optional port: 127.0.0.1:8080
-    if token.chars().next().is_some_and(|c| c.is_ascii_digit()) && token.contains('.') {
-        if let Some(colon_idx) = token.rfind(':') {
-            let ip = &token[..colon_idx];
-            let port_str = &token[colon_idx + 1..];
-            if port_str.chars().all(|c| c.is_ascii_digit()) && !port_str.is_empty() {
-                if let Ok(port) = port_str.parse::<u16>() {
-                    return Some((ip.to_string(), Some(port)));
-                }
-            }
-        }
-        // IP without port
-        return Some((token.to_string(), None));
-    }
+    // IPv4 with optional port: 127.0.0.1:8080
+    let (ip, port) = match token.rsplit_once(':') {
+        Some((ip, port)) => (ip, Some(port.parse::<u16>().ok()?)),
+        None => (token, None),
+    };
+    ip.parse::<std::net::Ipv4Addr>().ok()?;
+    Some((ip.to_string(), port))
+}
 
-    None
+/// Split `host/path?query` (no scheme) when the part before the first `/` is a
+/// plausible host, with or without a port.
+fn split_host_and_path(s: &str) -> Option<(&str, &str)> {
+    let (host, path) = s.split_at(s.find('/')?);
+    (!host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']')))
+    .then_some((host, path))
+}
+
+/// Strip the fragment, which is never part of a request.
+fn pattern_path(path: &str) -> Option<String> {
+    let path = path.split('#').next().unwrap_or(path);
+    (!path.is_empty()).then(|| path.to_string())
 }
 
 // =============================================================================
@@ -557,9 +646,15 @@ fn parse_pattern(s: &str) -> Result<(bool, Pattern)> {
         if rest.is_empty() {
             return Err(PostGateError::RuleParse("Empty exact pattern".into()));
         }
-        let exact = url::Url::parse(rest)
-            .map(|url| url.to_string())
-            .unwrap_or_else(|_| rest.to_string());
+        let exact = if rest.contains("://") {
+            url::Url::parse(rest).map(|url| url.to_string())
+        } else {
+            // `$a.com/x` is exact for every scheme
+            let host_path = rest.strip_prefix("//").unwrap_or(rest);
+            url::Url::parse(&format!("http://{host_path}"))
+                .map(|url| url.as_str()["http://".len()..].to_string())
+        }
+        .unwrap_or_else(|_| rest.to_string());
         return Ok((negated, Pattern::Exact(exact)));
     }
 
@@ -576,19 +671,10 @@ fn parse_pattern(s: &str) -> Result<(bool, Pattern)> {
         let host_end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
         let host = rest[..host_end].to_ascii_lowercase();
 
-        let path = if host_end < rest.len() {
-            let path_part = &rest[host_end..];
-            let path_end = path_part.find(&['?', '#'][..]).unwrap_or(path_part.len());
-            let path_str = &path_part[..path_end];
-            if path_str.is_empty() {
-                None
-            } else {
-                Some(path_str.to_string())
-            }
-        } else {
-            None
-        };
-
+        if host.contains('*') || rest[host_end..].contains('*') {
+            return Ok((negated, Pattern::Wildcard(s.to_string())));
+        }
+        let path = pattern_path(&rest[host_end..]);
         return Ok((negated, Pattern::NoSchema { host, path }));
     }
 
@@ -660,13 +746,17 @@ fn parse_pattern(s: &str) -> Result<(bool, Pattern)> {
         return Ok((negated, parse_url_pattern(s)?));
     }
 
-    // Wildcard pattern
-    if s.contains('*') || s.contains('?') {
+    // Wildcard pattern. A `?` after the path starts a query instead.
+    if s.contains('*') || s.split('/').next().is_some_and(|host| host.contains('?')) {
         return Ok((negated, Pattern::Wildcard(s.to_string())));
     }
 
     // Path prefix (starts with /)
     if s.starts_with('/') {
+        if s.contains('?') {
+            // `/api?type=1`: any host, with the query as a prefix
+            return Ok((negated, Pattern::Wildcard(s.to_string())));
+        }
         return Ok((negated, Pattern::PathPrefix(s.to_string())));
     }
 
@@ -690,22 +780,16 @@ fn parse_pattern(s: &str) -> Result<(bool, Pattern)> {
         return Ok((negated, Pattern::Domain(s.to_ascii_lowercase())));
     }
 
-    // Host+path pattern without protocol (e.g., vm.gtimg.cn/path/to/file.js)
-    // Whistle treats bare host/path as no-schema patterns (match any protocol)
-    if s.contains('.') && s.contains('/') {
-        if let Some(slash_idx) = s.find('/') {
-            let host = s[..slash_idx].to_ascii_lowercase();
-            let path_part = &s[slash_idx..];
-            // Strip query and hash from path
-            let path_end = path_part.find(&['?', '#'][..]).unwrap_or(path_part.len());
-            let path_str = &path_part[..path_end];
-            let path = if path_str.is_empty() {
-                None
-            } else {
-                Some(path_str.to_string())
-            };
-            return Ok((negated, Pattern::NoSchema { host, path }));
-        }
+    // Host+path pattern without protocol (e.g., vm.gtimg.cn/path/to/file.js or
+    // localhost:3000/api). Whistle treats these as no-schema patterns.
+    if let Some((host, path)) = split_host_and_path(s) {
+        return Ok((
+            negated,
+            Pattern::NoSchema {
+                host: host.to_ascii_lowercase(),
+                path: pattern_path(path),
+            },
+        ));
     }
 
     // Default to exact match
@@ -862,19 +946,10 @@ fn parse_url_pattern(s: &str) -> Result<Pattern> {
     let host_end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
     let host = rest[..host_end].to_ascii_lowercase();
 
-    let path = if host_end < rest.len() {
-        let path_part = &rest[host_end..];
-        // Strip query and hash from the path
-        let path_end = path_part.find(&['?', '#'][..]).unwrap_or(path_part.len());
-        let path_str = &path_part[..path_end];
-        if path_str.is_empty() {
-            None
-        } else {
-            Some(path_str.to_string())
-        }
-    } else {
-        None
-    };
+    if rest.contains('*') {
+        return Ok(Pattern::Wildcard(s.to_string()));
+    }
+    let path = pattern_path(&rest[host_end..]);
 
     Ok(Pattern::Url {
         protocol,
@@ -915,6 +990,7 @@ fn format_shorthand(token: &str) -> String {
 /// Parse actions and filters from a slice of tokens
 fn parse_actions_and_filters_from_tokens(
     tokens: &[String],
+    unknown: &mut Vec<String>,
 ) -> Result<(Vec<RuleAction>, RuleFilters)> {
     let mut actions = Vec::new();
     let mut filters = RuleFilters::default();
@@ -923,12 +999,72 @@ fn parse_actions_and_filters_from_tokens(
         if parse_filter_token(token, &mut filters)? {
             continue;
         }
-        if let Some(action) = parse_single_action(token)? {
-            actions.push(action);
+        let parsed = parse_action_token(token)?;
+        if parsed.is_empty() {
+            unknown.push(token.clone());
         }
+        actions.extend(parsed);
     }
 
     Ok((actions, filters))
+}
+
+/// Parse one operator token. Most yield a single action; the replace operators
+/// accept several `old=new` pairs at once.
+fn parse_action_token(token: &str) -> Result<Vec<RuleAction>> {
+    let make: fn((String, String)) -> RuleAction = match token
+        .split_once("://")
+        .map(|(protocol, _)| protocol.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("pathreplace" | "urlreplace") => |(pattern, replacement)| RuleAction::PathReplace {
+            pattern,
+            replacement,
+        },
+        Some("reqreplace") => |(pattern, replacement)| RuleAction::RequestReplace {
+            regex: is_regex_replacement(&pattern),
+            pattern,
+            replacement,
+        },
+        Some("resreplace") => |(pattern, replacement)| RuleAction::ResponseReplace {
+            regex: is_regex_replacement(&pattern),
+            pattern,
+            replacement,
+        },
+        Some("htmlreplace") => |(pattern, replacement)| RuleAction::HtmlReplace {
+            regex: is_regex_replacement(&pattern),
+            pattern,
+            replacement,
+        },
+        Some("jsreplace") => |(pattern, replacement)| RuleAction::JsReplace {
+            regex: is_regex_replacement(&pattern),
+            pattern,
+            replacement,
+        },
+        Some("cssreplace") => |(pattern, replacement)| RuleAction::CssReplace {
+            regex: is_regex_replacement(&pattern),
+            pattern,
+            replacement,
+        },
+        _ => return Ok(parse_single_action(token)?.into_iter().collect()),
+    };
+    let value = &token[token.find("://").map_or(0, |idx| idx + 3)..];
+    let template = template_text(value);
+    let mut actions: Vec<_> = parse_replace_pairs(template.unwrap_or(value))?
+        .into_iter()
+        .map(make)
+        .collect();
+    if template.is_some() {
+        for action in &mut actions {
+            mark_template_values(action);
+        }
+    }
+    Ok(actions)
+}
+
+/// Whether a replace pattern is a regex literal rather than plain text.
+pub(crate) fn is_regex_replacement(pattern: &str) -> bool {
+    is_delimited_regex(pattern) || pattern.starts_with('^')
 }
 
 /// Try to parse a token as a filter. Returns true if it was a filter.
@@ -939,6 +1075,7 @@ fn parse_filter_token(s: &str, filters: &mut RuleFilters) -> Result<bool> {
         .strip_prefix("excludeFilter://")
         .or_else(|| s.strip_prefix("excludeFilter:"))
     {
+        validate_property_filter(value)?;
         filters.exclude.push(value.to_string());
         return Ok(true);
     }
@@ -947,6 +1084,7 @@ fn parse_filter_token(s: &str, filters: &mut RuleFilters) -> Result<bool> {
         .strip_prefix("includeFilter://")
         .or_else(|| s.strip_prefix("includeFilter:"))
     {
+        validate_property_filter(value)?;
         filters.include.push(value.to_string());
         return Ok(true);
     }
@@ -985,7 +1123,7 @@ fn parse_filter_token(s: &str, filters: &mut RuleFilters) -> Result<bool> {
     if let Some(value) = s.strip_prefix("port:") {
         filters
             .ports
-            .extend(value.split(',').filter_map(|s| s.trim().parse::<u16>().ok()));
+            .extend(parse_number_list(value)?);
         return Ok(true);
     }
 
@@ -1047,16 +1185,47 @@ fn parse_filter_token(s: &str, filters: &mut RuleFilters) -> Result<bool> {
     {
         filters
             .status_codes
-            .extend(value.split(',').filter_map(|s| s.trim().parse::<u16>().ok()));
+            .extend(parse_number_list(value)?);
         return Ok(true);
     }
 
     Ok(false)
 }
 
+/// Parse the numbers of a `s:404,500` / `port:80,443` filter. A typo must not
+/// silently turn the filter off and apply the rule to everything.
+fn parse_number_list(value: &str) -> Result<Vec<u16>> {
+    value
+        .split(',')
+        .map(|n| {
+            n.trim()
+                .parse()
+                .map_err(|_| PostGateError::RuleParse(format!("Invalid number in filter: {n}")))
+        })
+        .collect()
+}
+
+fn validate_property_filter(value: &str) -> Result<()> {
+    match property_filter(value) {
+        Some(("port", ports)) => parse_number_list(ports).map(|_| ()),
+        Some(("s", codes)) => parse_number_list(&codes.replace(['x', '*'], "0")).map(|_| ()),
+        None if value.starts_with("b:") || value.starts_with("body:") => Err(
+            PostGateError::RuleParse(format!("Body filters are not supported: {value}")),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// Parse filter:// value content into the appropriate filter field.
 /// Handles: m:, s:, h:, /regex/, etc.
 fn parse_filter_value(value: &str, filters: &mut RuleFilters, _is_exclude: bool) -> Result<bool> {
+    // filter://!m:GET → everything except GET
+    if let Some(excluded) = value.strip_prefix('!') {
+        validate_property_filter(excluded)?;
+        filters.exclude.push(excluded.to_string());
+        return Ok(true);
+    }
+
     // Method sub-filter: filter://m:GET
     if let Some(v) = value
         .strip_prefix("m:")
@@ -1075,7 +1244,7 @@ fn parse_filter_value(value: &str, filters: &mut RuleFilters, _is_exclude: bool)
     {
         filters
             .status_codes
-            .extend(v.split(',').filter_map(|s| s.trim().parse::<u16>().ok()));
+            .extend(parse_number_list(v)?);
         return Ok(true);
     }
 
@@ -1118,7 +1287,7 @@ fn parse_filter_value(value: &str, filters: &mut RuleFilters, _is_exclude: bool)
     if let Some(v) = value.strip_prefix("port:") {
         filters
             .ports
-            .extend(v.split(',').filter_map(|s| s.trim().parse::<u16>().ok()));
+            .extend(parse_number_list(v)?);
         return Ok(true);
     }
 
@@ -1132,6 +1301,52 @@ fn parse_filter_value(value: &str, filters: &mut RuleFilters, _is_exclude: bool)
     // Default: treat as include pattern
     filters.include.push(value.to_string());
     Ok(true)
+}
+
+/// The text between the backticks of `` `a=${path}&b=${url}` ``. A reference to
+/// a stored value (`` `{name}` ``) is not included; it is resolved as a whole.
+fn template_text(value: &str) -> Option<&str> {
+    let value = strip_whistle_inline_parens(value.trim()).trim();
+    let text = value.strip_prefix('`')?.strip_suffix('`')?;
+    (!text.contains('`') && whole_value_ref(value).is_none()).then_some(text)
+}
+
+/// Turn every value of a list-like action into a template of its own, because
+/// values are expanded one by one. Returns false for actions holding a single
+/// text, which keeps its backticks as written.
+fn mark_template_values(action: &mut RuleAction) -> bool {
+    fn mark(value: &mut String) {
+        if value.contains("${") {
+            *value = format!("`{value}`");
+        }
+    }
+    match action {
+        RuleAction::RequestHeaders { modifications }
+        | RuleAction::ResponseHeaders { modifications } => {
+            modifications.set.values_mut().for_each(mark);
+            modifications.append.values_mut().for_each(mark);
+        }
+        RuleAction::UrlParams { modifications } => {
+            modifications.set.values_mut().for_each(mark);
+            modifications.append.values_mut().for_each(mark);
+        }
+        RuleAction::RequestCookies { cookies, .. } => cookies.values_mut().for_each(mark),
+        RuleAction::ResponseCookies { cookies, .. } => {
+            cookies.values_mut().for_each(|options| mark(&mut options.value));
+        }
+        RuleAction::Auth { username, password } => {
+            mark(username);
+            mark(password);
+        }
+        RuleAction::PathReplace { replacement, .. }
+        | RuleAction::RequestReplace { replacement, .. }
+        | RuleAction::ResponseReplace { replacement, .. }
+        | RuleAction::HtmlReplace { replacement, .. }
+        | RuleAction::JsReplace { replacement, .. }
+        | RuleAction::CssReplace { replacement, .. } => mark(replacement),
+        _ => return false,
+    }
+    true
 }
 
 /// Parse a single action token into a RuleAction
@@ -1148,13 +1363,22 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
         let protocol = &s[..idx].to_lowercase();
         let value = &s[idx + 3..];
 
+        if let Some(template) = template_text(value) {
+            let parsed = parse_single_action(&format!("{protocol}://{template}"));
+            if let Ok(Some(mut action)) = parsed {
+                if mark_template_values(&mut action) {
+                    return Ok(Some(action));
+                }
+            }
+        }
+
         let action = match protocol.as_str() {
             // === HOST/REDIRECT ACTIONS ===
             "host" | "hosts" | "xhost" => RuleAction::Host {
                 target: value.to_string(),
             },
 
-            "file" => RuleAction::File { path: value.into() },
+            "file" | "xfile" => RuleAction::File { path: value.into() },
 
             "redirect" | "302" => RuleAction::Redirect {
                 url: value.to_string(),
@@ -1177,6 +1401,7 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
             },
 
             "statuscode" | "status" | "replacestatus" => {
+                let value = strip_whistle_inline_parens(value.trim());
                 let code: u16 = value.parse().map_err(|_| {
                     PostGateError::RuleParse(format!("Invalid status code: {}", value))
                 })?;
@@ -1186,7 +1411,11 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
                         code
                     )));
                 }
-                RuleAction::StatusCode { code }
+                if protocol == "replacestatus" {
+                    RuleAction::ReplaceStatus { code }
+                } else {
+                    RuleAction::StatusCode { code }
+                }
             }
 
             // === REQUEST MODIFICATIONS ===
@@ -1208,16 +1437,12 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
                 content: parse_body_content(value)?,
             },
 
-            "pathreplace" | "urlreplace" => {
-                let (pattern, replacement) = parse_replace_pair(value)?;
-                RuleAction::PathReplace {
-                    pattern,
-                    replacement,
-                }
-            }
-
             "method" => RuleAction::Method {
-                method: value.to_uppercase(),
+                method: if value.contains('{') {
+                    value.to_string()
+                } else {
+                    value.to_uppercase()
+                },
             },
 
             "reqtype" => RuleAction::RequestType {
@@ -1242,23 +1467,21 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
             }
 
             "reqcookies" | "reqcookie" => {
-                let cookies = parse_simple_cookies(value)?;
-                RuleAction::RequestCookies { cookies }
+                match whole_value_ref(value) {
+                    Some(name) => RuleAction::RequestCookies {
+                        cookies: HashMap::new(),
+                        value_ref: Some(name),
+                    },
+                    None => RuleAction::RequestCookies {
+                        cookies: parse_simple_cookies(value)?,
+                        value_ref: None,
+                    },
+                }
             }
 
             "forwardedfor" | "xff" => RuleAction::ForwardedFor {
                 value: value.to_string(),
             },
-
-            "reqreplace" => {
-                let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
-                RuleAction::RequestReplace {
-                    pattern,
-                    replacement,
-                    regex: is_regex,
-                }
-            }
 
             // === RESPONSE MODIFICATIONS ===
             "resheaders" | "resheader" | "headerreplace" => {
@@ -1286,19 +1509,17 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
                 content: value.to_string(),
             },
 
-            "resreplace" => {
-                let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
-                RuleAction::ResponseReplace {
-                    pattern,
-                    replacement,
-                    regex: is_regex,
-                }
-            }
-
             "rescookies" | "rescookie" => {
-                let cookies = parse_response_cookies(value)?;
-                RuleAction::ResponseCookies { cookies }
+                match whole_value_ref(value) {
+                    Some(name) => RuleAction::ResponseCookies {
+                        cookies: HashMap::new(),
+                        value_ref: Some(name),
+                    },
+                    None => RuleAction::ResponseCookies {
+                        cookies: parse_response_cookies(value)?,
+                        value_ref: None,
+                    },
+                }
             }
 
             "restype" | "contenttype" => RuleAction::ResponseType {
@@ -1435,17 +1656,17 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
 
             // === PROXY CONFIGURATION ===
             "proxy" | "http-proxy" | "httpproxy" => {
-                let (host, port, auth) = parse_proxy_address(value)?;
+                let (host, port, auth) = parse_proxy_address(value, 80)?;
                 RuleAction::HttpProxy { host, port, auth }
             }
 
             "https-proxy" | "httpsproxy" => {
-                let (host, port, auth) = parse_proxy_address(value)?;
+                let (host, port, auth) = parse_proxy_address(value, 443)?;
                 RuleAction::HttpsProxy { host, port, auth }
             }
 
             "socks" | "socks5" => {
-                let (host, port, auth) = parse_proxy_address(value)?;
+                let (host, port, auth) = parse_proxy_address(value, 1080)?;
                 RuleAction::SocksProxy {
                     host,
                     port,
@@ -1455,7 +1676,7 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
             }
 
             "socks4" => {
-                let (host, port, auth) = parse_proxy_address(value)?;
+                let (host, port, auth) = parse_proxy_address(value, 1080)?;
                 RuleAction::SocksProxy {
                     host,
                     port,
@@ -1465,9 +1686,14 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
             }
 
             // === ADDITIONAL WHISTLE ACTIONS ===
-            "jsonbody" => {
-                let json_value = serde_json::from_str(value)
-                    .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+            "jsonbody" | "json" => {
+                // A string holds the body text verbatim, for everything that
+                // isn't an inline JSON object or array (`{name}`, numbers, …).
+                let text = strip_whistle_inline_parens(value.trim());
+                let json_value = serde_json::from_str(text)
+                    .ok()
+                    .filter(|value: &serde_json::Value| value.is_object() || value.is_array())
+                    .unwrap_or_else(|| serde_json::Value::String(text.to_string()));
                 RuleAction::JsonBody { value: json_value }
             }
 
@@ -1487,36 +1713,6 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
 
             "mock" => RuleAction::Mock { path: value.into() },
 
-            "htmlreplace" => {
-                let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
-                RuleAction::HtmlReplace {
-                    pattern,
-                    replacement,
-                    regex: is_regex,
-                }
-            }
-
-            "jsreplace" => {
-                let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
-                RuleAction::JsReplace {
-                    pattern,
-                    replacement,
-                    regex: is_regex,
-                }
-            }
-
-            "cssreplace" => {
-                let (pattern, replacement) = parse_replace_pair(value)?;
-                let is_regex = is_delimited_regex(&pattern) || pattern.starts_with('^');
-                RuleAction::CssReplace {
-                    pattern,
-                    replacement,
-                    regex: is_regex,
-                }
-            }
-
             "reqprepend" => RuleAction::RequestPrepend {
                 content: value.to_string(),
             },
@@ -1525,7 +1721,7 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
                 content: value.to_string(),
             },
 
-            "resprepend" | "resPrepend" => RuleAction::ResponsePrepend {
+            "resprepend" => RuleAction::ResponsePrepend {
                 content: value.to_string(),
             },
 
@@ -1560,7 +1756,8 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
             "style" | "rule" | "pipe" | "pac" | "https2http-proxy" | "http2https-proxy"
             | "internal-proxy" | "rulesfile" | "rulefile" | "rulescript" | "rulescripts"
             | "reqscript" | "reqrules" | "resscript" | "resrules" | "framescript" | "trailers"
-            | "cipher" | "tlsoptions" | "snicallback" | "xproxy" | "xhttp-proxy" => {
+            | "cipher" | "tlsoptions" | "snicallback" | "xproxy" | "xhttp-proxy"
+            | "xhttps-proxy" | "xsocks" | "rawfile" | "xrawfile" | "tpl" | "xtpl" => {
                 RuleAction::Unsupported {
                     protocol: protocol.to_string(),
                     value: value.to_string(),
@@ -1579,40 +1776,20 @@ fn parse_single_action(s: &str) -> Result<Option<RuleAction>> {
         return Ok(Some(action));
     }
 
-    // Handle IPv6 bracket format: [::1]:8080
-    if s.starts_with('[') {
-        if let Some((host, port)) = is_host_value(s) {
-            let target = if let Some(p) = port {
-                format!("[{}]:{}", host, p)
-            } else {
-                format!("[{}]", host)
-            };
-            return Ok(Some(RuleAction::Host { target }));
-        }
-    }
-
-    // Handle IP:port as host redirect (e.g., 127.0.0.1:8080)
-    if s.contains(':') && s.chars().next().map(|c| c.is_numeric()).unwrap_or(false) {
+    // Bare address: `127.0.0.1`, `[::1]:8080`, `localhost:3000`, each optionally
+    // followed by a path (`localhost:3000/api`).
+    let authority = s.split('/').next().unwrap_or(s);
+    let is_host_with_port = authority.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty()
+            && port.parse::<u16>().is_ok()
+            && host
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    });
+    if is_host_with_port || is_host_value(authority).is_some() {
         return Ok(Some(RuleAction::Host {
             target: s.to_string(),
         }));
-    }
-
-    // Handle hostname:port as host redirect (e.g., localhost:8080)
-    if let Some(colon_idx) = s.rfind(':') {
-        let host_part = &s[..colon_idx];
-        let port_part = &s[colon_idx + 1..];
-        if !host_part.is_empty()
-            && port_part.chars().all(|c| c.is_ascii_digit())
-            && !port_part.is_empty()
-            && host_part
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_')
-        {
-            return Ok(Some(RuleAction::Host {
-                target: s.to_string(),
-            }));
-        }
     }
 
     Ok(None)
@@ -1662,7 +1839,7 @@ fn split_action_string(s: &str) -> Vec<String> {
     let mut bracket_depth: usize = 0;
     let mut paren_depth: usize = 0;
 
-    for ch in s.chars() {
+    for (idx, ch) in s.char_indices() {
         if in_quotes {
             current.push(ch);
             if escaped {
@@ -1674,8 +1851,26 @@ fn split_action_string(s: &str) -> Vec<String> {
             }
             continue;
         }
+        // An escaped bracket in a regex isn't an opening one.
+        if escaped {
+            escaped = false;
+            if !ch.is_whitespace() {
+                current.push(ch);
+                continue;
+            }
+        } else if ch == '\\' {
+            escaped = true;
+            current.push(ch);
+            continue;
+        }
+        let top_level = brace_depth == 0 && bracket_depth == 0 && paren_depth == 0;
+        if ch == '#' && top_level && current.is_empty() {
+            break; // trailing comment
+        }
         match ch {
-            '"' | '\'' => {
+            // An apostrophe in plain text (`don't`) must not swallow the rest of
+            // the line, so a quote needs a partner.
+            '"' | '\'' | '`' if s[idx + 1..].contains(ch) => {
                 in_quotes = true;
                 quote_char = ch;
                 current.push(ch);
@@ -1727,10 +1922,61 @@ fn split_action_string(s: &str) -> Vec<String> {
 // Helper Parsers
 // =============================================================================
 
-/// Parse header modifications from JSON, `{value_ref}`, `{k: v}`, or `key=value` format
+/// `{name}` / `` `{name}` `` when that is the whole value, so that the content can
+/// be looked up when the rule is applied.
+pub(crate) fn whole_value_ref(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let inner = trimmed
+        .strip_prefix("`{")
+        .and_then(|r| r.strip_suffix("}`"))
+        .or_else(|| trimmed.strip_prefix('{').and_then(|r| r.strip_suffix('}')))?;
+    (!inner.is_empty()
+        && inner
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')))
+    .then(|| trimmed.to_string())
+}
+
+/// Split `a=1&b=2`, `a: 1, b: 2` or one-per-line pairs.
+///
+/// Header values may contain commas and ampersands themselves
+/// (`Cache-Control: no-cache, no-store`), so a separator only counts when
+/// another pair in the same style follows it.
+fn split_pairs(line: &str) -> Vec<&str> {
+    let assign = line.find(['=', ':']).map(|idx| line.as_bytes()[idx]);
+    let starts_pair = |rest: &str| {
+        let rest = rest.trim_start();
+        let (rest, signed) = match rest.strip_prefix(['-', '+']) {
+            Some(rest) => (rest, true),
+            None => (rest, false),
+        };
+        let name_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "-_.!$%*^~".contains(c)))
+            .unwrap_or(rest.len());
+        if name_len == 0 {
+            return false;
+        }
+        let after = rest[name_len..].trim_start();
+        after.as_bytes().first().copied() == assign
+            || (signed && (after.is_empty() || after.starts_with([',', '&'])))
+    };
+
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (idx, ch) in line.char_indices() {
+        let separates = ch == ',' || (ch == '&' && assign != Some(b':'));
+        if separates && starts_pair(&line[idx + 1..]) {
+            parts.push(&line[start..idx]);
+            start = idx + 1;
+        }
+    }
+    parts.push(&line[start..]);
+    parts
+}
+
 /// Strip Whistle inline value parentheses `(content)` only when the opening `(`
 /// at byte 0 balances at the final byte (so `(a)->(b)` is preserved untouched).
-fn strip_whistle_inline_parens(s: &str) -> &str {
+pub(crate) fn strip_whistle_inline_parens(s: &str) -> &str {
     if !(s.starts_with('(') && s.ends_with(')') && s.len() >= 2) {
         return s;
     }
@@ -1754,6 +2000,7 @@ fn strip_whistle_inline_parens(s: &str) -> &str {
     }
 }
 
+/// Parse header modifications from JSON, `{value_ref}`, `{k: v}`, or `key=value` format
 pub(crate) fn parse_header_modifications(s: &str) -> Result<HeaderModifications> {
     let trimmed = strip_whistle_inline_parens(s.trim()).trim();
     if trimmed.starts_with('{') {
@@ -1796,8 +2043,8 @@ pub(crate) fn parse_header_modifications(s: &str) -> Result<HeaderModifications>
         trimmed
     };
 
-    for line in body.split(['\n', ',']) {
-        let pair = line.trim();
+    for pair in body.lines().flat_map(split_pairs) {
+        let pair = pair.trim().trim_end_matches(',').trim_end();
         if pair.is_empty() || pair.starts_with('#') {
             continue;
         }
@@ -1859,9 +2106,13 @@ fn parse_feature_list(value: &str) -> Vec<String> {
 }
 
 /// Parse URL parameter modifications
-fn parse_url_param_modifications(s: &str) -> Result<UrlParamModifications> {
-    let s = strip_whistle_inline_parens(s.trim()).trim();
+pub(crate) fn parse_url_param_modifications(s: &str) -> Result<UrlParamModifications> {
     let mut modifications = UrlParamModifications::default();
+    if let Some(name) = whole_value_ref(s) {
+        modifications.value_refs.push(name);
+        return Ok(modifications);
+    }
+    let s = strip_whistle_inline_parens(s.trim()).trim();
 
     if s.starts_with('{') {
         if let Ok(json) = serde_json::from_str::<HashMap<String, serde_json::Value>>(s) {
@@ -1882,7 +2133,7 @@ fn parse_url_param_modifications(s: &str) -> Result<UrlParamModifications> {
         }
     }
 
-    for pair in s.split('&') {
+    for pair in s.split(['&', '\n']) {
         let pair = pair.trim();
         if let Some(stripped) = pair.strip_prefix('-') {
             modifications.remove.push(stripped.to_string());
@@ -1902,44 +2153,84 @@ fn parse_url_param_modifications(s: &str) -> Result<UrlParamModifications> {
     Ok(modifications)
 }
 
-/// Parse a replacement pair (pattern->replacement)
-fn parse_replace_pair(s: &str) -> Result<(String, String)> {
-    let separator = if s.contains("->") {
-        "->"
-    } else if s.contains('|') {
-        "|"
-    } else {
-        return Err(PostGateError::RuleParse(format!(
-            "Invalid replace format, expected pattern->replacement: {}",
-            s
-        )));
-    };
-
-    let parts: Vec<&str> = s.splitn(2, separator).collect();
-    if parts.len() != 2 {
-        return Err(PostGateError::RuleParse(format!(
-            "Invalid replace format: {}",
-            s
-        )));
+/// Parse `old=new` (several joined by `&`), `/regex/flags=new`, a JSON map, or
+/// PostGate's older `old->new` / `old|new` forms.
+///
+/// `{name}` is returned as a pair with an empty replacement; the applicator
+/// looks it up and parses the content.
+pub(crate) fn parse_replace_pairs(s: &str) -> Result<Vec<(String, String)>> {
+    if let Some(name) = whole_value_ref(s) {
+        return Ok(vec![(name, String::new())]);
+    }
+    let s = strip_whistle_inline_parens(s.trim());
+    if s.starts_with('{') {
+        if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s) {
+            return Ok(map
+                .into_iter()
+                .map(|(pattern, value)| match value {
+                    serde_json::Value::String(value) => (pattern, value),
+                    serde_json::Value::Null => (pattern, String::new()),
+                    other => (pattern, other.to_string()),
+                })
+                .collect());
+        }
     }
 
-    Ok((parts[0].to_string(), parts[1].to_string()))
+    let pairs = if s.contains("->") {
+        parse_replace_pair(s, &["->"]).map(|pair| vec![pair])
+    } else {
+        s.split(['&', '\n'])
+            .filter(|part| !part.trim().is_empty())
+            .map(|part| parse_replace_pair(part, &["="]))
+            .collect::<Option<Vec<_>>>()
+            .filter(|pairs| !pairs.is_empty())
+            .or_else(|| parse_replace_pair(s, &["=", "|"]).map(|pair| vec![pair]))
+    };
+    pairs.ok_or_else(|| {
+        PostGateError::RuleParse(format!("Invalid replacement, expected old=new: {s}"))
+    })
+}
+
+fn parse_replace_pair(s: &str, separators: &[&str]) -> Option<(String, String)> {
+    for separator in separators {
+        // The separator may also occur inside a `/regex/`, so prefer the
+        // position that leaves a complete regex literal on the left.
+        let split = s
+            .starts_with('/')
+            .then(|| {
+                s.match_indices(separator)
+                    .find(|(idx, _)| is_delimited_regex(&s[..*idx]))
+            })
+            .flatten()
+            .map(|(idx, _)| idx)
+            .or_else(|| s.find(separator));
+        match split {
+            Some(idx) if idx > 0 => {
+                return Some((
+                    s[..idx].to_string(),
+                    s[idx + separator.len()..].to_string(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Parse auth string (username:password)
 fn parse_auth(s: &str) -> Result<(String, String)> {
-    let parts: Vec<&str> = s.splitn(2, ':').collect();
-    if parts.len() != 2 {
-        return Err(PostGateError::RuleParse(format!(
-            "Invalid auth format, expected username:password: {}",
-            s
-        )));
+    let s = strip_whistle_inline_parens(s.trim());
+    if s.is_empty() {
+        return Err(PostGateError::RuleParse(
+            "Invalid auth, expected username:password".to_string(),
+        ));
     }
-    Ok((parts[0].to_string(), parts[1].to_string()))
+    let (username, password) = s.split_once(':').unwrap_or((s, ""));
+    Ok((username.to_string(), password.to_string()))
 }
 
 /// Parse simple cookies (key=value format)
-fn parse_simple_cookies(s: &str) -> Result<HashMap<String, String>> {
+pub(crate) fn parse_simple_cookies(s: &str) -> Result<HashMap<String, String>> {
     let s = strip_whistle_inline_parens(s.trim()).trim();
     let mut cookies = HashMap::new();
 
@@ -1949,12 +2240,9 @@ fn parse_simple_cookies(s: &str) -> Result<HashMap<String, String>> {
         }
     }
 
-    for pair in s.split(';') {
-        let pair = pair.trim();
-        if let Some(idx) = pair.find('=') {
-            let key = pair[..idx].trim().to_string();
-            let value = pair[idx + 1..].trim().to_string();
-            cookies.insert(key, value);
+    for pair in split_cookies(s) {
+        if let Some((key, value)) = pair.split_once('=').or_else(|| pair.split_once(':')) {
+            cookies.insert(key.trim().to_string(), value.trim().to_string());
         }
     }
 
@@ -1962,7 +2250,7 @@ fn parse_simple_cookies(s: &str) -> Result<HashMap<String, String>> {
 }
 
 /// Parse response cookies with options
-fn parse_response_cookies(s: &str) -> Result<HashMap<String, CookieOptions>> {
+pub(crate) fn parse_response_cookies(s: &str) -> Result<HashMap<String, CookieOptions>> {
     let s = strip_whistle_inline_parens(s.trim()).trim();
     let mut cookies = HashMap::new();
 
@@ -1989,27 +2277,48 @@ fn parse_response_cookies(s: &str) -> Result<HashMap<String, CookieOptions>> {
         }
     }
 
-    for pair in s.split(';') {
-        let pair = pair.trim();
-        if let Some(idx) = pair.find('=') {
-            let key = pair[..idx].trim().to_string();
-            let value = pair[idx + 1..].trim().to_string();
-            cookies.insert(
-                key,
-                CookieOptions {
-                    value,
-                    path: None,
-                    domain: None,
-                    max_age: None,
-                    secure: false,
-                    http_only: false,
-                    same_site: None,
-                },
-            );
+    // `name=value; Path=/; HttpOnly`: attributes belong to the cookie before them.
+    let mut current: Option<String> = None;
+    for pair in split_cookies(s) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let (key, value) = (key.trim(), value.trim());
+        let cookie = current.as_ref().and_then(|name| cookies.get_mut(name));
+        match (key.to_ascii_lowercase().as_str(), cookie) {
+            ("path", Some(cookie)) => cookie.path = Some(value.to_string()),
+            ("domain", Some(cookie)) => cookie.domain = Some(value.to_string()),
+            ("max-age", Some(cookie)) => cookie.max_age = value.parse().ok(),
+            ("samesite", Some(cookie)) => cookie.same_site = Some(value.to_string()),
+            ("secure", Some(cookie)) => cookie.secure = true,
+            ("httponly", Some(cookie)) => cookie.http_only = true,
+            _ if pair.contains('=') => {
+                current = Some(key.to_string());
+                cookies.insert(
+                    key.to_string(),
+                    CookieOptions {
+                        value: value.to_string(),
+                        path: None,
+                        domain: None,
+                        max_age: None,
+                        secure: false,
+                        http_only: false,
+                        same_site: None,
+                    },
+                );
+            }
+            _ => {}
         }
     }
 
     Ok(cookies)
+}
+
+fn split_cookies(s: &str) -> impl Iterator<Item = &str> {
+    let separators: &[char] = if s.contains([';', '\n']) {
+        &[';', '\n']
+    } else {
+        &['&']
+    };
+    s.split(separators).map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// Parse CORS value for request CORS
@@ -2032,13 +2341,17 @@ fn parse_cors_value(s: &str) -> (Option<String>, bool) {
 }
 
 /// Parse response CORS options
+///
+/// `*` allows every origin, `enable` allows the requesting origin including
+/// cookies. Browsers reject credentials combined with `*`.
 fn parse_response_cors(s: &str) -> Result<RuleAction> {
+    let s = strip_whistle_inline_parens(s.trim());
     if s == "*" || s.is_empty() {
         return Ok(RuleAction::ResponseCors {
             origin: Some("*".to_string()),
             methods: Some("GET,POST,PUT,DELETE,OPTIONS,PATCH".to_string()),
             headers: Some("*".to_string()),
-            credentials: true,
+            credentials: false,
             max_age: Some(86400),
         });
     }
@@ -2075,7 +2388,8 @@ fn parse_response_cors(s: &str) -> Result<RuleAction> {
 }
 
 /// Parse proxy address (host:port, [ipv6]:port, or user:pass@host:port)
-fn parse_proxy_address(s: &str) -> Result<(String, u16, Option<ProxyAuth>)> {
+fn parse_proxy_address(s: &str, default_port: u16) -> Result<(String, u16, Option<ProxyAuth>)> {
+    let s = s.trim().trim_end_matches('/');
     let (auth, host_port) = if s.contains('@') {
         let parts: Vec<&str> = s.rsplitn(2, '@').collect();
         let auth_str = parts[1];
@@ -2086,6 +2400,9 @@ fn parse_proxy_address(s: &str) -> Result<(String, u16, Option<ProxyAuth>)> {
     };
 
     if let Some(rest) = host_port.strip_prefix('[') {
+        if let Some(ipv6) = rest.strip_suffix(']') {
+            return Ok((format!("[{}]", ipv6), default_port, auth));
+        }
         let Some((ipv6, port_str)) = rest.split_once("]:") else {
             return Err(PostGateError::RuleParse(format!(
                 "Invalid IPv6 proxy address, expected [host]:port: {}",
@@ -2098,8 +2415,11 @@ fn parse_proxy_address(s: &str) -> Result<(String, u16, Option<ProxyAuth>)> {
         return Ok((format!("[{}]", ipv6), port, auth));
     }
 
+    if !host_port.is_empty() && !host_port.contains(':') {
+        return Ok((host_port.to_string(), default_port, auth));
+    }
     let parts: Vec<&str> = host_port.rsplitn(2, ':').collect();
-    if parts.len() != 2 {
+    if parts.len() != 2 || parts[1].is_empty() {
         return Err(PostGateError::RuleParse(format!(
             "Invalid proxy address, expected host:port: {}",
             s
@@ -2337,9 +2657,9 @@ example.com host://127.0.0.1
     }
 
     #[test]
-    fn test_url_pattern_with_query_is_stripped() {
-        // Regression: URL pattern containing query/hash should have them
-        // stripped from the path so matching works correctly.
+    fn test_url_pattern_keeps_query() {
+        // The query is part of the pattern, so `?q=1` and `?q=2` are different
+        // rules.
         let rules = parse_rules("https://example.com/api?q=1 host://127.0.0.1:3000").unwrap();
         assert_eq!(rules.len(), 1);
         if let Pattern::Url {
@@ -2350,7 +2670,7 @@ example.com host://127.0.0.1
         {
             assert_eq!(protocol.as_deref(), Some("https"));
             assert_eq!(host, "example.com");
-            assert_eq!(path.as_deref(), Some("/api"));
+            assert_eq!(path.as_deref(), Some("/api?q=1"));
         } else {
             panic!("Expected Url pattern, got {:?}", rules[0].pattern);
         }
@@ -2375,12 +2695,12 @@ example.com host://127.0.0.1
     }
 
     #[test]
-    fn test_no_schema_pattern_with_query_is_stripped() {
+    fn test_no_schema_pattern_keeps_query() {
         let rules = parse_rules("//example.com/api?q=1 host://127.0.0.1:3000").unwrap();
         assert_eq!(rules.len(), 1);
         if let Pattern::NoSchema { host, path } = &rules[0].pattern {
             assert_eq!(host, "example.com");
-            assert_eq!(path.as_deref(), Some("/api"));
+            assert_eq!(path.as_deref(), Some("/api?q=1"));
         } else {
             panic!("Expected NoSchema pattern, got {:?}", rules[0].pattern);
         }

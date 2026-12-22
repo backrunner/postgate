@@ -6,7 +6,7 @@
 //! persistence, upstream pooling, and response streaming stay identical
 //! across HTTP/1, HTTP/2, and HTTP/3 ingress.
 
-use crate::cert::CertificateAuthority;
+use super::handler::SharedCa;
 use crate::error::{PostGateError, Result};
 use bytes::{Buf, Bytes};
 use h3::server::RequestStream;
@@ -43,9 +43,9 @@ const MAX_H3_FIELD_SECTION_SIZE: u64 = 64 * 1024;
 /// Dynamic SNI certificate resolver for QUIC/HTTP/3 ingress, falling back to a
 /// localhost certificate (which covers `localhost`, `127.0.0.1`, and `::1`).
 struct DynamicQuicCertResolver {
-    ca: CertificateAuthority,
+    /// Shared with the proxy, so that a new CA takes effect immediately.
+    ca: SharedCa,
     provider: Arc<rustls::crypto::CryptoProvider>,
-    fallback: Arc<RustlsCertifiedKey>,
 }
 
 impl std::fmt::Debug for DynamicQuicCertResolver {
@@ -55,11 +55,11 @@ impl std::fmt::Debug for DynamicQuicCertResolver {
 }
 
 impl DynamicQuicCertResolver {
-    fn to_rustls_certified_key(
-        provider: &rustls::crypto::CryptoProvider,
-        ck: &crate::cert::CertifiedKey,
-    ) -> Result<Arc<RustlsCertifiedKey>> {
-        let signing_key = provider
+    fn certified_key(&self, host: &str) -> Result<Arc<RustlsCertifiedKey>> {
+        let ca = self.ca.read().clone();
+        let ck = ca.get_cert_for_host(host)?;
+        let signing_key = self
+            .provider
             .key_provider
             .load_private_key(ck.key.clone_key())
             .map_err(|e| PostGateError::Proxy(format!("Failed to load QUIC signing key: {e}")))?;
@@ -72,17 +72,10 @@ impl DynamicQuicCertResolver {
 
 impl ResolvesServerCert for DynamicQuicCertResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<RustlsCertifiedKey>> {
-        let Some(sni) = client_hello.server_name() else {
-            return Some(Arc::clone(&self.fallback));
-        };
-        if sni.eq_ignore_ascii_case("localhost") {
-            return Some(Arc::clone(&self.fallback));
-        }
-        self.ca
-            .get_cert_for_host(sni)
+        let sni = client_hello.server_name().unwrap_or("localhost");
+        self.certified_key(sni)
+            .or_else(|_| self.certified_key("localhost"))
             .ok()
-            .and_then(|ck| Self::to_rustls_certified_key(&self.provider, &ck).ok())
-            .or_else(|| Some(Arc::clone(&self.fallback)))
     }
 }
 
@@ -95,7 +88,7 @@ impl QuicServer {
     pub fn start(
         listen_addr: SocketAddr,
         loopback_proxy_addr: SocketAddr,
-        ca: &CertificateAuthority,
+        ca: SharedCa,
         max_idle_per_host: usize,
         idle_timeout: Duration,
     ) -> Result<Self> {
@@ -103,13 +96,11 @@ impl QuicServer {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         }
-        let certified_key = ca.get_cert_for_host("localhost")?;
-        let fallback = DynamicQuicCertResolver::to_rustls_certified_key(&provider, &certified_key)?;
         let resolver = Arc::new(DynamicQuicCertResolver {
-            ca: ca.clone(),
+            ca,
             provider: Arc::clone(&provider),
-            fallback,
         });
+        resolver.certified_key("localhost")?;
         let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|error| {
@@ -258,7 +249,7 @@ async fn bridge_request(
     let (mut parts, _) = request.into_parts();
     parts.version = hyper::Version::HTTP_11;
     remove_hop_by_hop_headers(&mut parts.headers, false);
-    merge_h3_cookie_headers(&mut parts.headers);
+    super::headers::merge_cookie_headers(&mut parts.headers);
     let request_body = H3IncomingBody::new(recv_stream).boxed_unsync();
     let loopback_request = Request::from_parts(parts, request_body);
 
@@ -320,26 +311,6 @@ async fn send_error_response(
         .await?;
     stream.finish().await?;
     Ok(())
-}
-
-/// RFC 9114 §4.2.1: HTTP/3 clients may split `cookie` across multiple header
-/// fields; when translating to HTTP/1.1 they MUST be concatenated with `"; "`.
-fn merge_h3_cookie_headers(headers: &mut hyper::HeaderMap) {
-    let mut cookies = Vec::new();
-    for val in headers.get_all("cookie") {
-        if let Ok(s) = val.to_str() {
-            if !s.is_empty() {
-                cookies.push(s.to_string());
-            }
-        }
-    }
-    if cookies.len() > 1 {
-        let merged = cookies.join("; ");
-        headers.remove("cookie");
-        if let Ok(val) = hyper::header::HeaderValue::from_str(&merged) {
-            headers.insert(hyper::header::HeaderName::from_static("cookie"), val);
-        }
-    }
 }
 
 fn remove_hop_by_hop_headers(headers: &mut hyper::HeaderMap, is_h3_response: bool) {
@@ -542,6 +513,7 @@ impl AsyncWrite for ProxyTcpStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cert::CertificateAuthority;
     use http_body_util::{BodyExt, Full};
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
@@ -577,7 +549,7 @@ mod tests {
         let server = QuicServer::start(
             "127.0.0.1:0".parse().unwrap(),
             proxy_addr,
-            &ca,
+            Arc::new(parking_lot::RwLock::new(Arc::new(ca.clone()))),
             4,
             Duration::from_secs(10),
         )

@@ -3,10 +3,11 @@ mod chain;
 mod direct_response;
 pub(crate) mod dns;
 pub(crate) mod error_page;
-mod forward;
+pub(crate) mod forward;
 mod handler;
 mod headers;
 mod http2;
+mod own_address;
 mod passthrough;
 #[cfg(feature = "quic")]
 mod quic;
@@ -182,7 +183,7 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
             let start = Instant::now();
             for _ in 0..iters {
                 let req_flat = headermap_to_flat(&req_hm);
-                let fwd_req = build_forward_request_headers(&req_hm, &req_flat, &req_flat, &[]);
+                let fwd_req = build_forward_request_headers(&req_hm, &req_flat, &req_flat, &[], None);
                 assert!(fwd_req.len() > 5);
                 let resp_flat = headermap_to_flat(&resp_hm);
                 let modif = ResponseModification {
@@ -377,6 +378,7 @@ v.qq.com localhost:8080 includeFilter:///https?:\/\/v\.qq\.com\/(@|packages|comm
             enable_quic: false,
             quic_port: None,
             debug_port: 9229,
+            allow_lan: false,
             max_connections_per_host: 32,
             connection_idle_timeout: 60,
         };

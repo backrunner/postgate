@@ -38,36 +38,64 @@ use std::collections::{HashMap, HashSet};
 /// Multi-value folding:
 /// * `cookie` joins with `"; "` to produce a syntactically valid RFC 6265
 ///   cookie string (browsers over HTTP/2 send one crumble per header).
-/// * `set-cookie` keeps **only the first value** because joining set-cookie
-///   with any separator is lossy and callers that round-trip this flat map
-///   are the ones that already break multi-Set-Cookie anyway. The *real*
-///   forwarding path uses the original `HeaderMap` and doesn't read this.
+/// * `set-cookie` joins with a newline, the only separator that cannot occur
+///   inside a cookie. [`append_flat_header`] splits it again.
 /// * Everything else joins with `", "` (the general list-form per RFC 7230).
 pub fn headermap_to_flat(headers: &HeaderMap) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = HashMap::with_capacity(headers.len());
     for (name, value) in headers.iter() {
         // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
         let key = name.as_str();
-        let val = value.to_str().unwrap_or("");
+        let val = String::from_utf8_lossy(value.as_bytes());
         if let Some(existing) = out.get_mut(key) {
             match key {
                 "cookie" => {
                     existing.push_str("; ");
-                    existing.push_str(val);
                 }
-                // Set-Cookie does not combine. Keep the first; real forwarding
-                // reads the HeaderMap directly.
-                "set-cookie" => {}
-                _ => {
-                    existing.push_str(", ");
-                    existing.push_str(val);
-                }
+                "set-cookie" => existing.push('\n'),
+                _ => existing.push_str(", "),
             }
+            existing.push_str(&val);
         } else {
-            out.insert(key.to_owned(), val.to_owned());
+            out.insert(key.to_owned(), val.into_owned());
         }
     }
     out
+}
+
+/// Replace the header `name` with a value from a flat header map. Non-ASCII text
+/// is sent as UTF-8, and `set-cookie` is split into one header per cookie.
+pub fn append_flat_header(headers: &mut HeaderMap, name: &str, value: &str) {
+    let Ok(name) = HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes()) else {
+        return;
+    };
+    let values = if name == hyper::header::SET_COOKIE {
+        value.split('\n').collect()
+    } else {
+        vec![value]
+    };
+    headers.remove(&name);
+    for value in values {
+        if let Ok(value) = HeaderValue::from_bytes(value.as_bytes()) {
+            headers.append(name.clone(), value);
+        }
+    }
+}
+
+/// HTTP/2 and HTTP/3 clients may split `cookie` across several header fields
+/// (RFC 9113 §8.2.3, RFC 9114 §4.2.1); HTTP/1.1 servers expect a single one.
+pub fn merge_cookie_headers(headers: &mut HeaderMap) {
+    let cookies: Vec<&[u8]> = headers
+        .get_all("cookie")
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .filter(|cookie| !cookie.is_empty())
+        .collect();
+    if cookies.len() > 1 {
+        if let Ok(merged) = HeaderValue::from_bytes(&cookies.join(&b"; "[..])) {
+            headers.insert(hyper::header::COOKIE, merged);
+        }
+    }
 }
 
 /// Hop-by-hop request headers we never forward upstream.
@@ -227,34 +255,14 @@ pub fn bytes_equal_fast(a: &Bytes, b: &Bytes) -> bool {
 ///    `auth://` overwrite the header.
 /// 3. Strip hop-by-hop headers that would confuse pooled h1/h2 connections.
 ///
-/// Keys the rules never touched pass through untouched.
+/// Keys the rules never touched pass through untouched. The client's `Host` is
+/// dropped, so that the target URL decides, unless `host` says otherwise.
 pub fn build_forward_request_headers(
     original: &HeaderMap,
     original_flat: &HashMap<String, String>,
     modified_flat: &HashMap<String, String>,
     headers_to_remove: &[String],
-) -> HeaderMap {
-    build_forward_request_headers_with_host(
-        original,
-        original_flat,
-        modified_flat,
-        headers_to_remove,
-        false,
-        None,
-    )
-}
-
-/// Variant of [`build_forward_request_headers`] for plain HTTP/1.1 / WebSocket
-/// upstream dispatches where an explicit `Host` header override (from
-/// `reqHeaders://(Host=...)` or a `/etc/hosts`-style `host://IP` rule) should
-/// be preserved instead of unconditionally stripped.
-pub fn build_forward_request_headers_with_host(
-    original: &HeaderMap,
-    original_flat: &HashMap<String, String>,
-    modified_flat: &HashMap<String, String>,
-    headers_to_remove: &[String],
-    allow_host_override: bool,
-    fallback_host: Option<&str>,
+    host: Option<&str>,
 ) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(original.len() + 1);
 
@@ -307,8 +315,7 @@ pub fn build_forward_request_headers_with_host(
         if removed.as_ref().is_some_and(|set| set.contains(key)) {
             continue;
         }
-        let is_explicit_host = allow_host_override && key == "host";
-        if (!is_explicit_host && is_hop_by_hop_request_header(key))
+        if is_hop_by_hop_request_header(key)
             || nominated.as_ref().is_some_and(|set| set.contains(key))
         {
             continue;
@@ -322,24 +329,11 @@ pub fn build_forward_request_headers_with_host(
             Some(orig) if orig == v => continue,
             _ => {}
         }
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(key.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            // `insert` semantics: replace all existing values for this name.
-            out.insert(name, value);
-        }
+        append_flat_header(&mut out, key, v);
     }
 
-    if allow_host_override
-        && !out.contains_key("host")
-        && !removed.as_ref().is_some_and(|set| set.contains("host"))
-    {
-        if let Some(host_val) = fallback_host {
-            if let Ok(value) = HeaderValue::from_str(host_val) {
-                out.insert(HeaderName::from_static("host"), value);
-            }
-        }
+    if let Some(host) = host {
+        append_flat_header(&mut out, "host", host);
     }
 
     sanitize_request_te_in_place(&mut out);
@@ -437,12 +431,7 @@ pub fn build_forward_response_headers(
             Some(orig) if orig == v => continue,
             _ => {}
         }
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(key.as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            out.insert(name, value);
-        }
+        append_flat_header(&mut out, key, v);
     }
 
     // 3. Append `resCookies://` Set-Cookie entries as their own header lines
@@ -451,7 +440,7 @@ pub fn build_forward_response_headers(
     if !modification.cookies.is_empty() {
         let name = HeaderName::from_static("set-cookie");
         for cookie in &modification.cookies {
-            if let Ok(value) = HeaderValue::from_str(cookie) {
+            if let Ok(value) = HeaderValue::from_bytes(cookie.as_bytes()) {
                 out.append(name.clone(), value);
             }
         }
@@ -475,17 +464,11 @@ pub fn build_forward_response_headers(
 
 /// Convert a flat `HashMap<String, String>` into a `HeaderMap`, used by the
 /// short-circuit / plugin / error paths where the response was authored as a
-/// flat map to begin with. This is intentionally lossy for multi-value
-/// headers because those paths produce a single string per name.
+/// flat map to begin with.
 pub fn flat_to_headermap(flat: &HashMap<String, String>) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(flat.len());
     for (k, v) in flat {
-        if let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(k.to_ascii_lowercase().as_bytes()),
-            HeaderValue::from_str(v),
-        ) {
-            out.insert(name, value);
-        }
+        append_flat_header(&mut out, k, v);
     }
     out
 }
@@ -604,17 +587,37 @@ mod tests {
     }
 
     #[test]
-    fn flat_preserves_first_set_cookie_only() {
-        // Set-Cookie cannot be joined safely; the forward path uses the
-        // HeaderMap directly, not this flat form.
+    fn set_cookies_survive_the_flat_form() {
         let mut map = HeaderMap::new();
-        let (n1, v1) = h("set-cookie", "a=1; Path=/");
-        let (n2, v2) = h("set-cookie", "b=2; Path=/");
-        map.append(n1, v1);
-        map.append(n2, v2);
+        for cookie in ["a=1; Path=/", "b=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT"] {
+            let (name, value) = h("set-cookie", cookie);
+            map.append(name, value);
+        }
 
         let flat = headermap_to_flat(&map);
-        assert_eq!(flat.get("set-cookie"), Some(&"a=1; Path=/".to_string()));
+        assert_eq!(
+            flat["set-cookie"],
+            "a=1; Path=/\nb=2; Expires=Wed, 21 Oct 2026 07:28:00 GMT"
+        );
+        assert_eq!(flat_to_headermap(&flat), map);
+    }
+
+    #[test]
+    fn split_cookies_are_merged_and_host_is_replaced() {
+        let mut map = HeaderMap::new();
+        for (name, value) in [("cookie", "a=1"), ("cookie", "b=2"), ("host", "old")] {
+            let (name, value) = h(name, value);
+            map.append(name, value);
+        }
+        merge_cookie_headers(&mut map);
+        assert_eq!(map.get_all("cookie").iter().count(), 1);
+        assert_eq!(map["cookie"], "a=1; b=2");
+
+        let flat = headermap_to_flat(&map);
+        let out = build_forward_request_headers(&map, &flat, &flat, &[], Some("example.com"));
+        assert_eq!(out["host"], "example.com");
+        let out = build_forward_request_headers(&map, &flat, &flat, &[], None);
+        assert!(!out.contains_key("host"));
     }
 
     #[test]
@@ -638,7 +641,7 @@ mod tests {
         // Modification is identical — no rule touched anything.
         let modified = orig_flat.clone();
 
-        let out = build_forward_request_headers(&orig, &orig_flat, &modified, &[]);
+        let out = build_forward_request_headers(&orig, &orig_flat, &modified, &[], None);
         let cookie_vals: Vec<&str> = out
             .get_all("cookie")
             .iter()
@@ -668,7 +671,7 @@ mod tests {
         // Rule replaced user-agent.
         modified.insert("user-agent".into(), "Postgate/test".into());
 
-        let out = build_forward_request_headers(&orig, &orig_flat, &modified, &[]);
+        let out = build_forward_request_headers(&orig, &orig_flat, &modified, &[], None);
         assert_eq!(
             out.get("user-agent").and_then(|v| v.to_str().ok()),
             Some("Postgate/test")
@@ -694,7 +697,7 @@ mod tests {
         let modified = orig_flat.clone();
         let removed = vec!["authorization".to_string()];
 
-        let out = build_forward_request_headers(&orig, &orig_flat, &modified, &removed);
+        let out = build_forward_request_headers(&orig, &orig_flat, &modified, &removed, None);
         assert!(out.get("authorization").is_none());
         assert!(out.get("cookie").is_some());
     }
@@ -722,7 +725,7 @@ mod tests {
         let orig_flat = headermap_to_flat(&orig);
         let modified = orig_flat.clone();
 
-        let out = build_forward_request_headers(&orig, &orig_flat, &modified, &[]);
+        let out = build_forward_request_headers(&orig, &orig_flat, &modified, &[], None);
         assert!(out.get("connection").is_none());
         assert!(out.get("keep-alive").is_none());
         assert!(out.get("host").is_none());

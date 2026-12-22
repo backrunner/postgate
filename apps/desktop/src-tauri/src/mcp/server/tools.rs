@@ -57,6 +57,7 @@ impl PostGateMcpServer {
             enable_quic: input.enable_quic,
             quic_port: input.quic_port,
             debug_port: input.debug_port.unwrap_or(defaults.debug_port),
+            allow_lan: input.allow_lan,
             max_connections_per_host: input
                 .max_connections_per_host
                 .unwrap_or(defaults.max_connections_per_host),
@@ -97,7 +98,7 @@ impl PostGateMcpServer {
 
     #[tool(
         name = "postgate.proxy.get_local_ips",
-        description = "List local network IPv4 addresses useful for configuring browsers or mobile devices to use PostGate."
+        description = "List this computer's IPv4 addresses. Other devices can only reach the proxy at these addresses if it was started with allowLan; opening http://<ip>:<port>/ on the device then shows setup steps and the CA certificate download."
     )]
     async fn proxy_get_local_ips(&self) -> Result<String, String> {
         to_json(self.api.get_local_ips())
@@ -171,7 +172,7 @@ impl PostGateMcpServer {
 
     #[tool(
         name = "postgate.rules.upsert_group",
-        description = "Create or replace a proxy rule group (if id is omitted, matches existing group by name for idempotency)."
+        description = "Create a proxy rule group or replace the rules of an existing one (if id is omitted, matches existing group by name for idempotency). Omitted folder, enabled, and priority keep their existing values."
     )]
     async fn rules_upsert_group(
         &self,
@@ -194,8 +195,12 @@ impl PostGateMcpServer {
             id: resolved_id,
             name: input.name,
             folder,
-            enabled: input.enabled,
-            priority: input.priority,
+            enabled: input
+                .enabled
+                .unwrap_or_else(|| existing.as_ref().is_none_or(|g| g.enabled)),
+            priority: input
+                .priority
+                .unwrap_or_else(|| existing.as_ref().map_or(0, |g| g.priority)),
             rules: vec![],
             raw_content: input.raw_content,
             created_at: existing.map(|group| group.created_at).unwrap_or(now),
@@ -810,7 +815,7 @@ impl PostGateMcpServer {
 
     #[tool(
         name = "postgate.debug.console_logs",
-        description = "List captured browser console logs (optionally filtered by sessionId)."
+        description = "List captured browser console logs (optionally filtered by sessionId) in chronological order. limit keeps the newest logs; offset (with sessionId) pages further back."
     )]
     async fn debug_console_logs(
         &self,
@@ -824,7 +829,7 @@ impl PostGateMcpServer {
 
     #[tool(
         name = "postgate.debug.clear_console_logs",
-        description = "Clear captured browser console logs for one session or all sessions."
+        description = "Clear captured browser console logs for one session or all sessions. Sessions, page errors, and network logs are kept."
     )]
     async fn debug_clear_console_logs(
         &self,
@@ -1064,7 +1069,7 @@ impl PostGateMcpServer {
 
     #[tool(
         name = "postgate.plugins.install_path",
-        description = "Install a PostGate plugin from a local directory or .tgz archive path."
+        description = "Install a PostGate plugin from a local directory containing package.json (archives are not supported; unpack them first)."
     )]
     async fn plugins_install_path(
         &self,
@@ -1100,7 +1105,7 @@ impl PostGateMcpServer {
 
     #[tool(
         name = "postgate.profile.export",
-        description = "Export rules, values, replay collections, and optional certificate/settings into a profile JSON file."
+        description = "Export rules, values, replay collections, saved sync settings, and optionally the CA certificate with its private key into a profile JSON file. Each included section also needs its own scope (rules:read, values:read, replay:read, cert:write). App settings live in the desktop UI and cannot be exported here."
     )]
     async fn profile_export(
         &self,
@@ -1124,7 +1129,7 @@ impl PostGateMcpServer {
 
     #[tool(
         name = "postgate.profile.import",
-        description = "Import rules, values, replay collections, and optional certificate/settings from a profile JSON file."
+        description = "Import rules, values, replay collections, and optional certificate/sync settings from a profile JSON file. App settings in the file are returned but only the desktop UI can apply them."
     )]
     async fn profile_import(
         &self,
@@ -1170,7 +1175,7 @@ impl PostGateMcpServer {
 
     #[tool(
         name = "postgate.sync.push",
-        description = "Push the current local profile snapshot to the configured cloud sync backend."
+        description = "Push the current local profile snapshot to the configured cloud sync backend. App settings already in the remote profile are kept."
     )]
     async fn sync_push(&self) -> Result<String, String> {
         to_json(self.api.push_sync_profile(None).await?)
@@ -1178,7 +1183,7 @@ impl PostGateMcpServer {
 
     #[tool(
         name = "postgate.sync.pull",
-        description = "Pull and apply the remote profile snapshot from the configured cloud sync backend."
+        description = "Pull and apply the remote profile snapshot from the configured cloud sync backend. Remote app settings are returned but only the desktop UI can apply them."
     )]
     async fn sync_pull(&self) -> Result<String, String> {
         to_json(self.api.pull_sync_profile().await?)
@@ -1235,5 +1240,39 @@ impl PostGateMcpServer {
     )]
     async fn mcp_client_config(&self) -> Result<String, String> {
         to_json(self.api.get_mcp_client_config().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::PostGateApi;
+    use crate::state::AppState;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn upsert_rule_group_keeps_omitted_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new_headless(dir.path().to_path_buf()).unwrap());
+        let server = PostGateMcpServer::new(PostGateApi::new(state));
+        let upsert = |args: serde_json::Value| {
+            let server = &server;
+            async move {
+                let input = serde_json::from_value(args).unwrap();
+                let raw = server.rules_upsert_group(Parameters(input)).await.unwrap();
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap()
+            }
+        };
+        let rules = "a.test statusCode://204";
+
+        let created = upsert(json!({ "name": "g", "rawContent": rules })).await;
+        assert_eq!(created["enabled"], json!(true));
+        assert_eq!(created["priority"], json!(0));
+
+        upsert(json!({ "name": "g", "rawContent": "", "enabled": false, "priority": 7 })).await;
+        let updated = upsert(json!({ "name": "g", "rawContent": rules })).await;
+        assert_eq!(updated["id"], created["id"]);
+        assert_eq!(updated["enabled"], json!(false));
+        assert_eq!(updated["priority"], json!(7));
     }
 }

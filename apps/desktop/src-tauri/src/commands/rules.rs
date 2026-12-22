@@ -1,8 +1,9 @@
 use crate::api::PostGateApi;
 use crate::error::{PostGateError, Result};
 use crate::rules::{
-    collect_external_include_files, parse_rules_with_external_includes,
-    parse_rules_with_external_includes_and_deps, Rule, RuleAction, RuleGroup,
+    collect_external_include_files, is_external_include, parse_rules_report,
+    parse_rules_with_external_includes, parse_rules_with_external_includes_and_deps, Rule,
+    RuleGroup, RuleIssue,
 };
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
@@ -363,26 +364,66 @@ pub async fn toggle_rule_group(
 /// Parse rules from text (returns success/errors for validation)
 #[tauri::command]
 pub async fn parse_rules(content: String) -> Result<ParseResult> {
-    match parse_rules_with_external_includes_and_deps(&content, None) {
-        Ok(parsed) => Ok(ParseResult {
-            success: true,
-            warnings: collect_parse_warnings(&content, &parsed.rules),
-            rules: parsed.rules,
-            errors: vec![],
-        }),
+    Ok(parse_rules_for_editor(&content))
+}
+
+fn parse_rules_for_editor(content: &str) -> ParseResult {
+    let own = parse_rules_report(content);
+    let issue = |issue: RuleIssue| ParseError {
+        line: issue.line,
+        message: issue.message,
+        content: issue.content,
+    };
+
+    match parse_rules_with_external_includes_and_deps(content, None) {
+        Ok(parsed) => {
+            // Problems inside an included file are shown on the line that
+            // includes it.
+            let include_line = content
+                .lines()
+                .position(is_external_include)
+                .map_or(1, |index| index + 1);
+            let merge = |own: Vec<RuleIssue>, all: Vec<RuleIssue>| -> Vec<ParseError> {
+                let included: Vec<ParseError> = all
+                    .into_iter()
+                    .filter(|candidate| {
+                        !own.iter().any(|known| {
+                            known.content == candidate.content
+                                && known.message == candidate.message
+                        })
+                    })
+                    .map(|issue| ParseError {
+                        line: include_line,
+                        message: format!("In an included file: {}", issue.message),
+                        content: issue.content,
+                    })
+                    .collect();
+                own.into_iter().map(issue).chain(included).collect()
+            };
+            let errors = merge(own.errors, parsed.errors);
+            ParseResult {
+                success: errors.is_empty(),
+                rules: parsed.rules,
+                warnings: merge(own.warnings, parsed.warnings),
+                errors,
+            }
+        }
         Err(e) => {
-            // Extract line number from error if possible
-            let error_msg = e.to_string();
-            Ok(ParseResult {
+            let mut errors: Vec<ParseError> = own.errors.into_iter().map(issue).collect();
+            errors.push(ParseError {
+                line: content
+                    .lines()
+                    .position(is_external_include)
+                    .map_or(1, |index| index + 1),
+                message: e.to_string(),
+                content: String::new(),
+            });
+            ParseResult {
                 success: false,
-                rules: vec![],
-                errors: vec![ParseError {
-                    line: 1, // Default to line 1 if we can't determine
-                    message: error_msg,
-                    content: String::new(),
-                }],
-                warnings: vec![],
-            })
+                rules: own.rules,
+                errors,
+                warnings: own.warnings.into_iter().map(issue).collect(),
+            }
         }
     }
 }
@@ -497,34 +538,6 @@ fn external_rule_file_snapshot(
         .collect()
 }
 
-fn collect_parse_warnings(content: &str, rules: &[Rule]) -> Vec<ParseError> {
-    rules
-        .iter()
-        .flat_map(|rule| {
-            rule.actions.iter().filter_map(move |action| {
-                if let RuleAction::Unsupported { protocol, value } = action {
-                    Some(ParseError {
-                        line: find_rule_line(content, &rule.raw_line),
-                        message: format!("Unsupported Whistle protocol: {}://{}", protocol, value),
-                        content: rule.raw_line.clone(),
-                    })
-                } else {
-                    None
-                }
-            })
-        })
-        .collect()
-}
-
-fn find_rule_line(content: &str, raw_line: &str) -> usize {
-    let needle = raw_line.trim();
-    content
-        .lines()
-        .position(|line| line.trim() == needle)
-        .map(|index| index + 1)
-        .unwrap_or(0)
-}
-
 /// Check if any enabled rule group has a debug:// action
 #[tauri::command]
 pub async fn has_active_debug_rules(state: State<'_, Arc<AppState>>) -> Result<bool> {
@@ -538,17 +551,42 @@ mod tests {
     #[test]
     fn test_collect_parse_warnings_for_unsupported_protocols() {
         let content = "\nexample.com host://127.0.0.1\napi.example.com style://dark\n";
-        let rules = parse_rules_with_external_includes(content, None).unwrap().0;
+        let result = parse_rules_for_editor(content);
 
-        let warnings = collect_parse_warnings(content, &rules);
-
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].line, 3);
+        assert!(result.success);
+        assert_eq!(result.warnings.len(), 1);
+        assert_eq!(result.warnings[0].line, 3);
         assert_eq!(
-            warnings[0].message,
+            result.warnings[0].message,
             "Unsupported Whistle protocol: style://dark"
         );
-        assert_eq!(warnings[0].content, "api.example.com style://dark");
+        assert_eq!(result.warnings[0].content, "api.example.com style://dark");
+    }
+
+    #[test]
+    fn editor_parse_reports_invalid_lines_and_keeps_valid_ones() {
+        let content = "``` body.json\n{}\n```\na.com statusCode://abc\nb.com ua://x bogus\nc.com";
+        let result = parse_rules_for_editor(content);
+
+        assert!(!result.success);
+        assert_eq!(result.rules.len(), 1);
+        let lines: Vec<_> = result.errors.iter().map(|e| e.line).collect();
+        assert_eq!(lines, [4, 6]);
+        assert_eq!(result.warnings.len(), 1);
+        assert_eq!(result.warnings[0].line, 5);
+    }
+
+    #[test]
+    fn editor_parse_reports_problems_in_included_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("included.txt");
+        std::fs::write(&file, "a.com reqDelay://soon\nb.com reqDelay://5\n").unwrap();
+        let content = format!("c.com ua://x\nincludeFile://{}", file.display());
+        let result = parse_rules_for_editor(&content);
+
+        assert_eq!(result.rules.len(), 2);
+        assert_eq!(result.errors.len(), 1);
+        assert_eq!(result.errors[0].line, 2);
     }
 
     #[test]

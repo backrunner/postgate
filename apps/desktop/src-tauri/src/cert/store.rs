@@ -243,7 +243,22 @@ fn is_installed_platform(pem: &str, _data_dir: &std::path::Path) -> Result<bool>
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(pem_matches(&stdout, pem))
+    if !pem_matches(&stdout, pem) {
+        return Ok(false);
+    }
+
+    // Being in a keychain isn't enough: browsers reject the certificate until it
+    // is also trusted.
+    let mut temp_file = tempfile::Builder::new()
+        .prefix("postgate-ca-")
+        .suffix(".crt")
+        .tempfile()?;
+    std::io::Write::write_all(&mut temp_file, pem.as_bytes())?;
+    let verified = Command::new("security")
+        .args(["verify-cert", "-l", "-L", "-p", "basic", "-c"])
+        .arg(temp_file.path())
+        .output()?;
+    Ok(verified.status.success())
 }
 
 #[cfg(target_os = "windows")]

@@ -1,5 +1,5 @@
 use super::types::{
-    compile_whistle_wildcard, CompiledUrlFilters, FilterContext, MatchTarget, Pattern,
+    compile_whistle_wildcard, wildcard_remaining, CompiledUrlFilters, FilterContext, MatchTarget, Pattern,
     PatternMatchResult, Rule, RuleAction, RuleGroup,
 };
 use dashmap::DashMap;
@@ -135,6 +135,7 @@ impl RuleEngine {
         groups.sort_by(|left, right| {
             left.priority
                 .cmp(&right.priority)
+                .then_with(|| left.name.cmp(&right.name))
                 .then_with(|| left.id.cmp(&right.id))
         });
 
@@ -145,7 +146,7 @@ impl RuleEngine {
                 && group
                     .raw_content
                     .lines()
-                    .any(|line| line.trim_start().starts_with('@'))
+                    .any(super::external::is_external_include)
             {
                 any_external_includes = true;
             }
@@ -154,9 +155,9 @@ impl RuleEngine {
             }
             let inline = Arc::new(group.inline_values.clone());
             let mut rules: Vec<_> = group.rules.iter().filter(|rule| rule.enabled).collect();
-            // Applicators execute in vector order and later actions override
-            // earlier ones, matching Whistle's bottom-to-top precedence.
-            // Stable sorting preserves source order for equal priorities.
+            // Rules stay in source order (top to bottom, groups in list order).
+            // When several set the same thing the applicator lets the first
+            // one win, like Whistle.
             rules.sort_by_key(|rule| rule.priority);
             for rule in rules {
                 if !has_debug_rules
@@ -396,7 +397,12 @@ impl RuleEngine {
                 if re.is_match(target.url) {
                     PatternMatchResult {
                         matched: true,
-                        remaining_path: target.path_and_query.to_string(),
+                        remaining_path: match &cr.rule.pattern {
+                            Pattern::Wildcard(pat) => {
+                                wildcard_remaining(pat, target.path_and_query)
+                            }
+                            _ => target.path_and_query.to_string(),
+                        },
                     }
                 } else {
                     PatternMatchResult {
@@ -445,7 +451,7 @@ impl RuleEngine {
                     continue;
                 }
                 if let Some(ref url_filters) = cr.compiled_url_filters {
-                    if !url_filters.matches_url(&url) {
+                    if !url_filters.matches(&ctx) {
                         continue;
                     }
                 }
@@ -506,7 +512,12 @@ fn indexed_pattern_host(pattern: &super::types::Pattern) -> Option<String> {
             extract_indexable_host_suffix(host_part)
         }
         Pattern::Exact(url) => {
-            let parsed = url::Url::parse(url).ok()?;
+            let parsed = if url.contains("://") {
+                url::Url::parse(url)
+            } else {
+                url::Url::parse(&format!("http://{url}"))
+            }
+            .ok()?;
             Some(normalize_index_host_cow(parsed.host_str()?).into_owned())
         }
         _ => None,

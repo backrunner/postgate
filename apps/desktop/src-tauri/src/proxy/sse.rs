@@ -3,6 +3,8 @@
 //! This module handles SSE streams, forwarding events in real-time while
 //! capturing each event for the capture panel.
 
+use std::io::Write;
+
 /// Maximum retained bytes per SSE line buffer or event payload (2 MiB) so an
 /// unbounded non-newline stream cannot exhaust process memory.
 const MAX_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
@@ -10,7 +12,8 @@ const MAX_SSE_EVENT_BYTES: usize = 2 * 1024 * 1024;
 /// Check if a response is an SSE stream based on Content-Type header
 pub fn is_sse_response(content_type: Option<&str>) -> bool {
     content_type
-        .map(|ct| ct.starts_with("text/event-stream"))
+        .and_then(|ct| ct.split(';').next())
+        .map(|ct| ct.trim().eq_ignore_ascii_case("text/event-stream"))
         .unwrap_or(false)
 }
 
@@ -23,8 +26,48 @@ pub struct SseEvent {
     pub retry: Option<u64>,
 }
 
+/// Undoes the `Content-Encoding` of a stream piece by piece.
+enum StreamDecoder {
+    Gzip(flate2::write::GzDecoder<Vec<u8>>),
+    Deflate(flate2::write::ZlibDecoder<Vec<u8>>),
+    Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
+    Zstd(Box<zstd::stream::write::Decoder<'static, Vec<u8>>>),
+}
+
+impl StreamDecoder {
+    fn new(encoding: &str) -> Option<Self> {
+        match encoding.trim().to_ascii_lowercase().as_str() {
+            "gzip" | "x-gzip" => Some(Self::Gzip(flate2::write::GzDecoder::new(Vec::new()))),
+            "deflate" => Some(Self::Deflate(flate2::write::ZlibDecoder::new(Vec::new()))),
+            "br" => Some(Self::Brotli(Box::new(brotli::DecompressorWriter::new(
+                Vec::new(),
+                4096,
+            )))),
+            "zstd" => zstd::stream::write::Decoder::new(Vec::new())
+                .ok()
+                .map(|decoder| Self::Zstd(Box::new(decoder))),
+            _ => None,
+        }
+    }
+
+    fn decode(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        fn run<W: Write>(writer: &mut W, data: &[u8]) -> std::io::Result<()> {
+            writer.write_all(data)?;
+            writer.flush()
+        }
+        let decoded = match self {
+            Self::Gzip(d) => run(d, data).map(|_| d.get_mut()),
+            Self::Deflate(d) => run(d, data).map(|_| d.get_mut()),
+            Self::Brotli(d) => run(d.as_mut(), data).map(|_| d.get_mut()),
+            Self::Zstd(d) => run(d.as_mut(), data).map(|_| d.get_mut()),
+        };
+        decoded.map(std::mem::take)
+    }
+}
+
 /// SSE parser for parsing incoming SSE data
 pub struct SseParser {
+    decoder: Option<StreamDecoder>,
     buffer: String,
     current_event: SseEvent,
     /// Trailing incomplete UTF-8 sequence (1..=3 bytes) split across network chunks.
@@ -34,7 +77,13 @@ pub struct SseParser {
 
 impl SseParser {
     pub fn new() -> Self {
+        Self::with_encoding(None)
+    }
+
+    /// Parser for a stream compressed with the given `Content-Encoding`.
+    pub fn with_encoding(encoding: Option<&str>) -> Self {
         Self {
+            decoder: encoding.and_then(StreamDecoder::new),
             buffer: String::new(),
             current_event: SseEvent::default(),
             utf8_tail: [0; 4],
@@ -115,7 +164,14 @@ impl SseParser {
     /// per `feed()` call (O(N) instead of O(K²) per-line string copies), while
     /// preserving multi-byte UTF-8 characters split across network chunks.
     pub fn feed(&mut self, data: &[u8]) -> Vec<SseEvent> {
-        self.push_utf8_chunk(data);
+        match self.decoder.as_mut().map(|decoder| decoder.decode(data)) {
+            None => self.push_utf8_chunk(data),
+            Some(Ok(decoded)) => self.push_utf8_chunk(&decoded),
+            Some(Err(e)) => {
+                tracing::debug!("Cannot decompress event stream: {e}");
+                return Vec::new();
+            }
+        }
 
         let mut events = Vec::new();
         let mut cursor = 0usize;
@@ -190,6 +246,31 @@ mod tests {
         assert!(is_sse_response(Some("text/event-stream; charset=utf-8")));
         assert!(!is_sse_response(Some("application/json")));
         assert!(!is_sse_response(None));
+    }
+
+    #[test]
+    fn compressed_events_are_parsed_as_they_arrive() {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut brotli = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+        let mut zstd = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        let mut parsers = ["gzip", "br", "zstd"].map(|name| SseParser::with_encoding(Some(name)));
+        for text in ["first", "second"] {
+            let event = format!("data: {text}\n\n");
+            for encoder in [&mut gzip as &mut dyn Write, &mut brotli, &mut zstd] {
+                encoder.write_all(event.as_bytes()).unwrap();
+                encoder.flush().unwrap();
+            }
+            let chunks = [
+                std::mem::take(gzip.get_mut()),
+                std::mem::take(brotli.get_mut()),
+                std::mem::take(zstd.get_mut()),
+            ];
+            for (parser, chunk) in parsers.iter_mut().zip(chunks) {
+                let events = parser.feed(&chunk);
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].data, text);
+            }
+        }
     }
 
     #[test]

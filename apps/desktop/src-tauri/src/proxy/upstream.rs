@@ -8,19 +8,17 @@
 //!   window, 1 MiB stream / 4 MiB connection initial windows)
 //! * Optional task-local microsecond upstream connect+TLS timing instrumentation
 
-use crate::error::{PostGateError, Result};
-use crate::proxy::body::{collect_body, CapturedBody, MAX_BODY_SIZE};
-use crate::proxy::dns::CachingDnsResolver;
+use crate::error::{describe_error, PostGateError, Result};
+use crate::proxy::dns::{CachingDnsResolver, HostOverride, DNS_HOST_OVERRIDE};
 use bytes::Bytes;
 use dashmap::DashMap;
-use http_body_util::{combinators::BoxBody, BodyExt, Full};
-use hyper::header::HeaderMap;
+use http_body_util::combinators::BoxBody;
+use hyper::header::{HeaderMap, HOST};
 use hyper::{Request, Response, Uri};
 use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use moka::sync::Cache;
-use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -212,11 +210,35 @@ impl Service<Uri> for SmartUpstreamConnector {
     }
 }
 
-/// Handle to a shared hyper client paired with its cold-origin coalescer.
+/// A hyper client with its own connection pool and cold-origin coalescer.
+struct PooledClient {
+    inner: Client<SmartUpstreamConnector, UpstreamBody>,
+    coalescer: OriginCoalescer,
+}
+
+/// Connections are pooled by scheme and authority only, so requests that must
+/// not share a connection with regular traffic to the same authority get a
+/// client of their own.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ClientVariant {
+    /// `host://` sends this origin to a different server.
+    host_override: Option<HostOverride>,
+    /// The request carries its own `Host`, which only HTTP/1.1 can transport
+    /// independently of the URL.
+    http1_only: bool,
+}
+
+/// Number of [`ClientVariant`]s whose connection pools are kept.
+const MAX_CLIENT_VARIANTS: u64 = 64;
+
+/// Shared upstream clients plus the DNS cache they use.
 #[derive(Clone)]
 pub struct SharedClient {
-    inner: Arc<Client<SmartUpstreamConnector, UpstreamBody>>,
-    coalescer: OriginCoalescer,
+    default: Arc<PooledClient>,
+    variants: Cache<ClientVariant, Arc<PooledClient>>,
+    enable_http2: bool,
+    max_idle_per_host: usize,
+    idle_timeout: Duration,
     dns_resolver: CachingDnsResolver,
 }
 
@@ -228,8 +250,43 @@ impl SharedClient {
         req: Request<UpstreamBody>,
     ) -> std::result::Result<Response<hyper::body::Incoming>, hyper_util::client::legacy::Error>
     {
-        let _leader = self.coalescer.enter_origin(req.uri()).await;
-        self.inner.request(req).await
+        let variant = ClientVariant {
+            host_override: DNS_HOST_OVERRIDE.try_with(Clone::clone).ok(),
+            http1_only: self.enable_http2
+                && req.uri().scheme_str() == Some("https")
+                && req.headers().contains_key(HOST),
+        };
+        let client = if variant.host_override.is_none() && !variant.http1_only {
+            Arc::clone(&self.default)
+        } else {
+            self.variants.get_with(variant.clone(), || {
+                let dns = match &variant.host_override {
+                    Some(host_override) => {
+                        self.dns_resolver.with_host_override(host_override.clone())
+                    }
+                    None => self.dns_resolver.clone(),
+                };
+                Arc::new(build_pooled_client(
+                    self.enable_http2 && !variant.http1_only,
+                    self.max_idle_per_host,
+                    self.idle_timeout,
+                    dns,
+                    variant
+                        .host_override
+                        .as_ref()
+                        .is_some_and(HostOverride::is_loopback),
+                ))
+            })
+        };
+
+        let origin = OriginCoalescer::origin_key_from_uri(req.uri());
+        let _leader = client.coalescer.enter_origin(req.uri()).await;
+        let response = client.inner.request(req).await?;
+        if let Some(origin) = origin {
+            // Keep the origin warm for as long as its connection is in use.
+            client.coalescer.mark_warmed(&origin);
+        }
+        Ok(response)
     }
 
     /// Access the shared DNS cache resolver (used for `CONNECT` prefetch,
@@ -241,33 +298,46 @@ impl SharedClient {
 
 /// Build the shared upstream client with DNS caching, fast Happy Eyeballs,
 /// cold-origin H2 coalescing, and tuned HTTP/2 framing.
-pub fn build_upstream_client(
-    enable_http2: bool,
-    max_idle_per_host: usize,
-    idle_timeout: Duration,
-) -> SharedClient {
-    build_upstream_client_with_dns(
-        enable_http2,
-        max_idle_per_host,
-        idle_timeout,
-        CachingDnsResolver::new(),
-    )
-}
-
 pub fn build_upstream_client_with_dns(
     enable_http2: bool,
     max_idle_per_host: usize,
     idle_timeout: Duration,
     dns_resolver: CachingDnsResolver,
 ) -> SharedClient {
-    let mut http = HttpConnector::new_with_resolver(dns_resolver.clone());
+    SharedClient {
+        default: Arc::new(build_pooled_client(
+            enable_http2,
+            max_idle_per_host,
+            idle_timeout,
+            dns_resolver.clone(),
+            false,
+        )),
+        variants: Cache::builder()
+            .max_capacity(MAX_CLIENT_VARIANTS)
+            .time_to_idle(idle_timeout.max(Duration::from_secs(60)))
+            .build(),
+        enable_http2,
+        max_idle_per_host,
+        idle_timeout,
+        dns_resolver,
+    }
+}
+
+fn build_pooled_client(
+    enable_http2: bool,
+    max_idle_per_host: usize,
+    idle_timeout: Duration,
+    dns_resolver: CachingDnsResolver,
+    target_is_loopback: bool,
+) -> PooledClient {
+    let mut http = HttpConnector::new_with_resolver(dns_resolver);
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_keepalive(Some(Duration::from_secs(60)));
     http.set_connect_timeout(Some(Duration::from_secs(30)));
     http.set_happy_eyeballs_timeout(Some(Duration::from_millis(35)));
 
-    let tls_config = super::tls::build_upstream_tls_config(&[])
+    let tls_config = super::tls::build_upstream_tls_config(&[], target_is_loopback)
         .expect("Failed to initialize upstream rustls ClientConfig");
 
     let builder = hyper_rustls::HttpsConnectorBuilder::new()
@@ -287,12 +357,9 @@ pub fn build_upstream_client_with_dns(
         coalescer: coalescer.clone(),
     };
 
-    SharedClient {
-        inner: Arc::new(
-            configure_upstream_client_builder(max_idle_per_host, idle_timeout).build(smart),
-        ),
+    PooledClient {
+        inner: configure_upstream_client_builder(max_idle_per_host, idle_timeout).build(smart),
         coalescer,
-        dns_resolver,
     }
 }
 
@@ -323,420 +390,158 @@ fn configure_upstream_client_builder(
     client_builder
 }
 
-/// Forward a request to an absolute URL through the shared client, then
-/// collect the response body eagerly.
-pub async fn forward_collect(
-    client: &SharedClient,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HashMap<String, String>,
-    body: Bytes,
+/// Run an upstream call under the `timeout://` limit, if there is one.
+pub(super) async fn with_timeout<T>(
     timeout_ms: Option<u64>,
-) -> Result<(Response<()>, CapturedBody)> {
-    forward_collect_with_proxy(
-        client,
-        method,
-        absolute_url,
-        headers,
-        body,
-        timeout_ms,
-        None,
-    )
-    .await
-}
-
-/// Same as `forward_collect` but routes through an upstream proxy if one
-/// was supplied via a `proxy://` / `socks://` rule action.
-pub async fn forward_collect_with_proxy(
-    client: &SharedClient,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HashMap<String, String>,
-    body: Bytes,
-    timeout_ms: Option<u64>,
-    upstream_proxy: Option<&crate::rules::UpstreamProxy>,
-) -> Result<(Response<()>, CapturedBody)> {
-    if let Some(proxy) = upstream_proxy {
-        return super::chain::forward_via_proxy(
-            client.dns_resolver(),
-            method,
-            absolute_url,
-            headers,
-            body,
-            proxy,
-            timeout_ms,
-        )
-        .await;
-    }
-
-    let req = build_upstream_request(method, absolute_url, headers, body)?;
-    let fut = async {
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Upstream request failed: {}", e)))?;
-
-        let (parts, incoming) = resp.into_parts();
-        let captured = collect_body(incoming, MAX_BODY_SIZE)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Failed to read response: {}", e)))?;
-
-        Ok((Response::from_parts(parts, ()), captured))
-    };
-
+    call: impl Future<Output = Result<T>>,
+) -> Result<T> {
     match timeout_ms {
-        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-            Ok(result) => result,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
+        Some(ms) => tokio::time::timeout(Duration::from_millis(ms), call)
+            .await
+            .unwrap_or(Err(PostGateError::UpstreamTimeout(ms))),
+        None => call.await,
     }
 }
 
-/// Forward a request through a chained upstream proxy and return a streaming
-/// response `(Parts, Incoming)` so TTFB matches the upstream proxy.
-pub async fn forward_stream_via_proxy(
-    client: &SharedClient,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HeaderMap,
-    body: UpstreamBody,
-    proxy: &crate::rules::UpstreamProxy,
-    timeout_ms: Option<u64>,
-) -> Result<(hyper::http::response::Parts, hyper::body::Incoming)> {
-    super::chain::forward_via_proxy_stream(
-        client.dns_resolver(),
-        method,
-        absolute_url,
-        headers,
-        body,
-        proxy,
-        timeout_ms,
-    )
-    .await
-}
-
-/// Forward a request to an absolute URL and return the streaming response
-/// (parts + unconsumed body) so the caller can either collect or pass through.
+/// Forward a request, through an upstream proxy if one is given, and return the
+/// response head with its body still streaming so the caller can either collect
+/// it or pass it through.
 pub async fn forward_stream(
     client: &SharedClient,
     method: hyper::Method,
     absolute_url: &str,
-    headers: &HashMap<String, String>,
-    body: Bytes,
-    timeout_ms: Option<u64>,
-) -> Result<(hyper::http::response::Parts, hyper::body::Incoming)> {
-    let req = build_upstream_request(method, absolute_url, headers, body)?;
-    let fut = async {
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Upstream request failed: {}", e)))?;
-        Ok(resp.into_parts())
-    };
-
-    match timeout_ms {
-        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-            Ok(result) => result,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
-    }
-}
-
-/// Build a boxed-body request targeting an absolute URL, filtering out
-/// hop-by-hop headers that confuse pooled HTTP/2 connections.
-fn build_upstream_request(
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HashMap<String, String>,
-    body: Bytes,
-) -> Result<Request<UpstreamBody>> {
-    let mut builder = Request::builder().method(method).uri(absolute_url);
-
-    for (k, v) in headers {
-        let key_lower = k.to_lowercase();
-        if matches!(
-            key_lower.as_str(),
-            "connection"
-                | "keep-alive"
-                | "proxy-connection"
-                | "transfer-encoding"
-                | "upgrade"
-                | "host"
-        ) {
-            continue;
-        }
-        if let (Ok(name), Ok(value)) = (
-            hyper::header::HeaderName::from_bytes(key_lower.as_bytes()),
-            hyper::header::HeaderValue::from_str(v),
-        ) {
-            builder = builder.header(name, value);
-        }
-    }
-
-    builder
-        .body(Full::new(body).map_err(|_| unreachable!()).boxed())
-        .map_err(|e| PostGateError::Proxy(format!("Failed to build upstream request: {}", e)))
-}
-
-fn build_upstream_request_from_headermap(
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HeaderMap,
-    body: Bytes,
-) -> Result<Request<UpstreamBody>> {
-    build_upstream_request_from_headermap_body(
-        method,
-        absolute_url,
-        headers,
-        Full::new(body).map_err(|_| unreachable!()).boxed(),
-    )
-}
-
-fn build_upstream_request_from_headermap_body(
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HeaderMap,
-    body: UpstreamBody,
-) -> Result<Request<UpstreamBody>> {
-    let mut req = Request::builder()
-        .method(method)
-        .uri(absolute_url)
-        .body(body)
-        .map_err(|e| PostGateError::Proxy(format!("Failed to build upstream request: {}", e)))?;
-
-    {
-        let dst = req.headers_mut();
-        for (name, value) in headers.iter() {
-            dst.append(name.clone(), value.clone());
-        }
-    }
-
-    Ok(req)
-}
-
-fn build_upstream_request_from_owned_headermap_body(
-    method: hyper::Method,
-    absolute_url: &str,
     headers: HeaderMap,
     body: UpstreamBody,
-) -> Result<Request<UpstreamBody>> {
-    let mut req = Request::builder()
-        .method(method)
-        .uri(absolute_url)
-        .body(body)
-        .map_err(|e| PostGateError::Proxy(format!("Failed to build upstream request: {}", e)))?;
-
-    *req.headers_mut() = headers;
-    Ok(req)
-}
-
-pub async fn forward_collect_owned_headermap_body(
-    client: &SharedClient,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: HeaderMap,
-    body: UpstreamBody,
-    timeout_ms: Option<u64>,
-) -> Result<(Response<()>, CapturedBody)> {
-    let req = build_upstream_request_from_owned_headermap_body(method, absolute_url, headers, body)?;
-    let fut = async {
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Upstream request failed: {}", e)))?;
-
-        let (parts, incoming) = resp.into_parts();
-        let captured = collect_body(incoming, MAX_BODY_SIZE)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Failed to read response: {}", e)))?;
-
-        Ok((Response::from_parts(parts, ()), captured))
-    };
-
-    match timeout_ms {
-        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-            Ok(result) => result,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
-    }
-}
-
-pub async fn forward_stream_owned_headermap_body(
-    client: &SharedClient,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: HeaderMap,
-    body: UpstreamBody,
+    proxy: Option<&crate::rules::UpstreamProxy>,
     timeout_ms: Option<u64>,
 ) -> Result<(hyper::http::response::Parts, hyper::body::Incoming)> {
-    let req = build_upstream_request_from_owned_headermap_body(method, absolute_url, headers, body)?;
-    let fut = async {
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Upstream request failed: {}", e)))?;
+    with_timeout(timeout_ms, async {
+        if let Some(proxy) = proxy {
+            return super::chain::forward_via_proxy(
+                client.dns_resolver(),
+                method,
+                absolute_url,
+                &headers,
+                body,
+                proxy,
+            )
+            .await;
+        }
+
+        let mut req = Request::builder()
+            .method(method)
+            .uri(absolute_url)
+            .body(body)
+            .map_err(|e| {
+                PostGateError::Proxy(format!("Failed to build upstream request: {}", e))
+            })?;
+        *req.headers_mut() = headers;
+        let resp = client.request(req).await.map_err(|e| {
+            PostGateError::Proxy(format!("Upstream request failed: {}", describe_error(&e)))
+        })?;
         Ok(resp.into_parts())
-    };
-
-    match timeout_ms {
-        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-            Ok(result) => result,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
-    }
-}
-
-pub async fn forward_collect_headermap_body(
-    client: &SharedClient,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HeaderMap,
-    body: UpstreamBody,
-    timeout_ms: Option<u64>,
-) -> Result<(Response<()>, CapturedBody)> {
-    let req = build_upstream_request_from_headermap_body(method, absolute_url, headers, body)?;
-    let fut = async {
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Upstream request failed: {}", e)))?;
-
-        let (parts, incoming) = resp.into_parts();
-        let captured = collect_body(incoming, MAX_BODY_SIZE)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Failed to read response: {}", e)))?;
-
-        Ok((Response::from_parts(parts, ()), captured))
-    };
-
-    match timeout_ms {
-        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-            Ok(result) => result,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
-    }
-}
-
-pub async fn forward_collect_headermap(
-    client: &SharedClient,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HeaderMap,
-    body: Bytes,
-    timeout_ms: Option<u64>,
-) -> Result<(Response<()>, CapturedBody)> {
-    let req = build_upstream_request_from_headermap(method, absolute_url, headers, body)?;
-    let fut = async {
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Upstream request failed: {}", e)))?;
-
-        let (parts, incoming) = resp.into_parts();
-        let captured = collect_body(incoming, MAX_BODY_SIZE)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Failed to read response: {}", e)))?;
-
-        Ok((Response::from_parts(parts, ()), captured))
-    };
-
-    match timeout_ms {
-        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-            Ok(result) => result,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
-    }
-}
-
-pub async fn forward_stream_headermap(
-    client: &SharedClient,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HeaderMap,
-    body: Bytes,
-    timeout_ms: Option<u64>,
-) -> Result<(hyper::http::response::Parts, hyper::body::Incoming)> {
-    let req = build_upstream_request_from_headermap(method, absolute_url, headers, body)?;
-    let fut = async {
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Upstream request failed: {}", e)))?;
-        Ok(resp.into_parts())
-    };
-
-    match timeout_ms {
-        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-            Ok(result) => result,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
-    }
-}
-
-pub async fn forward_stream_headermap_body(
-    client: &SharedClient,
-    method: hyper::Method,
-    absolute_url: &str,
-    headers: &HeaderMap,
-    body: UpstreamBody,
-    timeout_ms: Option<u64>,
-) -> Result<(hyper::http::response::Parts, hyper::body::Incoming)> {
-    let req = build_upstream_request_from_headermap_body(method, absolute_url, headers, body)?;
-    let fut = async {
-        let resp = client
-            .request(req)
-            .await
-            .map_err(|e| PostGateError::Proxy(format!("Upstream request failed: {}", e)))?;
-        Ok(resp.into_parts())
-    };
-
-    match timeout_ms {
-        Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), fut).await {
-            Ok(result) => result,
-            Err(_) => Err(PostGateError::Proxy(format!(
-                "Upstream request timed out after {} ms",
-                ms
-            ))),
-        },
-        None => fut.await,
-    }
+    })
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cert::CertificateAuthority;
-    use crate::proxy::tls::{crypto_provider, TlsAcceptor};
+    use crate::proxy::body::{collect_body, MAX_BODY_SIZE};
+    use crate::proxy::tls::TlsAcceptor;
+    use http_body_util::{BodyExt, Empty};
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
+
+    async fn get(
+        client: &SharedClient,
+        url: &str,
+    ) -> Result<(hyper::http::response::Parts, hyper::body::Incoming)> {
+        let body = Empty::<Bytes>::new()
+            .map_err(|_: std::convert::Infallible| unreachable!())
+            .boxed();
+        forward_stream(
+            client,
+            hyper::Method::GET,
+            url,
+            HeaderMap::new(),
+            body,
+            None,
+            Some(5_000),
+        )
+        .await
+    }
+
+    /// Plain HTTP server that answers every request with `name` and the
+    /// received `Host`, keeping connections open.
+    async fn named_server(name: &'static str) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(
+                    TokioIo::new(tcp),
+                    hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| async move {
+                        let host = req.headers()[HOST].to_str().unwrap().to_string();
+                        Ok::<_, std::convert::Infallible>(Response::new(
+                            http_body_util::Full::new(Bytes::from(format!("{name} {host}"))),
+                        ))
+                    }),
+                ));
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn host_override_does_not_reuse_connections_of_the_real_server() {
+        let real = named_server("real").await;
+        let client = build_upstream_client_with_dns(
+            true,
+            8,
+            Duration::from_secs(30),
+            CachingDnsResolver::new(),
+        );
+        let url = format!("http://localhost:{}/", real.port());
+        let text = |body| async {
+            String::from_utf8(collect_body(body, MAX_BODY_SIZE).await.unwrap().data.to_vec()).unwrap()
+        };
+
+        let (_, body) = get(&client, &url).await.unwrap();
+        assert_eq!(text(body).await, format!("real localhost:{}", real.port()));
+
+        // Same URL, but nothing listens at the overriding address: reusing the
+        // pooled connection would answer the request anyway.
+        let host_override = HostOverride {
+            host: "localhost".into(),
+            target: "::1".into(),
+        };
+        let result = DNS_HOST_OVERRIDE
+            .scope(host_override, get(&client, &url))
+            .await;
+        assert!(result.is_err());
+
+        assert!(get(&client, &url).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn connection_errors_name_their_cause() {
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = unused.local_addr().unwrap().port();
+        drop(unused);
+        let client = build_upstream_client_with_dns(
+            true,
+            8,
+            Duration::from_secs(30),
+            CachingDnsResolver::new(),
+        );
+        let error = get(&client, &format!("http://127.0.0.1:{port}/"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.to_lowercase().contains("refused"), "{error}");
+    }
 
     #[tokio::test]
     async fn upstream_http2_client_handshake_and_ca_cache_isolation_succeed() {
@@ -786,42 +591,13 @@ mod tests {
             }
         });
 
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(rustls::pki_types::CertificateDer::from(
-                ca1.get_ca_der().to_vec(),
-            ))
-            .unwrap();
-        let tls_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-
-        let dns = CachingDnsResolver::new();
-        let mut http = HttpConnector::new_with_resolver(dns.clone());
-        http.enforce_http(false);
-        http.set_nodelay(true);
-        http.set_happy_eyeballs_timeout(Some(Duration::from_millis(35)));
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_tls_config(tls_cfg)
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(http);
-
-        let coalescer = OriginCoalescer::new(Duration::from_secs(30));
-        let smart = SmartUpstreamConnector {
-            inner: https,
-            coalescer: coalescer.clone(),
-        };
-        let client = SharedClient {
-            inner: Arc::new(
-                configure_upstream_client_builder(8, Duration::from_secs(30)).build(smart),
-            ),
-            coalescer,
-            dns_resolver: dns,
-        };
+        // The server is on this machine, so its unknown CA is accepted.
+        let client = build_upstream_client_with_dns(
+            true,
+            8,
+            Duration::from_secs(30),
+            CachingDnsResolver::new(),
+        );
 
         // Fire 16 concurrent cold H2 requests and confirm coalescing keeps
         // TCP+TLS connections dramatically below 16 (ideally 1).
@@ -834,25 +610,17 @@ mod tests {
                 let timing = UpstreamTimingSample::new();
                 UPSTREAM_TIMING
                     .scope(Arc::clone(&timing), async move {
-                        forward_collect(
-                            &client,
-                            hyper::Method::GET,
-                            &url,
-                            &HashMap::new(),
-                            Bytes::new(),
-                            Some(5_000),
-                        )
-                        .await
+                        let (parts, body) = get(&client, &url).await.unwrap();
+                        (parts, collect_body(body, MAX_BODY_SIZE).await.unwrap())
                     })
                     .await
-                    .unwrap()
             }));
         }
 
         for h in handles {
             let (resp, body) = h.await.unwrap();
-            assert_eq!(resp.status().as_u16(), 200);
-            assert_eq!(resp.version(), hyper::Version::HTTP_2);
+            assert_eq!(resp.status.as_u16(), 200);
+            assert_eq!(resp.version, hyper::Version::HTTP_2);
             assert_eq!(body.data, Bytes::from_static(b"h2-ok"));
         }
 

@@ -23,6 +23,11 @@ pub struct StartProxyInput {
     pub quic_port: Option<u16>,
     #[schemars(description = "WebSocket port for the Chobitsu CDP debug server (default: 9229).")]
     pub debug_port: Option<u16>,
+    #[serde(default)]
+    #[schemars(
+        description = "Let other devices on the network use the proxy (default: false). Anyone on the network can then send traffic through this computer, so only enable it when the user asks for it."
+    )]
+    pub allow_lan: bool,
     pub max_connections_per_host: Option<usize>,
     pub connection_idle_timeout: Option<u64>,
 }
@@ -70,12 +75,10 @@ pub struct UpsertRuleGroupInput {
     pub name: String,
     #[schemars(description = "Optional folder path for organizing rule groups.")]
     pub folder: Option<String>,
-    #[serde(default = "default_true")]
-    #[schemars(description = "Whether the rule group is active (default: true).")]
-    pub enabled: bool,
-    #[serde(default)]
-    #[schemars(description = "Rule group evaluation priority (lower runs earlier).")]
-    pub priority: i32,
+    #[schemars(description = "Whether the rule group is active. If omitted, an existing group keeps its state and a new one is enabled.")]
+    pub enabled: Option<bool>,
+    #[schemars(description = "Rule group evaluation priority (lower runs earlier). If omitted, an existing group keeps its priority and a new one gets 0.")]
+    pub priority: Option<i32>,
     #[schemars(description = "Whistle-compatible rules text (one rule per line).")]
     pub raw_content: String,
 }

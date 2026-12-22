@@ -4,7 +4,7 @@
 //! implements the local-file form here and also accepts `includeFile://...` as a
 //! readable alias for the same behaviour.
 
-use super::parser::parse_rules_with_inline;
+use super::parser::{parse_rules_report, RuleIssue};
 use super::types::Rule;
 use crate::error::{PostGateError, Result};
 use std::collections::HashMap;
@@ -18,6 +18,8 @@ const MAX_INCLUDE_DEPTH: usize = 16;
 pub struct ExpandedRuleSet {
     pub rules: Vec<Rule>,
     pub inline_values: HashMap<String, String>,
+    pub errors: Vec<RuleIssue>,
+    pub warnings: Vec<RuleIssue>,
     pub dependencies: Vec<PathBuf>,
 }
 
@@ -43,10 +45,12 @@ pub fn parse_rules_with_external_includes_and_deps(
     base_dir: Option<&Path>,
 ) -> Result<ExpandedRuleSet> {
     let expanded = expand_external_includes(content, base_dir)?;
-    let (rules, inline_values) = parse_rules_with_inline(&expanded.content)?;
+    let parsed = parse_rules_report(&expanded.content);
     Ok(ExpandedRuleSet {
-        rules,
-        inline_values,
+        rules: parsed.rules,
+        inline_values: parsed.inline_values,
+        errors: parsed.errors,
+        warnings: parsed.warnings,
         dependencies: expanded.dependencies,
     })
 }
@@ -181,6 +185,11 @@ fn collect_include_files(
     }
 }
 
+/// Whether a rule line pulls in another rule file.
+pub fn is_external_include(line: &str) -> bool {
+    external_include_spec(line).is_some()
+}
+
 fn external_include_spec(line: &str) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -303,12 +312,13 @@ fn resolve_local_rule_path(spec: &str, base_dir: Option<&Path>) -> Result<PathBu
 }
 
 fn expand_home(value: &str) -> String {
+    let home_dir = || env::var("HOME").or_else(|_| env::var("USERPROFILE"));
     if value == "~" {
-        return env::var("HOME").unwrap_or_else(|_| value.to_string());
+        return home_dir().unwrap_or_else(|_| value.to_string());
     }
 
     if let Some(rest) = value.strip_prefix("~/") {
-        if let Ok(home) = env::var("HOME") {
+        if let Ok(home) = home_dir() {
             return PathBuf::from(home)
                 .join(rest)
                 .to_string_lossy()

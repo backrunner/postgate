@@ -24,6 +24,7 @@ const MAX_DEPTH: usize = 5;
 ///
 /// Only the documented whistle fields are exposed; anything unreferenced can be
 /// passed as `""` / empty maps.
+#[derive(Clone, Copy)]
 pub struct RequestCtx<'a> {
     pub url: &'a str,
     pub method: &'a str,
@@ -32,6 +33,8 @@ pub struct RequestCtx<'a> {
     pub query: &'a HashMap<String, String>,
     pub req_cookies: &'a HashMap<String, String>,
     pub now_ms: i64,
+    /// Status and headers of the response, once there is one.
+    pub response: Option<(u16, &'a HashMap<String, String>)>,
 }
 
 impl<'a> RequestCtx<'a> {
@@ -52,6 +55,7 @@ impl<'a> RequestCtx<'a> {
             query: q,
             req_cookies: q,
             now_ms: 0,
+            response: None,
         }
     }
 }
@@ -98,6 +102,16 @@ pub fn resolve_str(
     {
         let raw = lookup(name, inline, store);
         return interpolate_template(&raw, ctx);
+    }
+
+    // Template text: `` `https://${url.hostname}/{name}` ``
+    if let Some(inner) = trimmed
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .filter(|s| !s.is_empty())
+    {
+        let expanded = resolve_nested_refs(inner, inline, store, ctx, depth);
+        return interpolate_template(&expanded, ctx);
     }
 
     // Plain form: exact `{name}` wrapping the whole arg.
@@ -278,12 +292,53 @@ fn resolve_template_path(path: &str, ctx: &RequestCtx) -> String {
         None => (path, None),
     };
 
+    let url_part = |part: &str| -> String {
+        let Ok(url) = url::Url::parse(ctx.url) else {
+            return String::new();
+        };
+        match part {
+            "host" => url[url::Position::BeforeHost..url::Position::AfterPort].to_string(),
+            "hostname" => url.host_str().unwrap_or("").to_string(),
+            "port" => url
+                .port_or_known_default()
+                .map(|port| port.to_string())
+                .unwrap_or_default(),
+            "protocol" => format!("{}:", url.scheme()),
+            "origin" => url.origin().ascii_serialization(),
+            "path" => url[url::Position::BeforePath..url::Position::AfterQuery].to_string(),
+            "pathname" => url.path().to_string(),
+            "search" => url.query().map(|q| format!("?{q}")).unwrap_or_default(),
+            part => match part.strip_prefix("query.") {
+                Some(key) => ctx.query.get(key).cloned().unwrap_or_default(),
+                None => String::new(),
+            },
+        }
+    };
+
     match (head, tail) {
         ("url", None) => ctx.url.to_string(),
+        ("url", Some(part)) => url_part(part),
+        ("host" | "hostname" | "port" | "path" | "pathname" | "search" | "origin", None) => {
+            url_part(head)
+        }
+        ("randomUUID", None) => uuid::Uuid::new_v4().to_string(),
         ("method", None) => ctx.method.to_string(),
         ("clientIp", None) | ("ip", None) => ctx.client_ip.to_string(),
         ("now", None) => ctx.now_ms.to_string(),
-        ("reqHeaders", Some(key)) => ctx
+        ("statusCode" | "status", None) => ctx
+            .response
+            .map(|(status, _)| status.to_string())
+            .unwrap_or_default(),
+        ("resHeaders" | "resH", Some(key)) => ctx
+            .response
+            .and_then(|(_, headers)| {
+                headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(key))
+                    .map(|(_, value)| value.clone())
+            })
+            .unwrap_or_default(),
+        ("reqHeaders" | "reqH", Some(key)) => ctx
             .req_headers
             .get(&key.to_ascii_lowercase())
             .or_else(|| ctx.req_headers.get(key))
@@ -362,6 +417,7 @@ mod tests {
             query: &query,
             req_cookies: &cookies,
             now_ms: 0,
+            response: None,
         };
         let out = resolve_str("`{ctx.json}`", &HashMap::new(), &store, &ctx, 0);
         assert_eq!(out, r#"{"u":"http://example.com/x","m":"POST"}"#);
@@ -429,6 +485,7 @@ mod tests {
                 query: &HashMap::new(),
                 req_cookies: &HashMap::new(),
                 now_ms: 0,
+                response: None,
             },
             0,
         );

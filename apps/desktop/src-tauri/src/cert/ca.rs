@@ -326,6 +326,10 @@ impl CertificateAuthority {
 
         let mut params = CertificateParams::default();
         params.use_authority_key_identifier_extension = true;
+        // Firefox rejects two certificates of one issuer with the same serial.
+        let mut serial = uuid::Uuid::new_v4().into_bytes();
+        serial[0] &= 0x7f; // serial numbers are positive
+        params.serial_number = Some(serial.to_vec().into());
 
         // Set distinguished name
         let mut dn = DistinguishedName::new();

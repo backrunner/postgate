@@ -63,7 +63,7 @@ pub struct AppState {
     /// Zero-lock background capture ingestion channel. Proxy request tasks
     /// only `try_send` here so `CaptureIndex`, header redaction, broadcast,
     /// persistence, and Tauri IPC never block the forwarding hot path.
-    capture_tx: OnceLock<mpsc::Sender<(u64, CapturedRequestEvent)>>,
+    capture_tx: OnceLock<mpsc::Sender<(u64, CaptureJob)>>,
     /// Async channel for offloading `app_handle.emit` off the proxy hot path.
     /// Populated on first use via `ensure_emit_worker`.
     emit_tx: OnceLock<mpsc::Sender<(u64, CapturedRequestEvent)>>,
@@ -286,24 +286,71 @@ impl AppState {
     /// in-process subscribers (`request_tx`), header redaction for UI/disk,
     /// SQLite persistence, and coalesced Tauri IPC emission.
     pub fn emit_request_event_owned(self: &Arc<Self>, event: CapturedRequestEvent) {
-        let generation = self.current_clear_generation();
-        if let Err(e) = self.ensure_capture_worker().try_send((generation, event)) {
+        if !self.queue_capture_job(CaptureJob::Event(Box::new(event))) {
             self.record_drop();
-            if matches!(e, mpsc::error::TrySendError::Closed(_)) {
-                tracing::error!("Capture worker queue closed; cannot ingest request event");
+        }
+    }
+
+    /// Report that a request ended without a response, e.g. because the client
+    /// went away. Does nothing if its outcome is already known.
+    pub fn emit_request_cancelled(self: &Arc<Self>, id: String, duration_ms: u64) {
+        if !self.queue_capture_job(CaptureJob::Cancelled { id, duration_ms }) {
+            self.record_drop();
+        }
+    }
+
+    fn queue_capture_job(self: &Arc<Self>, job: CaptureJob) -> bool {
+        let generation = self.current_clear_generation();
+        match self.ensure_capture_worker().try_send((generation, job)) {
+            Ok(()) => true,
+            Err(e) => {
+                if matches!(e, mpsc::error::TrySendError::Closed(_)) {
+                    tracing::error!("Capture worker queue closed; cannot ingest request event");
+                }
+                false
             }
         }
     }
 
-    fn ensure_capture_worker(self: &Arc<Self>) -> &mpsc::Sender<(u64, CapturedRequestEvent)> {
+    fn ensure_capture_worker(self: &Arc<Self>) -> &mpsc::Sender<(u64, CaptureJob)> {
         self.capture_tx.get_or_init(|| {
-            let (tx, mut rx) = mpsc::channel::<(u64, CapturedRequestEvent)>(8192);
+            let (tx, mut rx) = mpsc::channel::<(u64, CaptureJob)>(8192);
             let this = self.clone();
             tokio::spawn(async move {
-                while let Some((generation, mut event)) = rx.recv().await {
+                while let Some((generation, job)) = rx.recv().await {
                     if generation < this.current_clear_generation() {
                         continue;
                     }
+
+                    let mut event = match job {
+                        CaptureJob::Event(event) => *event,
+                        CaptureJob::Cancelled { id, duration_ms } => {
+                            match this.capture_index.get(&id) {
+                                Some(data) if data.duration_ms.is_none() && data.error.is_none() => {
+                                    CapturedRequestEvent {
+                                        id,
+                                        event_type: RequestEventType::Error,
+                                        data: CapturedRequestData {
+                                            duration_ms: Some(duration_ms),
+                                            error: Some("Client closed the connection".to_string()),
+                                            ..data
+                                        },
+                                    }
+                                }
+                                _ => continue,
+                            }
+                        }
+                        CaptureJob::Body(body) => {
+                            if this
+                                .ensure_persist_worker()
+                                .try_send((generation, PersistJob::Body(body)))
+                                .is_err()
+                            {
+                                this.record_drop();
+                            }
+                            continue;
+                        }
+                    };
 
                     // Store unredacted metadata in RAM so authorized API/MCP
                     // reads (`redact: false`) and Replay imports see real
@@ -537,20 +584,14 @@ impl AppState {
             return;
         };
 
-        let generation = self.current_clear_generation();
-        let tx = self.ensure_persist_worker();
-        if tx
-            .try_send((
-                generation,
-                PersistJob::Body(BodyPersistJob {
-                    request_id,
-                    body,
-                    is_request,
-                    _permit: permit,
-                }),
-            ))
-            .is_err()
-        {
+        // Goes through the capture worker to stay behind the request's own
+        // events: a body can only be stored once its request has been.
+        if !self.queue_capture_job(CaptureJob::Body(BodyPersistJob {
+            request_id,
+            body,
+            is_request,
+            _permit: permit,
+        })) {
             self.record_drop();
         }
     }
@@ -752,6 +793,14 @@ impl AppState {
             tx
         })
     }
+}
+
+/// Work for the background capture worker, processed in order.
+enum CaptureJob {
+    Event(Box<CapturedRequestEvent>),
+    /// The request ended without an outcome being reported.
+    Cancelled { id: String, duration_ms: u64 },
+    Body(BodyPersistJob),
 }
 
 enum PersistJob {

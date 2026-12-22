@@ -1,5 +1,5 @@
 use super::{NetworkAddress, PostGateApi, ProxyStatusView};
-use crate::error::Result;
+use crate::error::{PostGateError, Result};
 use crate::proxy::{ProxyConfig, ProxyServer, ProxyStatus};
 use std::net::{IpAddr, UdpSocket};
 use std::sync::Arc;
@@ -70,6 +70,19 @@ impl PostGateApi {
             let proxy_guard = self.state.proxy.read();
             if let Some(ref proxy) = *proxy_guard {
                 if proxy.status() == ProxyStatus::Running {
+                    if proxy.config().port != config.port {
+                        return Err(PostGateError::InvalidState(format!(
+                            "The proxy is already running on port {}. Stop it before starting it on port {}.",
+                            proxy.config().port,
+                            config.port
+                        )));
+                    }
+                    if config.allow_lan && !proxy.config().allow_lan {
+                        return Err(PostGateError::InvalidState(
+                            "The proxy is already running for this computer only. Stop it before starting it for other devices."
+                                .into(),
+                        ));
+                    }
                     return Ok(ProxyStatusView {
                         status: ProxyStatus::Running,
                         port: proxy.config().port,

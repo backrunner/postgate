@@ -5,6 +5,10 @@ pub enum PostGateError {
     #[error("Proxy error: {0}")]
     Proxy(String),
 
+    /// The upstream server did not answer within `timeout://`.
+    #[error("Upstream request timed out after {0} ms")]
+    UpstreamTimeout(u64),
+
     #[error("Certificate error: {0}")]
     Certificate(String),
 
@@ -44,6 +48,23 @@ impl serde::Serialize for PostGateError {
     {
         serializer.serialize_str(&self.to_string())
     }
+}
+
+/// Describe an error together with its causes. hyper reports connection failures
+/// as `client error (Connect)` and keeps the reason (refused, unknown host,
+/// invalid certificate, …) in the source chain.
+pub fn describe_error(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+    message
 }
 
 pub type Result<T> = std::result::Result<T, PostGateError>;

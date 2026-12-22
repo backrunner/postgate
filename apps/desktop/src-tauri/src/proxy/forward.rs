@@ -71,11 +71,15 @@ impl ForwardTarget {
                 80
             };
             let port = url.port().unwrap_or(default_port);
-            let path = if url.path() == "/" && !target[scheme.len() + 3..].contains('/') {
+            let mut path = if url.path() == "/" && !target[scheme.len() + 3..].contains('/') {
                 String::new()
             } else {
                 url.path().to_string()
             };
+            if let Some(query) = url.query() {
+                path.push('?');
+                path.push_str(query);
+            }
 
             Ok(ForwardTarget {
                 scheme,
@@ -289,7 +293,21 @@ pub fn path_and_query_from_url(uri: &str) -> Option<String> {
 /// - ("/browser/", "/page/1") -> "/browser/page/1"
 /// - ("/browser", "?id=123") -> "/browser?id=123"
 /// - ("", "/page/1") -> "/page/1"
+/// - ("/browser?a=1", "/page?b=2") -> "/browser/page?a=1&b=2"
 fn join_paths(base: &str, remaining: &str) -> String {
+    if let Some((base_path, base_query)) = base.split_once('?') {
+        let joined = join_paths(base_path, remaining);
+        let joined = if joined.starts_with('/') {
+            joined
+        } else {
+            format!("/{joined}")
+        };
+        // The target's own parameters come first, as in Whistle.
+        return match joined.split_once('?') {
+            Some((path, query)) => format!("{path}?{base_query}&{query}"),
+            None => format!("{joined}?{base_query}"),
+        };
+    }
     if base.is_empty() {
         if remaining.is_empty() {
             return "/".to_string();

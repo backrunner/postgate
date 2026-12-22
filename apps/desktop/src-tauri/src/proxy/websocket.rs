@@ -8,27 +8,29 @@
 //!   capture never adds latency to the wire path.
 //! - Binary frame capture payloads are capped to avoid multi-MB base64 stalls.
 
-use crate::proxy::dns::CachingDnsResolver;
-use crate::proxy::tls::{create_tls_connector_with_alpn, parse_server_name};
+use crate::error::{PostGateError, Result};
+use crate::proxy::body::CapturedBody;
+use crate::proxy::chain::{open_tunnel, BoxedStream};
+use crate::proxy::dns::{is_loopback_host, CachingDnsResolver, HostOverride, DNS_HOST_OVERRIDE};
+use crate::proxy::headers::{headermap_to_flat, strip_h2_forbidden_headers_in_place};
+use crate::proxy::tls::{create_h1_tls_connector, parse_server_name};
+use crate::proxy::upstream::with_timeout;
+use crate::rules::UpstreamProxy;
 use crate::state::{
     AppState, CapturedRequestData, CapturedRequestEvent, RequestEventType, StreamDirection,
     StreamEndedEvent, StreamMessage, StreamMessageEvent, StreamMessageType,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{combinators::BoxBody, BodyExt, Empty};
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{HeaderMap, HeaderName};
 use hyper::{Request, Response, StatusCode};
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
-use tokio_rustls::client::TlsStream as ClientTlsStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::{
     client_async,
     tungstenite::{
@@ -39,93 +41,88 @@ use tokio_tungstenite::{
     },
     WebSocketStream,
 };
+use tokio_util::sync::CancellationToken;
 
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cap base64-captured binary frame preview at 256 KiB so huge binary frames
 /// never block forwarding or exhaust capture memory.
 const MAX_WS_CAPTURED_FRAME_BYTES: usize = 256 * 1024;
 
-/// Unified upstream transport stream for plain `ws://` and TLS `wss://`.
-pub enum WsUpstreamStream {
-    Plain(TcpStream),
-    Tls(Box<ClientTlsStream<TcpStream>>),
+/// How to reach the upstream server of a WebSocket.
+pub struct WsUpstream<'a> {
+    pub dns: &'a CachingDnsResolver,
+    pub host_override: Option<HostOverride>,
+    pub proxy: Option<&'a UpstreamProxy>,
+    pub timeout_ms: Option<u64>,
+    /// Ends the proxied connection when the proxy is stopped.
+    pub shutdown: CancellationToken,
 }
 
-impl AsyncRead for WsUpstreamStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
-        }
-    }
-}
+type WsHandshakeRequest = tokio_tungstenite::tungstenite::handshake::client::Request;
 
-impl AsyncWrite for WsUpstreamStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_flush(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        match self.get_mut() {
-            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
-        }
-    }
+enum WsHandshake {
+    Accepted(Box<WebSocketStream<BoxedStream>>, HeaderMap),
+    /// The server answered with a regular response, e.g. `401 Unauthorized`.
+    Rejected(Response<Bytes>),
 }
 
 async fn connect_upstream_ws(
-    dns: &CachingDnsResolver,
-    request: tokio_tungstenite::tungstenite::handshake::client::Request,
-) -> crate::error::Result<(
-    WebSocketStream<WsUpstreamStream>,
-    tokio_tungstenite::tungstenite::handshake::client::Response,
-)> {
+    upstream: &WsUpstream<'_>,
+    request: WsHandshakeRequest,
+) -> Result<WsHandshake> {
     let uri = request.uri();
     let secure = matches!(uri.scheme_str(), Some("wss" | "https"));
     let host = uri
         .host()
-        .ok_or_else(|| crate::error::PostGateError::Proxy("Missing WS upstream host".into()))?
+        .ok_or_else(|| PostGateError::Proxy("Missing WS upstream host".into()))?
         .to_string();
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
 
-    let tcp = dns
-        .connect_tcp(&host, port, WS_CONNECT_TIMEOUT)
-        .await
-        .map_err(|e| crate::error::PostGateError::Proxy(format!("WS TCP connect error: {e}")))?;
-
-    let stream = if secure {
-        let connector = create_tls_connector_with_alpn(&[b"http/1.1"])?;
-        let server_name = parse_server_name(&host)?;
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| crate::error::PostGateError::Proxy(format!("WS TLS error: {e}")))?;
-        WsUpstreamStream::Tls(Box::new(tls))
-    } else {
-        WsUpstreamStream::Plain(tcp)
+    let stream: BoxedStream = match upstream.proxy {
+        Some(proxy) => open_tunnel(upstream.dns, proxy, &host, port).await?,
+        None => Box::new(
+            upstream
+                .dns
+                .connect_tcp(&host, port, WS_CONNECT_TIMEOUT)
+                .await
+                .map_err(|e| PostGateError::Proxy(format!("WS TCP connect error: {e}")))?,
+        ),
     };
 
-    client_async(request, stream)
-        .await
-        .map_err(|e| crate::error::PostGateError::Proxy(format!("WS connect error: {e}")))
+    let stream: BoxedStream = if secure {
+        let on_this_machine = is_loopback_host(&host)
+            || upstream
+                .host_override
+                .as_ref()
+                .is_some_and(HostOverride::is_loopback);
+        let tls = create_h1_tls_connector(on_this_machine)?
+            .connect(parse_server_name(&host)?, stream)
+            .await
+            .map_err(|e| PostGateError::Proxy(format!("WS TLS error: {e}")))?;
+        Box::new(tls)
+    } else {
+        stream
+    };
+
+    match client_async(request, stream).await {
+        Ok((ws, response)) => Ok(WsHandshake::Accepted(
+            Box::new(ws),
+            response.headers().clone(),
+        )),
+        Err(WsError::Http(response)) => {
+            let (mut parts, body) = response.into_parts();
+            // Only the part of the body that arrived with the head is known,
+            // and if it is chunked it still contains the chunk framing.
+            let body = match body {
+                Some(body) if !parts.headers.contains_key("transfer-encoding") => body.into(),
+                _ => Bytes::new(),
+            };
+            parts.headers.remove("content-length");
+            strip_h2_forbidden_headers_in_place(&mut parts.headers);
+            Ok(WsHandshake::Rejected(Response::from_parts(parts, body)))
+        }
+        Err(e) => Err(PostGateError::Proxy(format!("WS connect error: {e}"))),
+    }
 }
 
 /// Check if a request is a WebSocket upgrade request
@@ -175,6 +172,8 @@ pub struct WebSocketCaptureMeta {
     pub tls_version: Option<String>,
     pub remote_addr: Option<String>,
     pub capture: bool,
+    /// Filled in once the server has answered.
+    pub response_headers: HashMap<String, String>,
 }
 
 /// WebSocket proxy handler
@@ -211,20 +210,22 @@ impl WebSocketProxy {
     pub async fn proxy_after_handshake<S>(
         self,
         client_stream: S,
-        server_ws: WebSocketStream<WsUpstreamStream>,
-    ) -> crate::error::Result<()>
+        server_ws: WebSocketStream<BoxedStream>,
+        shutdown: CancellationToken,
+    ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let client_ws = WebSocketStream::from_raw_socket(client_stream, Role::Server, None).await;
-        self.proxy_streams(client_ws, server_ws).await
+        self.proxy_streams(client_ws, server_ws, shutdown).await
     }
 
     async fn proxy_streams<C, S>(
         self,
         client_ws: WebSocketStream<C>,
         server_ws: WebSocketStream<S>,
-    ) -> crate::error::Result<()>
+        shutdown: CancellationToken,
+    ) -> Result<()>
     where
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -289,6 +290,11 @@ impl WebSocketProxy {
                     Err(e) => Some(format!("Task error: {}", e)),
                 }
             }
+            _ = shutdown.cancelled() => {
+                client_to_server.abort();
+                server_to_client.abort();
+                Some("Proxy stopped".to_string())
+            }
         };
 
         let message_count = self.message_count.load(Ordering::Relaxed);
@@ -317,6 +323,7 @@ impl WebSocketProxy {
                         path: meta.path,
                         request_headers: Some(meta.request_headers),
                         response_status: Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
+                        response_headers: Some(meta.response_headers),
                         duration_ms: Some(duration_ms),
                         matched_rules: meta.matched_rules,
                         protocol: "websocket".to_string(),
@@ -345,9 +352,9 @@ impl WebSocketProxy {
         message_count: Arc<AtomicU64>,
         total_bytes: Arc<AtomicU64>,
         capture: bool,
-    ) -> Result<Option<String>, String>
+    ) -> std::result::Result<Option<String>, String>
     where
-        R: StreamExt<Item = Result<Message, WsError>> + Unpin,
+        R: StreamExt<Item = std::result::Result<Message, WsError>> + Unpin,
         W: SinkExt<Message, Error = WsError> + Unpin,
     {
         let mut close_reason = None;
@@ -473,33 +480,52 @@ pub async fn handle_hyper_upgrade(
     req: Request<Incoming>,
     target_url: String,
     forward_headers: HeaderMap,
-    dns: &CachingDnsResolver,
-    dns_override: Option<(String, std::net::IpAddr)>,
+    upstream: WsUpstream<'_>,
     app_state: Arc<AppState>,
-    meta: WebSocketCaptureMeta,
-) -> crate::error::Result<Response<BoxBody<Bytes, hyper::Error>>> {
+    mut meta: WebSocketCaptureMeta,
+) -> Result<Response<BoxBody<Bytes, hyper::Error>>> {
     let client_response_template = create_response_with_body(&req, || ()).map_err(|e| {
-        crate::error::PostGateError::Proxy(format!("Invalid WebSocket handshake: {}", e))
+        PostGateError::Proxy(format!("Invalid WebSocket handshake: {}", e))
     })?;
 
+    let start_time = std::time::Instant::now();
     if meta.capture {
-        emit_started(&app_state, &meta);
+        emit_started(&app_state, &meta, None);
     }
 
     let client_requested_protocol = forward_headers.get("sec-websocket-protocol").is_some();
     let upstream_request = build_upstream_request(&target_url, &forward_headers)?;
-    let connect_res = if let Some(ov) = dns_override {
-        crate::proxy::dns::DNS_HOST_OVERRIDE
-            .scope(ov, connect_upstream_ws(dns, upstream_request))
-            .await
-    } else {
-        connect_upstream_ws(dns, upstream_request).await
+    let handshake = with_timeout(
+        upstream.timeout_ms,
+        connect_upstream_ws(&upstream, upstream_request),
+    );
+    let handshake = match upstream.host_override.clone() {
+        Some(ov) => DNS_HOST_OVERRIDE.scope(ov, handshake).await,
+        None => handshake.await,
     };
-    let (server_ws, upstream_response) = match connect_res {
-        Ok(result) => result,
+    let duration_ms = start_time.elapsed().as_millis() as u64;
+    let (server_ws, upstream_headers) = match handshake {
+        Ok(WsHandshake::Accepted(ws, headers)) => (*ws, headers),
+        Ok(WsHandshake::Rejected(response)) => {
+            if meta.capture {
+                emit_rejected(
+                    &app_state,
+                    &meta,
+                    response.status().as_u16(),
+                    headermap_to_flat(response.headers()),
+                    response.body(),
+                    duration_ms,
+                );
+            }
+            return Ok(response.map(|body| {
+                Full::new(body)
+                    .map_err(|_: std::convert::Infallible| unreachable!())
+                    .boxed()
+            }));
+        }
         Err(e) => {
             if meta.capture {
-                emit_error(&app_state, &meta, &e.to_string(), 0);
+                emit_error(&app_state, &meta, &e.to_string(), duration_ms);
             }
             return Err(e);
         }
@@ -507,12 +533,17 @@ pub async fn handle_hyper_upgrade(
 
     let response = client_handshake_response(
         &client_response_template,
-        upstream_response.headers(),
+        &upstream_headers,
         client_requested_protocol,
     )?;
+    meta.response_headers = headermap_to_flat(response.headers());
+    if meta.capture {
+        emit_started(&app_state, &meta, Some(response.status().as_u16()));
+    }
 
     let request_id = meta.request_id.clone();
     let app_state_clone = app_state.clone();
+    let shutdown = upstream.shutdown;
     let proxy = WebSocketProxy::new(request_id.clone(), app_state).with_capture_meta(meta);
     let upgrade_error_meta = if proxy.capture {
         proxy.capture_meta.clone()
@@ -524,7 +555,7 @@ pub async fn handle_hyper_upgrade(
         match hyper::upgrade::on(req).await {
             Ok(upgraded) => {
                 let io = hyper_util::rt::TokioIo::new(upgraded);
-                if let Err(e) = proxy.proxy_after_handshake(io, server_ws).await {
+                if let Err(e) = proxy.proxy_after_handshake(io, server_ws, shutdown).await {
                     tracing::debug!("WebSocket proxy error for {}: {}", request_id, e);
                 }
             }
@@ -548,15 +579,16 @@ pub async fn handle_hyper_upgrade(
 fn build_upstream_request(
     target_url: &str,
     forward_headers: &HeaderMap,
-) -> crate::error::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
     let mut request = target_url
         .into_client_request()
-        .map_err(|e| crate::error::PostGateError::Proxy(format!("WS request error: {}", e)))?;
+        .map_err(|e| PostGateError::Proxy(format!("WS request error: {}", e)))?;
 
     // Preserve all non-hop-by-hop client & rule-modified headers (including
-    // custom auth headers like `X-Api-Key`, `Sec-WebSocket-Extensions`,
-    // `Sec-WebSocket-Protocol`, multi-value `Cookie`, and explicit `Host`
-    // overrides), while leaving tungstenite's generated handshake headers intact.
+    // custom auth headers like `X-Api-Key`, `Sec-WebSocket-Protocol`,
+    // multi-value `Cookie`, and explicit `Host` overrides), while leaving
+    // tungstenite's generated handshake headers intact. Extensions must not be
+    // offered: frames are decoded here, and compression isn't supported.
     let mut cleared_names = std::collections::HashSet::new();
     for (name, value) in forward_headers.iter() {
         let key = name.as_str();
@@ -574,6 +606,7 @@ fn build_upstream_request(
                 | "sec-websocket-key"
                 | "sec-websocket-version"
                 | "sec-websocket-accept"
+                | "sec-websocket-extensions"
                 | "content-length"
         ) || key.starts_with(':')
         {
@@ -598,29 +631,43 @@ fn client_handshake_response(
     template: &tokio_tungstenite::tungstenite::handshake::server::Response,
     upstream_headers: &HeaderMap,
     client_requested_protocol: bool,
-) -> crate::error::Result<Response<BoxBody<Bytes, hyper::Error>>> {
+) -> Result<Response<BoxBody<Bytes, hyper::Error>>> {
     let mut builder = Response::builder().status(template.status());
 
     for (name, value) in template.headers() {
         builder = builder.header(name, value);
     }
 
-    if client_requested_protocol {
-        if let Some(protocol) = upstream_headers.get("sec-websocket-protocol") {
-            builder = builder.header("Sec-WebSocket-Protocol", protocol);
+    // Pass on the server's own headers (`Set-Cookie`, …), but not the ones that
+    // belong to its handshake.
+    for (name, value) in upstream_headers {
+        if matches!(
+            name.as_str(),
+            "connection"
+                | "upgrade"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "content-length"
+                | "sec-websocket-accept"
+                | "sec-websocket-extensions"
+        ) || (name == "sec-websocket-protocol" && !client_requested_protocol)
+        {
+            continue;
         }
+        builder = builder.header(name, value);
     }
 
     builder
         .body(
-            Empty::<Bytes>::new()
+            Full::new(Bytes::new())
                 .map_err(|_: std::convert::Infallible| unreachable!())
                 .boxed(),
         )
-        .map_err(|e| crate::error::PostGateError::Proxy(format!("WS response error: {}", e)))
+        .map_err(|e| PostGateError::Proxy(format!("WS response error: {}", e)))
 }
 
-fn emit_started(app_state: &Arc<AppState>, meta: &WebSocketCaptureMeta) {
+/// Report the request, and again once the server has accepted it with `status`.
+fn emit_started(app_state: &Arc<AppState>, meta: &WebSocketCaptureMeta, status: Option<u16>) {
     app_state.emit_request_event_owned(CapturedRequestEvent {
         id: meta.request_id.clone(),
         event_type: RequestEventType::Started,
@@ -632,6 +679,8 @@ fn emit_started(app_state: &Arc<AppState>, meta: &WebSocketCaptureMeta) {
             host: meta.host.clone(),
             path: meta.path.clone(),
             request_headers: Some(meta.request_headers.clone()),
+            response_status: status,
+            response_headers: status.map(|_| meta.response_headers.clone()),
             matched_rules: meta.matched_rules.clone(),
             protocol: "websocket".to_string(),
             request_size: 0,
@@ -642,7 +691,44 @@ fn emit_started(app_state: &Arc<AppState>, meta: &WebSocketCaptureMeta) {
     });
 }
 
-fn emit_error(app_state: &Arc<AppState>, meta: &WebSocketCaptureMeta, error: &str, duration: u64) {
+/// Report a handshake that was answered with a regular response.
+pub(crate) fn emit_rejected(
+    app_state: &Arc<AppState>,
+    meta: &WebSocketCaptureMeta,
+    status: u16,
+    response_headers: HashMap<String, String>,
+    body: &Bytes,
+    duration_ms: u64,
+) {
+    app_state
+        .body_storage
+        .store_response_body_sync(&meta.request_id, CapturedBody::new(body.clone(), false));
+    app_state.emit_request_event_owned(CapturedRequestEvent {
+        id: meta.request_id.clone(),
+        event_type: RequestEventType::Completed,
+        data: CapturedRequestData {
+            id: meta.request_id.clone(),
+            timestamp: meta.timestamp,
+            method: meta.method.clone(),
+            url: meta.url.clone(),
+            host: meta.host.clone(),
+            path: meta.path.clone(),
+            request_headers: Some(meta.request_headers.clone()),
+            response_status: Some(status),
+            response_headers: Some(response_headers),
+            duration_ms: Some(duration_ms),
+            matched_rules: meta.matched_rules.clone(),
+            protocol: "websocket".to_string(),
+            response_size: Some(body.len() as u64),
+            tls_version: meta.tls_version.clone(),
+            remote_addr: meta.remote_addr.clone(),
+            ..Default::default()
+        },
+    });
+    app_state.persist_body(meta.request_id.clone(), body.clone(), false);
+}
+
+pub(crate) fn emit_error(app_state: &Arc<AppState>, meta: &WebSocketCaptureMeta, error: &str, duration: u64) {
     app_state.emit_request_event_owned(CapturedRequestEvent {
         id: meta.request_id.clone(),
         event_type: RequestEventType::Error,

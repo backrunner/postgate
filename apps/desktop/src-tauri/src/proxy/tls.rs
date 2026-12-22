@@ -1,9 +1,11 @@
 use crate::cert::CertificateAuthority;
 use crate::error::{PostGateError, Result};
-use rustls::client::Resumption;
-use rustls::pki_types::ServerName;
+use crate::proxy::dns::is_loopback_host;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{Resumption, WebPkiServerVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ServerSessionMemoryCache;
-use rustls::ServerConfig;
+use rustls::{DigitallySignedStruct, ServerConfig, SignatureScheme};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsAcceptor as TokioTlsAcceptor;
@@ -18,25 +20,44 @@ pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     )
 }
 
-/// Shared root certificate store for all upstream TLS connections.
-/// Built once from `webpki_roots::TLS_SERVER_ROOTS` instead of cloning ~140
-/// root certificates on every upstream handshake.
+/// Shared root certificate store for all upstream TLS connections, built once:
+/// the bundled Mozilla roots plus everything the operating system trusts
+/// (company CAs, `mkcert`, …).
 pub fn shared_root_store() -> Arc<rustls::RootCertStore> {
     static ROOTS: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
     Arc::clone(ROOTS.get_or_init(|| {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let native = rustls_native_certs::load_native_certs();
+        for error in &native.errors {
+            tracing::warn!("Could not read some system root certificates: {error}");
+        }
+        root_store.add_parsable_certificates(native.certs);
         Arc::new(root_store)
     }))
 }
 
 /// Build an upstream `rustls::ClientConfig` backed by `aws-lc-rs`, the shared
-/// WebPKI root store, and an enlarged 2048-entry TLS session resumption cache.
-pub fn build_upstream_tls_config(alpn: &[&[u8]]) -> Result<rustls::ClientConfig> {
+/// root store, and an enlarged 2048-entry TLS session resumption cache.
+///
+/// Servers on this machine may use self-signed certificates, because that is
+/// how local dev servers are run. `target_is_loopback` says that a `host://`
+/// rule sends connections here even though the server name doesn't show it.
+pub fn build_upstream_tls_config(
+    alpn: &[&[u8]],
+    target_is_loopback: bool,
+) -> Result<rustls::ClientConfig> {
+    let verifier = WebPkiServerVerifier::builder_with_provider(shared_root_store(), crypto_provider())
+        .build()
+        .map_err(|e| PostGateError::Certificate(format!("TLS verifier error: {}", e)))?;
     let mut config = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| PostGateError::Certificate(format!("TLS protocol error: {}", e)))?
-        .with_root_certificates(shared_root_store())
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(UpstreamCertVerifier {
+            inner: verifier,
+            target_is_loopback,
+        }))
         .with_no_client_auth();
 
     config.resumption = Resumption::in_memory_sessions(CLIENT_SESSION_CACHE_CAPACITY);
@@ -45,6 +66,66 @@ pub fn build_upstream_tls_config(alpn: &[&[u8]]) -> Result<rustls::ClientConfig>
     }
 
     Ok(config)
+}
+
+/// Regular certificate verification, except that servers on this machine are
+/// accepted with any certificate.
+#[derive(Debug)]
+struct UpstreamCertVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    target_is_loopback: bool,
+}
+
+impl ServerCertVerifier for UpstreamCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Err(error)
+                if self.target_is_loopback || is_loopback_host(&server_name.to_str()) =>
+            {
+                tracing::debug!(
+                    "Accepting certificate of local server {}: {error}",
+                    server_name.to_str()
+                );
+                Ok(ServerCertVerified::assertion())
+            }
+            result => result,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// TLS acceptor for MITM connections
@@ -160,36 +241,36 @@ impl TlsAcceptor {
     }
 }
 
-/// Create a cached TLS connector for connecting to upstream servers (HTTP/1.1, no ALPN).
+/// Cached TLS connector for upstream servers (HTTP/1.1, no ALPN).
 pub fn create_tls_connector() -> Result<tokio_rustls::TlsConnector> {
     static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
-    if let Some(existing) = CONNECTOR.get() {
-        return Ok(existing.clone());
-    }
-    let config = build_upstream_tls_config(&[])?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    Ok(CONNECTOR.get_or_init(|| connector).clone())
+    cached_connector(&CONNECTOR, &[], false)
 }
 
-/// Create a TLS connector that advertises the given ALPN protocols to the
-/// upstream server. Common ALPN sets (`&[]` and `&[b"http/1.1"]`) are cached
-/// globally so TLS session tickets and the WebPKI root store are reused.
-pub fn create_tls_connector_with_alpn(alpn: &[&[u8]]) -> Result<tokio_rustls::TlsConnector> {
-    if alpn.is_empty() {
-        return create_tls_connector();
-    }
-    if alpn == [b"http/1.1".as_slice()] {
-        static H1_CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
-        if let Some(existing) = H1_CONNECTOR.get() {
-            return Ok(existing.clone());
-        }
-        let config = build_upstream_tls_config(alpn)?;
-        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-        return Ok(H1_CONNECTOR.get_or_init(|| connector).clone());
-    }
+/// Cached TLS connector advertising `http/1.1`, used where the connection is
+/// opened by hand (WebSockets and chained proxies).
+pub fn create_h1_tls_connector(target_is_loopback: bool) -> Result<tokio_rustls::TlsConnector> {
+    static CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
+    static LOOPBACK_CONNECTOR: OnceLock<tokio_rustls::TlsConnector> = OnceLock::new();
+    let cell = if target_is_loopback {
+        &LOOPBACK_CONNECTOR
+    } else {
+        &CONNECTOR
+    };
+    cached_connector(cell, &[b"http/1.1"], target_is_loopback)
+}
 
-    let config = build_upstream_tls_config(alpn)?;
-    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+fn cached_connector(
+    cell: &OnceLock<tokio_rustls::TlsConnector>,
+    alpn: &[&[u8]],
+    target_is_loopback: bool,
+) -> Result<tokio_rustls::TlsConnector> {
+    if let Some(existing) = cell.get() {
+        return Ok(existing.clone());
+    }
+    let config = build_upstream_tls_config(alpn, target_is_loopback)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    Ok(cell.get_or_init(|| connector).clone())
 }
 
 /// Parse a host string (including bracketed IPv6 `[::1]`) into a ServerName

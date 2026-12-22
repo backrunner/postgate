@@ -194,7 +194,7 @@ pub fn html_error_headers(body_len: usize) -> HashMap<String, String> {
     ])
 }
 
-fn escape_html(input: &str) -> String {
+pub(crate) fn escape_html(input: &str) -> String {
     let mut escaped = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {

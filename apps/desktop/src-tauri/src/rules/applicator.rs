@@ -4,12 +4,21 @@
 //! requests and responses, supporting the full whistle-compatible action set.
 
 use super::engine::MatchedRule;
-use super::types::{
-    BodyContent, CookieOptions, HeaderModifications, RuleAction, UrlParamModifications,
+use super::parser::{
+    is_regex_replacement, parse_replace_pairs, parse_response_cookies, parse_simple_cookies,
+    parse_url_param_modifications, strip_whistle_inline_parens, whole_value_ref,
 };
+use super::precedence::{effective_actions, is_url_mapping};
+use super::types::{
+    pattern_captures, BodyContent, CookieOptions, HeaderModifications, RuleAction,
+    UrlParamModifications,
+};
+use crate::proxy::forward::ForwardTarget;
 use crate::values::{resolve_str, RequestCtx};
 use bytes::Bytes;
 use dashmap::DashMap;
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
@@ -60,7 +69,7 @@ pub fn remote_resource_urls_for_request(matched_rules: &[MatchedRule]) -> Vec<St
         }
         for action in &matched.rule.actions {
             match action {
-                RuleAction::File { path } => {
+                RuleAction::File { path } | RuleAction::Mock { path } => {
                     collect_remote_resource_url_from_path(path, &matched.remaining_path, &mut urls);
                 }
                 RuleAction::RequestBody { content } => {
@@ -227,10 +236,209 @@ fn resolve_bytes(arg: &str, inline: &HashMap<String, String>, res: &ResolveCtx<'
 
 fn normalize_operation_value(arg: &str) -> &str {
     let trimmed = arg.trim();
-    trimmed
-        .strip_prefix('(')
-        .and_then(|inner| inner.strip_suffix(')'))
-        .unwrap_or(arg)
+    let inner = strip_whistle_inline_parens(trimmed);
+    if inner.len() == trimmed.len() {
+        arg
+    } else {
+        inner
+    }
+}
+
+/// Expands operator values for one matched rule: `(literal)`, `{name}`,
+/// `` `template ${vars}` `` and `$1`-style captures of the rule's pattern.
+struct Values<'a> {
+    matched: &'a MatchedRule,
+    url: &'a str,
+    res: &'a ResolveCtx<'a>,
+    captures: OnceCell<Vec<String>>,
+}
+
+impl<'a> Values<'a> {
+    fn new(matched: &'a MatchedRule, url: &'a str, res: &'a ResolveCtx<'a>) -> Self {
+        Self {
+            matched,
+            url,
+            res,
+            captures: OnceCell::new(),
+        }
+    }
+
+    /// A short value such as a host, URL, header value or file name.
+    fn text(&self, value: &str) -> String {
+        let value = self.substitute_captures(normalize_operation_value(value).trim());
+        resolve_ref(&value, &self.matched.inline_values, self.res)
+            .trim()
+            .to_string()
+    }
+
+    /// Body-like content. Besides inline text and references this can be the
+    /// absolute path of a local file.
+    fn content(&self, value: &str) -> Bytes {
+        let trimmed = value.trim();
+        let is_literal = strip_whistle_inline_parens(trimmed).len() != trimmed.len();
+        if !is_literal && (trimmed.starts_with('/') || trimmed.starts_with("~/")) {
+            let path = expand_home(std::path::Path::new(trimmed));
+            if path.is_file() {
+                if let Some(bytes) = read_cached_local_file(&path) {
+                    return bytes;
+                }
+            }
+        }
+        resolve_bytes(
+            normalize_operation_value(value),
+            &self.matched.inline_values,
+            self.res,
+        )
+    }
+
+    fn content_text(&self, value: &str) -> String {
+        String::from_utf8_lossy(&self.content(value)).into_owned()
+    }
+
+    fn body(&self, content: &BodyContent) -> Option<Bytes> {
+        resolve_body_content(
+            content,
+            &self.matched.remaining_path,
+            &self.matched.inline_values,
+            self.res,
+        )
+    }
+
+    fn path(&self, path: &std::path::Path) -> PathBuf {
+        let raw = path.to_string_lossy();
+        match self.substitute_captures(&raw) {
+            Cow::Borrowed(_) => path.to_path_buf(),
+            Cow::Owned(path) => path.into(),
+        }
+    }
+
+    /// Replacement pairs, looking up `{name}` when the whole list is a value.
+    fn replacements(&self, pattern: &str, replacement: &str) -> Vec<(String, String)> {
+        if replacement.is_empty() {
+            if let Some(name) = whole_value_ref(pattern) {
+                let text = resolve_ref(&name, &self.matched.inline_values, self.res);
+                if text != name {
+                    return parse_replace_pairs(text.trim()).unwrap_or_default();
+                }
+            }
+        }
+        vec![(
+            pattern.to_string(),
+            resolve_ref(replacement, &self.matched.inline_values, self.res),
+        )]
+    }
+
+    fn replace(&self, body: &mut Option<Bytes>, pattern: &str, replacement: &str) {
+        for (pattern, replacement) in self.replacements(pattern, replacement) {
+            let regex = is_regex_replacement(&pattern);
+            apply_body_replace(body, &pattern, &replacement, regex);
+        }
+    }
+
+    fn substitute_captures<'v>(&self, value: &'v str) -> Cow<'v, str> {
+        let refers_to_capture = value
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'$' && w[1].is_ascii_digit());
+        if !refers_to_capture {
+            return Cow::Borrowed(value);
+        }
+        let captures = self
+            .captures
+            .get_or_init(|| pattern_captures(&self.matched.rule.pattern, self.url));
+        if captures.is_empty() {
+            return Cow::Borrowed(value);
+        }
+        let mut out = String::with_capacity(value.len());
+        let mut chars = value.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match (ch, chars.peek().and_then(|c| c.to_digit(10))) {
+                ('$', Some(index)) => {
+                    chars.next();
+                    out.push_str(captures.get(index as usize).map_or("", String::as_str));
+                }
+                _ => out.push(ch),
+            }
+        }
+        Cow::Owned(out)
+    }
+}
+
+/// Expand the MIME shorthands Whistle accepts for `reqType://` / `resType://`
+/// (`json`, `form`, `txt`, `html`, …), keeping an existing charset.
+fn expand_content_type(value: &str, current: Option<&str>) -> String {
+    let (kind, params) = match value.split_once(';') {
+        Some((kind, params)) => (kind.trim(), Some(params.trim())),
+        None => (value.trim(), None),
+    };
+    let mime = if kind.contains('/') {
+        kind.to_string()
+    } else {
+        match kind.to_ascii_lowercase().as_str() {
+            "form" | "urlencoded" => "application/x-www-form-urlencoded".to_string(),
+            "multipart" | "upload" => "multipart/form-data".to_string(),
+            "text" => "text/plain".to_string(),
+            "js" | "javascript" => "application/javascript".to_string(),
+            ext => mime_guess::from_ext(ext)
+                .first()
+                .map(|mime| mime.to_string())
+                .unwrap_or_else(|| kind.to_string()),
+        }
+    };
+    match params {
+        Some(params) => format!("{mime}; {params}"),
+        None => match current.and_then(charset_param) {
+            Some(charset) => format!("{mime}; {charset}"),
+            None => mime,
+        },
+    }
+}
+
+fn charset_param(content_type: &str) -> Option<&str> {
+    content_type.split(';').skip(1).map(str::trim).find(|param| {
+        param
+            .get(..8)
+            .is_some_and(|name| name.eq_ignore_ascii_case("charset="))
+    })
+}
+
+/// Set the charset of a content type, replacing the one it already has.
+fn with_charset(content_type: &str, charset: &str) -> String {
+    let mut out = String::new();
+    for (index, part) in content_type.split(';').map(str::trim).enumerate() {
+        let is_charset = part
+            .get(..8)
+            .is_some_and(|name| name.eq_ignore_ascii_case("charset="));
+        if index > 0 && (is_charset || part.is_empty()) {
+            continue;
+        }
+        if index > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(part);
+    }
+    out.push_str("; charset=");
+    out.push_str(charset);
+    out
+}
+
+/// Everything after the authority of an absolute URL.
+fn path_and_query(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.find(['/', '?']).map_or("/", |idx| &rest[idx..])
+}
+
+/// `(scheme, port)` used to evaluate rule filters.
+fn scheme_and_port(url: &str) -> (&str, u16) {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return ("http", 80);
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let port = authority
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse().ok())
+        .unwrap_or(if matches!(scheme, "https" | "wss") { 443 } else { 80 });
+    (scheme, port)
 }
 
 fn effective_content_type<'a>(
@@ -281,6 +489,8 @@ pub struct RequestModification {
     pub delay_ms: Option<u64>,
     /// Request speed limit in kbps
     pub speed_kbps: Option<u64>,
+    /// `Host` header set by a `reqHeaders://` rule.
+    pub host_header: Option<String>,
     /// Target host override (full URL like http://127.0.0.1:3000/browser)
     pub target_host: Option<String>,
     /// Remaining path to append to target (whistle compatible)
@@ -306,6 +516,9 @@ pub struct RequestModification {
     pub upstream_proxy: Option<UpstreamProxy>,
     /// Files that should receive the final request body.
     pub write_files: Vec<BodyWriteTarget>,
+    /// Whether the original method can carry a body; body rules are skipped
+    /// for the others.
+    pub(crate) accepts_body: bool,
 }
 
 /// An upstream proxy configuration derived from `proxy://` / `socks://`
@@ -423,101 +636,102 @@ pub fn rules_require_response_body_for_response(
         return false;
     }
 
-    let mut parsed_url: Option<Url> = None;
+    let actions = effective_actions(matched_rules, |rule| {
+        matches_response_filters(
+            rule,
+            url,
+            method,
+            request_headers,
+            response_headers,
+            status_code,
+            content_type,
+        )
+    });
     let mut effective_ct: Option<String> = content_type.map(str::to_string);
 
-    for matched in matched_rules {
-        let rule = &matched.rule;
-        if !rule.enabled {
-            continue;
-        }
-
-        if let Some(filters) = &rule.filters {
-            let parsed = parsed_url.get_or_insert_with(|| Url::parse(url).unwrap_or_else(|_| {
-                Url::parse("http://localhost/").expect("static fallback url")
-            }));
-            let protocol = parsed.scheme();
-            let port = parsed
-                .port()
-                .unwrap_or(if matches!(protocol, "https" | "wss") { 443 } else { 80 });
-            if !filters.matches_response(
-                method,
-                protocol,
-                port,
-                request_headers,
-                response_headers,
-                url,
-                status_code,
-                effective_ct.as_deref(),
-            ) {
-                continue;
+    for (_, action) in actions {
+        let ct = effective_ct.as_deref();
+        match action {
+            RuleAction::ResponseType { content_type: ty } => {
+                // A `{name}` can't be resolved here; buffer to be safe.
+                if ty.contains('{') {
+                    return true;
+                }
+                effective_ct = Some(expand_content_type(ty, ct));
             }
-        }
-
-        for action in &rule.actions {
-            match action {
-                RuleAction::ResponseType { content_type: ct } => {
-                    effective_ct = Some(ct.clone());
-                }
-                RuleAction::ResponseHeaders { modifications } => {
-                    for (k, v) in &modifications.set {
-                        if k.eq_ignore_ascii_case("content-type") {
-                            effective_ct = Some(v.clone());
-                        }
+            RuleAction::ResponseHeaders { modifications } => {
+                for (k, v) in &modifications.set {
+                    if k.eq_ignore_ascii_case("content-type") {
+                        effective_ct = Some(v.clone());
                     }
                 }
-                RuleAction::Debug { .. }
-                | RuleAction::HtmlBody { .. }
-                | RuleAction::HtmlAppend { .. }
-                | RuleAction::HtmlPrepend { .. }
-                | RuleAction::HtmlReplace { .. } => {
-                    if is_html(effective_ct.as_deref()) {
-                        return true;
-                    }
-                }
-                RuleAction::JsBody { .. }
-                | RuleAction::JsAppend { .. }
-                | RuleAction::JsPrepend { .. } => {
-                    let ct = effective_ct.as_deref();
-                    if is_html(ct) || is_js(ct) {
-                        return true;
-                    }
-                }
-                RuleAction::JsReplace { .. } => {
-                    if is_js(effective_ct.as_deref()) {
-                        return true;
-                    }
-                }
-                RuleAction::CssBody { .. }
-                | RuleAction::CssAppend { .. }
-                | RuleAction::CssPrepend { .. } => {
-                    let ct = effective_ct.as_deref();
-                    if is_html(ct) || is_css(ct) {
-                        return true;
-                    }
-                }
-                RuleAction::CssReplace { .. } => {
-                    if is_css(effective_ct.as_deref()) {
-                        return true;
-                    }
-                }
-                RuleAction::ResponseBody { .. }
-                | RuleAction::ResponseMerge { .. }
-                | RuleAction::JsonBody { .. }
-                | RuleAction::ResponseReplace { .. }
-                | RuleAction::ResponsePrepend { .. }
-                | RuleAction::ResponseAppend { .. }
-                | RuleAction::Echo
-                | RuleAction::Mock { .. }
-                | RuleAction::ResponseWrite { .. }
-                | RuleAction::Plugin { .. } => return true,
-                RuleAction::Speed { response_kbps, .. } if response_kbps.is_some() => return true,
-                _ => {}
             }
+            RuleAction::Debug { .. }
+            | RuleAction::HtmlBody { .. }
+            | RuleAction::HtmlAppend { .. }
+            | RuleAction::HtmlPrepend { .. }
+            | RuleAction::HtmlReplace { .. }
+                if is_html(ct) =>
+            {
+                return true;
+            }
+            RuleAction::JsBody { .. }
+            | RuleAction::JsAppend { .. }
+            | RuleAction::JsPrepend { .. }
+                if is_html(ct) || is_js(ct) =>
+            {
+                return true;
+            }
+            RuleAction::JsReplace { .. } if is_js(ct) => return true,
+            RuleAction::CssBody { .. }
+            | RuleAction::CssAppend { .. }
+            | RuleAction::CssPrepend { .. }
+                if is_html(ct) || is_css(ct) =>
+            {
+                return true;
+            }
+            RuleAction::CssReplace { .. } if is_css(ct) => return true,
+            RuleAction::ResponseBody { .. }
+            | RuleAction::ResponseMerge { .. }
+            | RuleAction::JsonBody { .. }
+            | RuleAction::ResponseReplace { .. }
+            | RuleAction::ResponsePrepend { .. }
+            | RuleAction::ResponseAppend { .. }
+            | RuleAction::Echo
+            | RuleAction::Mock { .. }
+            | RuleAction::ResponseWrite { .. }
+            | RuleAction::Plugin { .. } => return true,
+            RuleAction::Speed { response_kbps, .. } if response_kbps.is_some() => return true,
+            _ => {}
         }
     }
 
     false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matches_response_filters(
+    matched: &MatchedRule,
+    url: &str,
+    method: &str,
+    request_headers: &HashMap<String, String>,
+    response_headers: &HashMap<String, String>,
+    status_code: u16,
+    content_type: Option<&str>,
+) -> bool {
+    matched.rule.filters.as_ref().is_none_or(|filters| {
+        let (protocol, port) = scheme_and_port(url);
+        filters.matches_response(
+            method,
+            protocol,
+            port,
+            request_headers,
+            response_headers,
+            url,
+            status_code,
+            content_type,
+        )
+    })
 }
 
 /// Returns true if any matched rule has a response-stage action (headers,
@@ -525,52 +739,9 @@ pub fn rules_require_response_body_for_response(
 /// (e.g. pure `host://` or `reqHeaders://` forwarding rules), the streaming
 /// response path can forward the upstream `HeaderMap` with zero cloning.
 pub fn rules_have_response_actions(matched_rules: &[MatchedRule]) -> bool {
-    for matched in matched_rules {
-        if !matched.rule.enabled {
-            continue;
-        }
-        for action in &matched.rule.actions {
-            match action {
-                RuleAction::ResponseHeaders { .. }
-                | RuleAction::ResponseBody { .. }
-                | RuleAction::ResponseMerge { .. }
-                | RuleAction::ResponseReplace { .. }
-                | RuleAction::ResponseCookies { .. }
-                | RuleAction::ResponseType { .. }
-                | RuleAction::ResponseCharset { .. }
-                | RuleAction::Attachment { .. }
-                | RuleAction::Cache { .. }
-                | RuleAction::ResponseCors { .. }
-                | RuleAction::StatusCode { .. }
-                | RuleAction::HtmlBody { .. }
-                | RuleAction::JsBody { .. }
-                | RuleAction::CssBody { .. }
-                | RuleAction::HtmlAppend { .. }
-                | RuleAction::HtmlPrepend { .. }
-                | RuleAction::JsAppend { .. }
-                | RuleAction::JsPrepend { .. }
-                | RuleAction::CssAppend { .. }
-                | RuleAction::CssPrepend { .. }
-                | RuleAction::ResponsePrepend { .. }
-                | RuleAction::ResponseAppend { .. }
-                | RuleAction::ResponseWrite { .. }
-                | RuleAction::Debug { .. }
-                | RuleAction::JsonBody { .. }
-                | RuleAction::DeleteHeaders { .. }
-                | RuleAction::Echo
-                | RuleAction::Mock { .. }
-                | RuleAction::HtmlReplace { .. }
-                | RuleAction::JsReplace { .. }
-                | RuleAction::CssReplace { .. }
-                | RuleAction::Plugin { .. }
-                | RuleAction::Log { .. } => return true,
-                RuleAction::Delay { response_ms, .. } if response_ms.is_some() => return true,
-                RuleAction::Speed { response_kbps, .. } if response_kbps.is_some() => return true,
-                _ => {}
-            }
-        }
-    }
-    false
+    matched_rules.iter().any(|matched| {
+        matched.rule.enabled && matched.rule.actions.iter().any(RuleAction::is_response_action)
+    })
 }
 
 /// Fast check: could any matched rule reference `{value}` or `` `{template}` ``
@@ -670,6 +841,7 @@ pub fn rules_may_short_circuit_request(matched_rules: &[MatchedRule]) -> bool {
                 matches!(
                     action,
                     RuleAction::File { .. }
+                        | RuleAction::Mock { .. }
                         | RuleAction::Redirect { .. }
                         | RuleAction::StatusCode { .. }
                 )
@@ -774,62 +946,46 @@ pub fn apply_request_rules_with_values(
     let mut modification = RequestModification {
         headers: headers.clone(),
         body: body.cloned(),
+        accepts_body: has_request_body(method),
         ..Default::default()
     };
 
-    // Parse URL lazily only when a matched rule has filters or URL param modifications
-    let needs_url_parse = matched_rules.iter().any(|m| {
-        m.rule.enabled
-            && (m.rule.filters.is_some()
-                || m.rule.actions.iter().any(|a| {
-                    matches!(
-                        a,
-                        RuleAction::UrlParams { .. }
-                            | RuleAction::PathReplace { .. }
-                            | RuleAction::Redirect { .. }
-                    )
-                }))
-    });
-    let parsed_url = if needs_url_parse {
-        Url::parse(url).ok()
-    } else {
-        None
-    };
-
-    for matched in matched_rules {
-        let rule = &matched.rule;
-        if !rule.enabled {
-            continue;
-        }
-        let inline = matched.inline_values.as_ref();
-
-        // Check filters if present
-        if let Some(filters) = &rule.filters {
-            if (!filters.status_codes.is_empty() || !filters.res_content_types.is_empty())
-                && rule.actions.iter().any(RuleAction::is_response_action)
+    let actions = effective_actions(matched_rules, |matched| {
+        matched.rule.filters.as_ref().is_none_or(|filters| {
+            // A rule filtered by response data applies once the response is known.
+            if filters.depends_on_response()
+                && matched.rule.actions.iter().any(RuleAction::is_response_action)
             {
-                continue;
+                return false;
             }
-            let protocol = parsed_url.as_ref().map(|u| u.scheme()).unwrap_or("http");
-            let port = parsed_url
-                .as_ref()
-                .and_then(|u| u.port())
-                .unwrap_or(if matches!(protocol, "https" | "wss") { 443 } else { 80 });
+            let (protocol, port) = scheme_and_port(url);
+            filters.matches(method, protocol, port, headers, url)
+        })
+    });
 
-            if !filters.matches(method, protocol, port, headers, url) {
-                continue;
-            }
-        }
-
-        for action in &rule.actions {
+    {
+        for (matched, action) in actions {
+            let inline = matched.inline_values.as_ref();
+            let values = Values::new(matched, url, res);
             match action {
                 RuleAction::Host { target } => {
-                    modification.target_host = Some(target.clone());
-                    // Store the remaining path for whistle-compatible forwarding
-                    modification.remaining_path = Some(matched.remaining_path.clone());
+                    let target = values.text(target);
+                    if is_url_mapping(&target) {
+                        // The part of the URL the pattern didn't cover is
+                        // appended to the new base URL.
+                        modification.remaining_path = Some(matched.remaining_path.clone());
+                        modification.target_host = Some(target);
+                    } else if modification.target_host.is_none() {
+                        // Only the server changes, the request URL stays intact.
+                        modification.remaining_path = Some(path_and_query(url).to_string());
+                        modification.target_host = Some(target);
+                    }
                 }
 
                 RuleAction::RequestHeaders { modifications } => {
+                    // Take the client's `Host` out so that a rule setting the
+                    // very same value is still recognized.
+                    let client_host = modification.headers.remove("host");
                     apply_header_modifications_with_values(
                         &mut modification.headers,
                         &mut modification.headers_to_remove,
@@ -837,36 +993,86 @@ pub fn apply_request_rules_with_values(
                         inline,
                         res,
                     );
-                }
-
-                RuleAction::RequestBody { content } => {
-                    modification.body = Some(resolve_body_content(
-                        content,
-                        &matched.remaining_path,
-                        inline,
-                        res,
-                    ));
-                }
-
-                RuleAction::UrlParams { modifications } => {
-                    if let Some(ref url) = parsed_url {
-                        modification.query_params =
-                            Some(apply_url_param_modifications(url, modifications));
+                    match modification.headers.get("host") {
+                        Some(host) => modification.host_header = Some(host.clone()),
+                        None => {
+                            if let Some(host) = client_host {
+                                modification.headers.insert("host".to_string(), host);
+                            }
+                        }
                     }
                 }
 
-                RuleAction::RequestMerge { content } => {
-                    let limit = merge_body_limit(matched_rules, feature::REQ_MERGE_BIG_DATA);
-                    let current = modification.body.as_ref().cloned().unwrap_or_default();
-                    if current.len() <= limit {
-                        let merge =
-                            resolve_body_content(content, &matched.remaining_path, inline, res);
-                        let content_type =
-                            modification.headers.get("content-type").map(String::as_str);
-                        if let Some(merged) = merge_structured_body(&current, &merge, content_type)
-                        {
-                            modification.body = Some(merged);
+                RuleAction::RequestBody { content } if can_have_body(&modification) => {
+                    if let Some(body) = values.body(content) {
+                        modification.body = Some(body);
+                    }
+                }
+
+                RuleAction::UrlParams { modifications } => {
+                    let (_, query) = target_path_and_query(&modification, url);
+                    let mut query = query;
+                    for name in &modifications.value_refs {
+                        let text = resolve_ref(name, inline, res);
+                        if let Ok(parsed) = parse_url_param_modifications(text.trim()) {
+                            query = apply_url_param_modifications(&query, &parsed);
                         }
+                    }
+                    let resolved = UrlParamModifications {
+                        set: modifications
+                            .set
+                            .iter()
+                            .map(|(k, v)| (k.clone(), values.text(v)))
+                            .collect(),
+                        append: modifications
+                            .append
+                            .iter()
+                            .map(|(k, v)| (k.clone(), values.text(v)))
+                            .collect(),
+                        ..modifications.clone()
+                    };
+                    modification.query_params =
+                        Some(apply_url_param_modifications(&query, &resolved));
+                }
+
+                RuleAction::RequestMerge { content } => {
+                    let Some(merge) = values.body(content) else {
+                        continue;
+                    };
+                    let content_type = modification.headers.get("content-type").cloned();
+                    let current = modification.body.clone().unwrap_or_default();
+                    let has_mergeable_body = can_have_body(&modification)
+                        && match content_type.as_deref().map(str::to_ascii_lowercase) {
+                            Some(ct) => ct.contains("json") || ct.contains("x-www-form-urlencoded"),
+                            None => !current.is_empty(),
+                        };
+                    if has_mergeable_body {
+                        let limit = merge_body_limit(matched_rules, feature::REQ_MERGE_BIG_DATA);
+                        if current.len() <= limit {
+                            if let Some(merged) =
+                                merge_structured_body(&current, &merge, content_type.as_deref())
+                            {
+                                modification.body = Some(merged);
+                            }
+                        }
+                    } else if let Some(serde_json::Value::Object(fields)) =
+                        parse_merge_value(&merge)
+                    {
+                        // Without a JSON or form body the parameters belong in
+                        // the query string.
+                        let (_, query) = target_path_and_query(&modification, url);
+                        let params = UrlParamModifications {
+                            set: fields
+                                .into_iter()
+                                .map(|(key, value)| match value {
+                                    serde_json::Value::String(value) => (key, value),
+                                    other => (key, other.to_string()),
+                                })
+                                .collect(),
+                            ..Default::default()
+                        };
+                        modification.query_params =
+                            Some(apply_url_param_modifications(&query, &params));
                     }
                 }
 
@@ -874,35 +1080,35 @@ pub fn apply_request_rules_with_values(
                     pattern,
                     replacement,
                 } => {
-                    if let Some(ref url) = parsed_url {
-                        let current_path = modification
-                            .path
-                            .as_deref()
-                            .unwrap_or_else(|| url.path());
-                        let new_path = if super::types::is_delimited_regex(pattern)
-                            || pattern.starts_with('^')
-                        {
-                            // Regex replacement (cached)
-                            if let Some(re) = super::types::cached_replace_regex(pattern) {
-                                re.replace_all(current_path, replacement.as_str()).to_string()
-                            } else {
-                                current_path.replace(pattern, replacement)
-                            }
-                        } else {
-                            current_path.replace(pattern, replacement)
-                        };
-                        modification.path = Some(new_path);
+                    let (path, query) = target_path_and_query(&modification, url);
+                    let before = if query.is_empty() {
+                        path.clone()
+                    } else {
+                        format!("{path}?{query}")
+                    };
+                    let mut after = Some(Bytes::from(before.clone()));
+                    values.replace(&mut after, pattern, replacement);
+                    let after = String::from_utf8_lossy(&after.unwrap_or_default()).into_owned();
+                    if after != before {
+                        let (new_path, new_query) = after.split_once('?').unwrap_or((&after, ""));
+                        modification.path = Some(new_path.to_string());
+                        if new_query != query {
+                            modification.query_params = Some(new_query.to_string());
+                        }
                     }
                 }
 
                 RuleAction::Method { method: new_method } => {
-                    modification.method = Some(new_method.clone());
+                    let new_method = values.text(new_method).to_uppercase();
+                    if !new_method.is_empty() {
+                        modification.method = Some(new_method);
+                    }
                 }
 
                 RuleAction::RequestType { content_type } => {
-                    modification
-                        .headers
-                        .insert("content-type".to_string(), content_type.clone());
+                    let current = modification.headers.get("content-type").map(String::as_str);
+                    let value = expand_content_type(&values.text(content_type), current);
+                    modification.headers.insert("content-type".to_string(), value);
                 }
 
                 RuleAction::RequestCharset { charset } => {
@@ -910,25 +1116,29 @@ pub fn apply_request_rules_with_values(
                         .headers
                         .entry("content-type".to_string())
                         .or_insert_with(|| "text/plain".to_string());
-                    if !value.to_lowercase().contains("charset=") {
-                        value.push_str(&format!("; charset={}", charset));
-                    }
+                    *value = with_charset(value, &values.text(charset));
                 }
 
                 RuleAction::UserAgent { value } => {
                     modification
                         .headers
-                        .insert("user-agent".to_string(), value.clone());
+                        .insert("user-agent".to_string(), values.text(value));
                 }
 
                 RuleAction::Referer { value } => {
                     modification
                         .headers
-                        .insert("referer".to_string(), value.clone());
+                        .insert("referer".to_string(), values.text(value));
                 }
 
                 RuleAction::Auth { username, password } => {
-                    let credentials = format!("{}:{}", username, password);
+                    let username = values.text(username);
+                    // `auth://{credentials}` holds both parts in one value.
+                    let credentials = if password.is_empty() && username.contains(':') {
+                        username
+                    } else {
+                        format!("{}:{}", username, values.text(password))
+                    };
                     let encoded = base64::Engine::encode(
                         &base64::engine::general_purpose::STANDARD,
                         credentials.as_bytes(),
@@ -938,47 +1148,35 @@ pub fn apply_request_rules_with_values(
                         .insert("authorization".to_string(), format!("Basic {}", encoded));
                 }
 
-                RuleAction::RequestCookies { cookies } => {
-                    let cookie_str: String = cookies
+                RuleAction::RequestCookies { cookies, value_ref } => {
+                    let mut wanted: Vec<(String, String)> = cookies
                         .iter()
-                        .map(|(k, v)| format!("{}={}", k, v))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-
-                    if let Some(existing) = modification.headers.get_mut("cookie") {
-                        existing.push_str("; ");
-                        existing.push_str(&cookie_str);
-                    } else {
-                        modification
-                            .headers
-                            .insert("cookie".to_string(), cookie_str);
+                        .map(|(name, value)| (name.clone(), values.text(value)))
+                        .collect();
+                    if let Some(name) = value_ref {
+                        let text = resolve_ref(name, inline, res);
+                        wanted.extend(parse_simple_cookies(&text).unwrap_or_default());
+                    }
+                    wanted.sort_unstable();
+                    let existing = modification.headers.get("cookie").map(String::as_str);
+                    let merged = merge_request_cookies(existing.unwrap_or(""), &wanted);
+                    if !merged.is_empty() {
+                        modification.headers.insert("cookie".to_string(), merged);
                     }
                 }
 
                 RuleAction::ForwardedFor { value } => {
                     modification
                         .headers
-                        .insert("x-forwarded-for".to_string(), value.clone());
+                        .insert("x-forwarded-for".to_string(), values.text(value));
                 }
 
                 RuleAction::RequestReplace {
                     pattern,
                     replacement,
-                    regex,
-                } => {
-                    if let Some(ref body) = modification.body {
-                        let body_str = String::from_utf8_lossy(body);
-                        let new_body = if *regex {
-                            if let Some(re) = super::types::cached_replace_regex(pattern) {
-                                re.replace_all(&body_str, replacement.as_str()).to_string()
-                            } else {
-                                body_str.replace(pattern, replacement)
-                            }
-                        } else {
-                            body_str.replace(pattern, replacement)
-                        };
-                        modification.body = Some(Bytes::from(new_body));
-                    }
+                    ..
+                } if can_have_body(&modification) => {
+                    values.replace(&mut modification.body, pattern, replacement);
                 }
 
                 RuleAction::RequestCors {
@@ -1006,7 +1204,7 @@ pub fn apply_request_rules_with_values(
 
                 RuleAction::Redirect { url, status } => {
                     let mut headers = HashMap::new();
-                    headers.insert("location".to_string(), url.clone());
+                    headers.insert("location".to_string(), values.text(url));
                     modification.short_circuit = Some(ShortCircuitResponse {
                         status: *status,
                         headers,
@@ -1014,19 +1212,31 @@ pub fn apply_request_rules_with_values(
                     });
                 }
 
-                RuleAction::File { path } => {
-                    // The action argument may be a `{name}` value, inline
-                    // `(content)`, a file, or a directory that appends the
-                    // matched path remainder.
-                    let (body, content_type) =
-                        resolve_file_content(path, &matched.remaining_path, inline, res);
-
-                    let mut headers = HashMap::new();
-                    headers.insert("content-type".to_string(), content_type);
-                    modification.short_circuit = Some(ShortCircuitResponse {
-                        status: 200,
-                        headers,
-                        body,
+                // The argument may be a `{name}` value, inline `(content)`, a
+                // file, or a directory that appends the matched path remainder.
+                RuleAction::File { path } | RuleAction::Mock { path } => {
+                    let path = values.path(path);
+                    let file = resolve_file_content(&path, &matched.remaining_path, inline, res);
+                    modification.short_circuit = Some(match file {
+                        Ok(file) => ShortCircuitResponse {
+                            status: 200,
+                            headers: HashMap::from([(
+                                "content-type".to_string(),
+                                file.content_type,
+                            )]),
+                            body: file.body,
+                        },
+                        Err(missing) => {
+                            tracing::warn!("{} (rule: {})", missing.message, matched.rule.raw_line);
+                            ShortCircuitResponse {
+                                status: missing.status,
+                                headers: HashMap::from([(
+                                    "content-type".to_string(),
+                                    content_type_for_text(),
+                                )]),
+                                body: Bytes::from(missing.message),
+                            }
+                        }
                     });
                 }
 
@@ -1043,7 +1253,7 @@ pub fn apply_request_rules_with_values(
                 }
 
                 RuleAction::Debug { name } => {
-                    modification.debug_name = Some(name.clone());
+                    modification.debug_name = Some(values.text(name));
                 }
 
                 RuleAction::Ignore => {
@@ -1065,29 +1275,19 @@ pub fn apply_request_rules_with_values(
                     });
                 }
 
-                // `reqPrepend://` — prepend raw text to the request body.
-                RuleAction::RequestPrepend { content } => {
-                    let extra = resolve_bytes(content, inline, res);
-                    let current = modification.body.clone().unwrap_or_default();
-                    let mut combined = Vec::with_capacity(extra.len() + current.len());
-                    combined.extend_from_slice(&extra);
-                    combined.extend_from_slice(&current);
-                    modification.body = Some(Bytes::from(combined));
+                // `reqPrepend://` / `reqAppend://` — add raw text to the request body.
+                RuleAction::RequestPrepend { content } if can_have_body(&modification) => {
+                    let current = modification.body.take().unwrap_or_default();
+                    modification.body = Some(concat(&[&values.content(content), &current]));
                 }
-
-                // `reqAppend://` — append raw text to the request body.
-                RuleAction::RequestAppend { content } => {
-                    let extra = resolve_bytes(content, inline, res);
-                    let current = modification.body.clone().unwrap_or_default();
-                    let mut combined = Vec::with_capacity(extra.len() + current.len());
-                    combined.extend_from_slice(&current);
-                    combined.extend_from_slice(&extra);
-                    modification.body = Some(Bytes::from(combined));
+                RuleAction::RequestAppend { content } if can_have_body(&modification) => {
+                    let current = modification.body.take().unwrap_or_default();
+                    modification.body = Some(concat(&[&current, &values.content(content)]));
                 }
 
                 RuleAction::RequestWrite { path, raw } => {
                     modification.write_files.push(BodyWriteTarget {
-                        path: path.clone(),
+                        path: values.text(path),
                         raw: *raw,
                         remaining_path: matched.remaining_path.clone(),
                     });
@@ -1187,7 +1387,113 @@ pub fn apply_request_rules_with_values(
         }
     }
 
+    // A conditional request could be answered with `304 Not Modified`, leaving
+    // nothing to rewrite.
+    if rewrites_response_body(matched_rules, &modification.headers) {
+        for name in ["if-none-match", "if-modified-since"] {
+            if modification.headers.remove(name).is_some() {
+                modification.headers_to_remove.push(name.to_string());
+            }
+        }
+    }
+
     modification
+}
+
+/// Whether the request, as modified so far, can carry a body.
+fn can_have_body(modification: &RequestModification) -> bool {
+    modification
+        .method
+        .as_deref()
+        .map_or(modification.accepts_body, has_request_body)
+}
+
+fn concat(parts: &[&Bytes]) -> Bytes {
+    let mut out = Vec::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        out.extend_from_slice(part);
+    }
+    Bytes::from(out)
+}
+
+/// Path and query the request has after the modifications made so far.
+fn target_path_and_query(modification: &RequestModification, url: &str) -> (String, String) {
+    let mapped = modification
+        .target_host
+        .as_deref()
+        .filter(|target| is_url_mapping(target))
+        .and_then(|target| {
+            let remaining = modification.remaining_path.as_deref().unwrap_or("");
+            ForwardTarget::parse(target, remaining, scheme_and_port(url).0).ok()
+        })
+        .map(|target| target.build_url());
+    let current = path_and_query(mapped.as_deref().unwrap_or(url));
+    let current = current.split('#').next().unwrap_or(current);
+    let (path, query) = current.split_once('?').unwrap_or((current, ""));
+    (
+        modification.path.clone().unwrap_or_else(|| path.to_string()),
+        modification
+            .query_params
+            .clone()
+            .unwrap_or_else(|| query.to_string()),
+    )
+}
+
+/// Merge cookies into a `Cookie` header, replacing those of the same name.
+fn merge_request_cookies(existing: &str, wanted: &[(String, String)]) -> String {
+    let mut cookies: Vec<(&str, &str)> = existing
+        .split(';')
+        .map(str::trim)
+        .filter(|cookie| !cookie.is_empty())
+        .map(|cookie| cookie.split_once('=').unwrap_or((cookie, "")))
+        .collect();
+    for (name, value) in wanted {
+        match cookies.iter_mut().find(|(existing, _)| existing == name) {
+            Some(cookie) => cookie.1 = value,
+            None => cookies.push((name, value)),
+        }
+    }
+    cookies
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Whether any rule may rewrite the body upstream is going to send.
+fn rewrites_response_body(matched_rules: &[MatchedRule], headers: &HashMap<String, String>) -> bool {
+    // HTML-only actions don't concern scripts, images and the like.
+    let may_be_html = headers
+        .get("accept")
+        .is_none_or(|accept| accept.contains("text/html"));
+    matched_rules.iter().any(|matched| {
+        matched.rule.enabled
+            && matched.rule.actions.iter().any(|action| match action {
+                RuleAction::Debug { .. }
+                | RuleAction::HtmlBody { .. }
+                | RuleAction::HtmlAppend { .. }
+                | RuleAction::HtmlPrepend { .. }
+                | RuleAction::HtmlReplace { .. } => may_be_html,
+                RuleAction::ResponseBody { .. }
+                | RuleAction::ResponseMerge { .. }
+                | RuleAction::ResponseReplace { .. }
+                | RuleAction::ResponsePrepend { .. }
+                | RuleAction::ResponseAppend { .. }
+                | RuleAction::ResponseWrite { .. }
+                | RuleAction::JsonBody { .. }
+                | RuleAction::Echo
+                | RuleAction::JsBody { .. }
+                | RuleAction::JsAppend { .. }
+                | RuleAction::JsPrepend { .. }
+                | RuleAction::JsReplace { .. }
+                | RuleAction::CssBody { .. }
+                | RuleAction::CssAppend { .. }
+                | RuleAction::CssPrepend { .. }
+                | RuleAction::CssReplace { .. }
+                | RuleAction::Plugin { .. } => true,
+                _ => false,
+            })
+    })
 }
 
 /// Apply rules to a response and return modifications
@@ -1235,39 +1541,34 @@ pub fn apply_response_rules_with_values(
         ..Default::default()
     };
 
-    let parsed_url = Url::parse(url).ok();
+    // Templates may also refer to the response from here on
+    let response_ctx = res.ctx.map(|ctx| RequestCtx {
+        response: Some((status_code, response_headers)),
+        ..*ctx
+    });
+    let res = &ResolveCtx {
+        store: res.store,
+        ctx: response_ctx.as_ref(),
+        remote_resources: res.remote_resources,
+    };
+
     let can_modify_body = has_response_body(method, status_code);
+    let actions = effective_actions(matched_rules, |matched| {
+        matches_response_filters(
+            matched,
+            url,
+            method,
+            request_headers,
+            response_headers,
+            status_code,
+            content_type,
+        )
+    });
 
-    for matched in matched_rules {
-        let rule = &matched.rule;
-        if !rule.enabled {
-            continue;
-        }
-        let inline = matched.inline_values.as_ref();
-
-        // Check filters if present
-        if let Some(filters) = &rule.filters {
-            let protocol = parsed_url.as_ref().map(|u| u.scheme()).unwrap_or("http");
-            let port = parsed_url
-                .as_ref()
-                .and_then(|u| u.port())
-                .unwrap_or(if matches!(protocol, "https" | "wss") { 443 } else { 80 });
-
-            if !filters.matches_response(
-                method,
-                protocol,
-                port,
-                request_headers,
-                response_headers,
-                url,
-                status_code,
-                content_type,
-            ) {
-                continue;
-            }
-        }
-
-        for action in &rule.actions {
+    {
+        for (matched, action) in actions {
+            let inline = matched.inline_values.as_ref();
+            let values = Values::new(matched, url, res);
             match action {
                 RuleAction::ResponseHeaders { modifications } => {
                     apply_header_modifications_with_values(
@@ -1280,20 +1581,15 @@ pub fn apply_response_rules_with_values(
                 }
 
                 RuleAction::ResponseBody { content } if can_modify_body => {
-                    modification.body = Some(resolve_body_content(
-                        content,
-                        &matched.remaining_path,
-                        inline,
-                        res,
-                    ));
+                    if let Some(body) = values.body(content) {
+                        modification.body = Some(body);
+                    }
                 }
 
                 RuleAction::ResponseMerge { content } if can_modify_body => {
                     let current = modification.body.as_ref().cloned().unwrap_or_default();
                     let limit = merge_body_limit(matched_rules, feature::RES_MERGE_BIG_DATA);
-                    if current.len() <= limit {
-                        let merge =
-                            resolve_body_content(content, &matched.remaining_path, inline, res);
+                    if let Some(merge) = values.body(content).filter(|_| current.len() <= limit) {
                         let effective = effective_content_type(&modification.headers, content_type);
                         if let Some(merged) = merge_structured_body(&current, &merge, effective) {
                             modification.body = Some(merged);
@@ -1304,51 +1600,50 @@ pub fn apply_response_rules_with_values(
                 RuleAction::ResponseReplace {
                     pattern,
                     replacement,
-                    regex,
+                    ..
                 } if can_modify_body => {
-                    if let Some(ref body) = modification.body {
-                        let body_str = String::from_utf8_lossy(body);
-                        let new_body = if *regex {
-                            if let Some(re) = super::types::cached_replace_regex(pattern) {
-                                re.replace_all(&body_str, replacement.as_str()).to_string()
-                            } else {
-                                body_str.replace(pattern, replacement)
-                            }
-                        } else {
-                            body_str.replace(pattern, replacement)
-                        };
-                        modification.body = Some(Bytes::from(new_body));
-                    }
+                    values.replace(&mut modification.body, pattern, replacement);
                 }
 
-                RuleAction::ResponseCookies { cookies } => {
-                    for (name, opts) in cookies {
-                        modification.cookies.push(format_set_cookie(name, opts));
+                RuleAction::ResponseCookies { cookies, value_ref } => {
+                    let mut wanted: Vec<(String, CookieOptions)> = cookies
+                        .iter()
+                        .map(|(name, options)| {
+                            let mut options = options.clone();
+                            options.value = values.text(&options.value);
+                            (name.clone(), options)
+                        })
+                        .collect();
+                    if let Some(name) = value_ref {
+                        let text = resolve_ref(name, inline, res);
+                        wanted.extend(parse_response_cookies(&text).unwrap_or_default());
                     }
+                    wanted.sort_by(|a, b| a.0.cmp(&b.0));
+                    modification.cookies.extend(
+                        wanted
+                            .iter()
+                            .map(|(name, options)| format_set_cookie(name, options)),
+                    );
                 }
 
-                RuleAction::ResponseType { content_type } => {
-                    modification
-                        .headers
-                        .insert("content-type".to_string(), content_type.clone());
+                RuleAction::ResponseType { content_type: ty } => {
+                    let current = effective_content_type(&modification.headers, content_type);
+                    let value = expand_content_type(&values.text(ty), current);
+                    modification.headers.insert("content-type".to_string(), value);
                 }
 
                 RuleAction::ResponseCharset { charset } => {
-                    if let Some(ct) = modification.headers.get_mut("content-type") {
-                        if !ct.contains("charset=") {
-                            ct.push_str(&format!("; charset={}", charset));
-                        }
-                    }
+                    let current = effective_content_type(&modification.headers, content_type)
+                        .unwrap_or("text/plain");
+                    let value = with_charset(current, &values.text(charset));
+                    modification.headers.insert("content-type".to_string(), value);
                 }
 
                 RuleAction::Attachment { filename } => {
-                    let value = match filename {
-                        Some(name) => format!("attachment; filename=\"{}\"", name),
-                        None => "attachment".to_string(),
-                    };
+                    let name = filename.as_deref().map(|name| values.text(name));
                     modification
                         .headers
-                        .insert("content-disposition".to_string(), value);
+                        .insert("content-disposition".to_string(), content_disposition(name));
                 }
 
                 RuleAction::Cache { policy } => {
@@ -1367,24 +1662,44 @@ pub fn apply_response_rules_with_values(
                     credentials,
                     max_age,
                 } => {
-                    let origin_value = origin.clone().unwrap_or_else(|| "*".to_string());
+                    let origin = origin.as_deref().map_or("*".to_string(), |o| values.text(o));
+                    // `enable` allows whoever is asking. Credentials rule out
+                    // the `*` wildcards, so those are spelled out as well.
+                    let requested = |name: &str| request_headers.get(name).cloned();
+                    let origin = match origin.as_str() {
+                        "enable" => requested("origin").unwrap_or_else(|| "*".to_string()),
+                        _ => origin,
+                    };
+                    let credentials = *credentials && origin != "*";
+                    if credentials {
+                        let vary = modification.headers.entry("vary".to_string()).or_default();
+                        if !vary.to_ascii_lowercase().contains("origin") {
+                            if !vary.is_empty() {
+                                vary.push_str(", ");
+                            }
+                            vary.push_str("Origin");
+                        }
+                    }
                     modification
                         .headers
-                        .insert("access-control-allow-origin".to_string(), origin_value);
+                        .insert("access-control-allow-origin".to_string(), origin);
 
                     if let Some(m) = methods {
                         modification
                             .headers
-                            .insert("access-control-allow-methods".to_string(), m.clone());
+                            .insert("access-control-allow-methods".to_string(), values.text(m));
                     }
 
                     if let Some(h) = headers {
+                        let value = requested("access-control-request-headers")
+                            .filter(|_| credentials && h == "*")
+                            .unwrap_or_else(|| values.text(h));
                         modification
                             .headers
-                            .insert("access-control-allow-headers".to_string(), h.clone());
+                            .insert("access-control-allow-headers".to_string(), value);
                     }
 
-                    if *credentials {
+                    if credentials {
                         modification.headers.insert(
                             "access-control-allow-credentials".to_string(),
                             "true".to_string(),
@@ -1398,7 +1713,7 @@ pub fn apply_response_rules_with_values(
                     }
                 }
 
-                RuleAction::StatusCode { code } => {
+                RuleAction::StatusCode { code } | RuleAction::ReplaceStatus { code } => {
                     modification.status_code = Some(*code);
                 }
 
@@ -1407,13 +1722,13 @@ pub fn apply_response_rules_with_values(
                         modification
                             .headers
                             .insert("content-type".to_string(), content_type_for_html());
-                        modification.body = Some(resolve_bytes(content, inline, res));
+                        modification.body = Some(values.content(content));
                     }
                 }
 
                 RuleAction::JsBody { content } if can_modify_body => {
                     if is_html(effective_content_type(&modification.headers, content_type)) {
-                        let resolved = resolve_ref(content, inline, res);
+                        let resolved = values.content_text(content);
                         modification
                             .headers
                             .insert("content-type".to_string(), content_type_for_html());
@@ -1423,13 +1738,13 @@ pub fn apply_response_rules_with_values(
                         modification
                             .headers
                             .insert("content-type".to_string(), content_type_for_js());
-                        modification.body = Some(resolve_bytes(content, inline, res));
+                        modification.body = Some(values.content(content));
                     }
                 }
 
                 RuleAction::CssBody { content } if can_modify_body => {
                     if is_html(effective_content_type(&modification.headers, content_type)) {
-                        let resolved = resolve_ref(content, inline, res);
+                        let resolved = values.content_text(content);
                         modification
                             .headers
                             .insert("content-type".to_string(), content_type_for_html());
@@ -1439,13 +1754,13 @@ pub fn apply_response_rules_with_values(
                         modification
                             .headers
                             .insert("content-type".to_string(), content_type_for_css());
-                        modification.body = Some(resolve_bytes(content, inline, res));
+                        modification.body = Some(values.content(content));
                     }
                 }
 
                 RuleAction::HtmlAppend { content } if can_modify_body => {
                     if is_html(effective_content_type(&modification.headers, content_type)) {
-                        let resolved = resolve_ref(content, inline, res);
+                        let resolved = values.content_text(content);
                         modification.body =
                             Some(append_to_html(modification.body.as_ref(), &resolved, false));
                     }
@@ -1453,14 +1768,14 @@ pub fn apply_response_rules_with_values(
 
                 RuleAction::HtmlPrepend { content } if can_modify_body => {
                     if is_html(effective_content_type(&modification.headers, content_type)) {
-                        let resolved = resolve_ref(content, inline, res);
+                        let resolved = values.content_text(content);
                         modification.body =
                             Some(append_to_html(modification.body.as_ref(), &resolved, true));
                     }
                 }
 
                 RuleAction::JsAppend { content } if can_modify_body => {
-                    let resolved = resolve_ref(content, inline, res);
+                    let resolved = values.content_text(content);
                     let effective_ct = effective_content_type(&modification.headers, content_type);
                     if is_html(effective_ct) {
                         let script = format!("<script>{}</script>", resolved);
@@ -1477,7 +1792,7 @@ pub fn apply_response_rules_with_values(
                 }
 
                 RuleAction::JsPrepend { content } if can_modify_body => {
-                    let resolved = resolve_ref(content, inline, res);
+                    let resolved = values.content_text(content);
                     let effective_ct = effective_content_type(&modification.headers, content_type);
                     if is_html(effective_ct) {
                         let script = format!("<script>{}</script>", resolved);
@@ -1494,7 +1809,7 @@ pub fn apply_response_rules_with_values(
                 }
 
                 RuleAction::CssAppend { content } if can_modify_body => {
-                    let resolved = resolve_ref(content, inline, res);
+                    let resolved = values.content_text(content);
                     let effective_ct = effective_content_type(&modification.headers, content_type);
                     if is_html(effective_ct) {
                         let style = format!("<style>{}</style>", resolved);
@@ -1511,7 +1826,7 @@ pub fn apply_response_rules_with_values(
                 }
 
                 RuleAction::CssPrepend { content } if can_modify_body => {
-                    let resolved = resolve_ref(content, inline, res);
+                    let resolved = values.content_text(content);
                     let effective_ct = effective_content_type(&modification.headers, content_type);
                     if is_html(effective_ct) {
                         let style = format!("<style>{}</style>", resolved);
@@ -1575,8 +1890,11 @@ pub fn apply_response_rules_with_values(
 
                 // `jsonBody://{value}` — short-circuit with a JSON response.
                 RuleAction::JsonBody { value } if can_modify_body => {
-                    let body_str = serde_json::to_string(value).unwrap_or_default();
-                    let resolved = resolve_bytes(&body_str, inline, res);
+                    // A string is the body text as written, see the parser.
+                    let resolved = match value {
+                        serde_json::Value::String(text) => values.content(text),
+                        value => resolve_bytes(&value.to_string(), inline, res),
+                    };
                     modification.headers.insert(
                         "content-type".to_string(),
                         "application/json; charset=utf-8".to_string(),
@@ -1619,14 +1937,16 @@ pub fn apply_response_rules_with_values(
                 // `mock://<path>` — replace response body with the referenced
                 // file/value and pick a MIME from the name. Status is 200.
                 RuleAction::Mock { path } if can_modify_body => {
-                    let (body, guessed_ct) =
-                        resolve_file_content(path, &matched.remaining_path, inline, res);
-                    modification
-                        .headers
-                        .entry("content-type".to_string())
-                        .or_insert(guessed_ct);
-                    modification.body = Some(body);
-                    modification.status_code = Some(200);
+                    let path = values.path(path);
+                    let file = resolve_file_content(&path, &matched.remaining_path, inline, res);
+                    if let Ok(file) = file {
+                        modification
+                            .headers
+                            .entry("content-type".to_string())
+                            .or_insert(file.content_type);
+                        modification.body = Some(file.body);
+                        modification.status_code = Some(200);
+                    }
                 }
 
                 // `htmlReplace://` / `jsReplace://` / `cssReplace://`
@@ -1635,28 +1955,28 @@ pub fn apply_response_rules_with_values(
                 RuleAction::HtmlReplace {
                     pattern,
                     replacement,
-                    regex,
+                    ..
                 } if can_modify_body => {
                     if is_html(effective_content_type(&modification.headers, content_type)) {
-                        apply_body_replace(&mut modification.body, pattern, replacement, *regex);
+                        values.replace(&mut modification.body, pattern, replacement);
                     }
                 }
                 RuleAction::JsReplace {
                     pattern,
                     replacement,
-                    regex,
+                    ..
                 } if can_modify_body => {
                     if is_js(effective_content_type(&modification.headers, content_type)) {
-                        apply_body_replace(&mut modification.body, pattern, replacement, *regex);
+                        values.replace(&mut modification.body, pattern, replacement);
                     }
                 }
                 RuleAction::CssReplace {
                     pattern,
                     replacement,
-                    regex,
+                    ..
                 } if can_modify_body => {
                     if is_css(effective_content_type(&modification.headers, content_type)) {
-                        apply_body_replace(&mut modification.body, pattern, replacement, *regex);
+                        values.replace(&mut modification.body, pattern, replacement);
                     }
                 }
 
@@ -1664,7 +1984,7 @@ pub fn apply_response_rules_with_values(
                 // to the response body. Unlike the `html*` / `js*` / `css*`
                 // variants these are content-type agnostic.
                 RuleAction::ResponsePrepend { content } if can_modify_body => {
-                    let extra = resolve_bytes(content, inline, res);
+                    let extra = values.content(content);
                     let current = modification.body.clone().unwrap_or_default();
                     let mut combined = Vec::with_capacity(extra.len() + current.len());
                     combined.extend_from_slice(&extra);
@@ -1672,7 +1992,7 @@ pub fn apply_response_rules_with_values(
                     modification.body = Some(Bytes::from(combined));
                 }
                 RuleAction::ResponseAppend { content } if can_modify_body => {
-                    let extra = resolve_bytes(content, inline, res);
+                    let extra = values.content(content);
                     let current = modification.body.clone().unwrap_or_default();
                     let mut combined = Vec::with_capacity(extra.len() + current.len());
                     combined.extend_from_slice(&current);
@@ -1681,7 +2001,7 @@ pub fn apply_response_rules_with_values(
                 }
                 RuleAction::ResponseWrite { path, raw } => {
                     modification.write_files.push(BodyWriteTarget {
-                        path: path.clone(),
+                        path: values.text(path),
                         raw: *raw,
                         remaining_path: matched.remaining_path.clone(),
                     });
@@ -1689,7 +2009,7 @@ pub fn apply_response_rules_with_values(
                 RuleAction::ResponseFor { value } => {
                     modification
                         .headers
-                        .insert("x-whistle-response-for".to_string(), value.clone());
+                        .insert("x-whistle-response-for".to_string(), values.text(value));
                 }
                 RuleAction::Unsupported { protocol, value } => {
                     tracing::warn!(
@@ -2077,39 +2397,80 @@ fn apply_header_modifications_with_values(
     }
 }
 
-/// Apply URL parameter modifications
-fn apply_url_param_modifications(url: &Url, modifications: &UrlParamModifications) -> String {
-    let mut params: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+/// Apply URL parameter modifications to a raw query string. Parameters that
+/// aren't mentioned keep their exact spelling, which matters for signed URLs.
+fn apply_url_param_modifications(query: &str, modifications: &UrlParamModifications) -> String {
+    let decode = |raw: &str| {
+        let raw = raw.replace('+', " ");
+        urlencoding::decode(&raw)
+            .map(|decoded| decoded.into_owned())
+            .unwrap_or(raw)
+    };
+    // Rule values may already be percent-encoded.
+    let encode = |value: &str| match urlencoding::decode(value) {
+        Ok(decoded) => urlencoding::encode(&decoded).into_owned(),
+        Err(_) => urlencoding::encode(value).into_owned(),
+    };
+
+    let mut params: Vec<(String, String)> = query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let name = part.split('=').next().unwrap_or(part);
+            (decode(name), part.to_string())
+        })
+        .filter(|(name, _)| !modifications.remove.contains(name))
         .collect();
 
-    // Remove specified params
-    params.retain(|(k, _)| !modifications.remove.contains(k));
-
-    // Set/overwrite params
-    for (key, value) in &modifications.set {
-        if let Some(existing) = params.iter_mut().find(|(k, _)| k == key) {
-            existing.1 = value.clone();
-        } else {
-            params.push((key.clone(), value.clone()));
+    let mut set: Vec<_> = modifications.set.iter().collect();
+    set.sort_unstable();
+    for (key, value) in set {
+        let part = format!("{}={}", encode(key), encode(value));
+        match params.iter().position(|(name, _)| name == key) {
+            Some(index) => {
+                params[index].1 = part;
+                // Collapse repeated parameters into the new value.
+                let mut seen = false;
+                params.retain(|(name, _)| name != key || !std::mem::replace(&mut seen, true));
+            }
+            None => params.push((key.clone(), part)),
         }
     }
 
-    // Append params (allow duplicates)
-    for (key, value) in &modifications.append {
-        params.push((key.clone(), value.clone()));
+    let mut append: Vec<_> = modifications.append.iter().collect();
+    append.sort_unstable();
+    for (key, value) in append {
+        params.push((key.clone(), format!("{}={}", encode(key), encode(value))));
     }
 
-    // Build query string
-    if params.is_empty() {
-        String::new()
+    params
+        .into_iter()
+        .map(|(_, part)| part)
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// `Content-Disposition` for a download, with the RFC 5987 form for names a
+/// plain header value can't carry.
+fn content_disposition(filename: Option<String>) -> String {
+    let Some(name) = filename.filter(|name| !name.is_empty()) else {
+        return "attachment".to_string();
+    };
+    let fallback: String = name
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            c if c.is_ascii() && !c.is_ascii_control() => c,
+            _ => '_',
+        })
+        .collect();
+    if name.is_ascii() {
+        format!("attachment; filename=\"{fallback}\"")
     } else {
-        params
-            .iter()
-            .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
-            .collect::<Vec<_>>()
-            .join("&")
+        format!(
+            "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+            urlencoding::encode(&name)
+        )
     }
 }
 
@@ -2144,15 +2505,15 @@ fn format_set_cookie(name: &str, opts: &CookieOptions) -> String {
     cookie
 }
 
-/// Resolve body content to bytes, expanding whistle-style `{name}` references
+/// Resolve body content to bytes (`None` if its file is missing), expanding whistle-style `{name}` references
 /// in text/JSON payloads and in file paths against the values store.
 fn resolve_body_content(
     content: &BodyContent,
     remaining_path: &str,
     inline: &HashMap<String, String>,
     res: &ResolveCtx<'_>,
-) -> Bytes {
-    match content {
+) -> Option<Bytes> {
+    Some(match content {
         BodyContent::Text { content, .. } => {
             resolve_bytes(normalize_operation_value(content), inline, res)
         }
@@ -2161,8 +2522,13 @@ fn resolve_body_content(
             resolve_bytes(&raw, inline, res)
         }
         BodyContent::File { path } => {
-            let (body, _) = resolve_file_content(path, remaining_path, inline, res);
-            body
+            match resolve_file_content(path, remaining_path, inline, res) {
+                Ok(file) => file.body,
+                Err(missing) => {
+                    tracing::warn!("Body rule not applied: {}", missing.message);
+                    return None;
+                }
+            }
         }
         BodyContent::Base64 { data } => {
             use base64::Engine;
@@ -2172,7 +2538,7 @@ fn resolve_body_content(
                 .unwrap_or_default()
         }
         BodyContent::Empty => Bytes::new(),
-    }
+    })
 }
 
 /// Check if content type is HTML
@@ -2457,7 +2823,7 @@ fn jsonp_payload_range(text: &str) -> Option<(usize, usize)> {
 }
 
 fn merge_form_body(current: &Bytes, patch: serde_json::Value) -> Option<Bytes> {
-    let mut fields: HashMap<String, String> = url::form_urlencoded::parse(current)
+    let mut fields: Vec<(String, String)> = url::form_urlencoded::parse(current)
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect();
     let patch = patch.as_object()?;
@@ -2466,12 +2832,13 @@ fn merge_form_body(current: &Bytes, patch: serde_json::Value) -> Option<Bytes> {
             serde_json::Value::String(value) => value.clone(),
             other => other.to_string(),
         };
-        fields.insert(key.clone(), value);
+        match fields.iter_mut().find(|(name, _)| name == key) {
+            Some(field) => field.1 = value,
+            None => fields.push((key.clone(), value)),
+        }
     }
 
     let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    let mut fields: Vec<_> = fields.into_iter().collect();
-    fields.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     serializer.extend_pairs(fields);
     Some(Bytes::from(serializer.finish()))
 }
@@ -2486,7 +2853,18 @@ fn apply_cache_policy(
         return;
     }
 
-    let max_age = policy.parse::<i64>().ok();
+    // A complete Cache-Control value (`public, max-age=60`) is used as is.
+    let seconds = policy.strip_prefix("max-age=").unwrap_or(&policy);
+    if seconds.contains(['=', ',']) || matches!(seconds, "public" | "private" | "immutable") {
+        headers.insert("cache-control".to_string(), policy);
+        for name in ["pragma", "expires"] {
+            headers.remove(name);
+            headers_to_remove.push(name.to_string());
+        }
+        return;
+    }
+
+    let max_age = seconds.parse::<i64>().ok();
     let no_cache = matches!(policy.as_str(), "no" | "no-cache" | "no-store")
         || max_age.is_some_and(|age| age < 0);
     if max_age.is_none() && !no_cache {
@@ -2520,57 +2898,128 @@ fn apply_cache_policy(
     }
 }
 
+#[derive(Debug)]
+struct FileContent {
+    body: Bytes,
+    content_type: String,
+}
+
+/// Why a `file://` style resource has no content, and the status to report.
+#[derive(Debug)]
+struct MissingFile {
+    status: u16,
+    message: String,
+}
+
 fn resolve_file_content(
     path: &std::path::Path,
     remaining_path: &str,
     inline: &HashMap<String, String>,
     res: &ResolveCtx<'_>,
-) -> (Bytes, String) {
+) -> Result<FileContent, MissingFile> {
     let path_str = path.to_string_lossy();
     let trimmed = path_str.trim();
     let inline_value = normalize_operation_value(trimmed);
     if inline_value != trimmed {
-        return (
-            resolve_bytes(inline_value, inline, res),
-            content_type_for_text(),
-        );
+        let body = resolve_bytes(inline_value, inline, res);
+        return Ok(FileContent {
+            content_type: guess_text_type(None, &body),
+            body,
+        });
     }
 
     if let Some(url) = remote_resource_url(trimmed, remaining_path) {
-        if let Some(resource) = remote_resource(&url, res) {
-            return (
-                resource.body.clone(),
-                resource
+        return match remote_resource(&url, res) {
+            Some(resource) => Ok(FileContent {
+                body: resource.body.clone(),
+                content_type: resource
                     .content_type
                     .clone()
                     .unwrap_or_else(|| content_type_for_resource_url(&url)),
-            );
+            }),
+            None => Err(MissingFile {
+                status: 502,
+                message: format!("PostGate could not load {url}"),
+            }),
+        };
+    }
+
+    if let Some(name) = value_reference_name(trimmed) {
+        let exists = inline.contains_key(name)
+            || res.store.is_none_or(|store| store.contains_key(name));
+        if !exists {
+            return Err(MissingFile {
+                status: 404,
+                message: format!("PostGate has no value named {name}"),
+            });
         }
-        return (Bytes::new(), content_type_for_resource_url(&url));
-    }
-
-    let is_ref = (trimmed.starts_with('{') && trimmed.ends_with('}'))
-        || (trimmed.starts_with("`{") && trimmed.ends_with("}`"));
-    if is_ref {
         let body = resolve_bytes(trimmed, inline, res);
-        let name_for_mime = trimmed
-            .trim_matches('`')
-            .trim_start_matches('{')
-            .trim_end_matches('}');
-        let ct = mime_guess::from_path(name_for_mime)
-            .first_or_octet_stream()
-            .to_string();
-        return (body, ct);
+        return Ok(FileContent {
+            content_type: guess_text_type(Some(name), &body),
+            body,
+        });
     }
 
-    let Some(resolved_path) = resolve_local_file_path(path, remaining_path) else {
-        return (Bytes::new(), content_type_for_text());
-    };
-    let body = read_cached_local_file(&resolved_path).unwrap_or_default();
-    let ct = mime_guess::from_path(&resolved_path)
-        .first_or_octet_stream()
-        .to_string();
-    (body, ct)
+    // Whistle: `file://a|b` serves the first file that exists.
+    let file = trimmed.split('|').find_map(|candidate| {
+        let path = local_path(candidate);
+        let resolved = resolve_local_file_path(&path, remaining_path)?;
+        read_cached_local_file(&resolved).map(|body| (resolved, body))
+    });
+    match file {
+        Some((path, body)) => Ok(FileContent {
+            content_type: mime_guess::from_path(&path)
+                .first_or_octet_stream()
+                .to_string(),
+            body,
+        }),
+        None => Err(MissingFile {
+            status: 404,
+            message: format!("PostGate could not read {trimmed}"),
+        }),
+    }
+}
+
+/// The name in `{name}` or `` `{name}` ``.
+fn value_reference_name(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("`{")
+        .and_then(|name| name.strip_suffix("}`"))
+        .or_else(|| value.strip_prefix('{').and_then(|name| name.strip_suffix('}')))
+}
+
+/// A file URL's path. `file:///C:/x` arrives as `/C:/x` on Windows.
+fn local_path(raw: &str) -> PathBuf {
+    let bytes = raw.as_bytes();
+    if cfg!(windows)
+        && bytes.len() > 2
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        return PathBuf::from(&raw[1..]);
+    }
+    PathBuf::from(raw)
+}
+
+/// Content type for text stored in PostGate, by name or else by its look.
+fn guess_text_type(name: Option<&str>, body: &[u8]) -> String {
+    if let Some(mime) = name.and_then(|name| mime_guess::from_path(name).first()) {
+        let mime = mime.to_string();
+        return if mime.starts_with("text/") || mime.contains("javascript") || mime.contains("json")
+        {
+            format!("{mime}; charset=utf-8")
+        } else {
+            mime
+        };
+    }
+    match body.trim_ascii_start().first() {
+        Some(b'{' | b'[') if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() => {
+            "application/json; charset=utf-8".to_string()
+        }
+        Some(b'<') => content_type_for_html(),
+        _ => content_type_for_text(),
+    }
 }
 
 #[derive(Clone)]
@@ -2675,7 +3124,7 @@ fn resolve_local_file_path(path: &std::path::Path, remaining_path: &str) -> Opti
 fn expand_home(path: &std::path::Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if raw == "~" || raw.starts_with("~/") {
-        if let Some(home) = env::var_os("HOME") {
+        if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
             let suffix = raw.strip_prefix("~/").unwrap_or("");
             return PathBuf::from(home).join(suffix);
         }
@@ -2712,11 +3161,40 @@ fn join_file_path(base: &std::path::Path, remaining_path: &str) -> Option<PathBu
             if !canonical_target.starts_with(&canonical_base) {
                 return None;
             }
-            return Some(canonical_target);
+            candidate = canonical_target;
         }
+    }
+    if candidate.is_dir() {
+        candidate.push("index.html");
     }
 
     Some(candidate)
+}
+
+/// Translate a JavaScript replacement string: `$1` is always one digit there,
+/// while the regex crate would read `$1px` as a group called `1px`.
+fn js_replacement(replacement: &str) -> String {
+    let mut out = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match (ch, chars.peek().copied()) {
+            ('$', Some('&')) => {
+                chars.next();
+                out.push_str("${0}");
+            }
+            ('$', Some(digit)) if digit.is_ascii_digit() => {
+                chars.next();
+                out.push_str(&format!("${{{digit}}}"));
+            }
+            ('$', Some('$')) => {
+                chars.next();
+                out.push_str("$$");
+            }
+            ('$', _) => out.push_str("$$"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// String- or regex-replace inside a response body. Used by resReplace,
@@ -2727,7 +3205,9 @@ fn apply_body_replace(body: &mut Option<Bytes>, pattern: &str, replacement: &str
         let body_str = String::from_utf8_lossy(current);
         let new_body = if regex {
             match super::types::cached_replace_regex(pattern) {
-                Some(re) => re.replace_all(&body_str, replacement).to_string(),
+                Some(re) => re
+                    .replace_all(&body_str, js_replacement(replacement).as_str())
+                    .to_string(),
                 None => body_str.replace(pattern, replacement),
             }
         } else {
@@ -2876,14 +3356,13 @@ mod tests {
 
     #[test]
     fn test_url_param_modifications() {
-        let url = Url::parse("https://example.com/api?foo=1&bar=2").unwrap();
         let mods = UrlParamModifications {
             set: [("baz".to_string(), "3".to_string())].into_iter().collect(),
             remove: vec!["foo".to_string()],
-            append: HashMap::new(),
+            ..Default::default()
         };
 
-        let result = apply_url_param_modifications(&url, &mods);
+        let result = apply_url_param_modifications("foo=1&bar=2", &mods);
         assert!(result.contains("bar=2"));
         assert!(result.contains("baz=3"));
         assert!(!result.contains("foo=1"));
@@ -3025,7 +3504,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     remove: vec!["old".to_string()],
-                    append: HashMap::new(),
+                    ..Default::default()
                 },
             }),
             matched_rule(RuleAction::RequestWrite {

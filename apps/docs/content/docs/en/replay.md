@@ -11,7 +11,9 @@ Replay turns a captured request into a repeatable test. Saved requests are organ
 
 ## Import from Capture
 
-Select a Capture row and import it into Replay. PostGate copies the method, URL, query parameters, headers, and body into an editable request.
+Select a Capture row and import it into Replay. PostGate copies the method, URL, headers, and body into an editable request. The query string stays in the URL exactly as captured, so signed URLs keep working.
+
+Captures loaded from persisted history do not contain credentials: headers such as `Authorization` and `Cookie` are imported disabled. Enter their values and enable them before sending. A request whose body exceeded the capture limit cannot be imported.
 
 Review credentials and session cookies before saving or sharing a request. Replay sends exactly the values currently shown in the editor.
 

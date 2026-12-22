@@ -16,7 +16,7 @@ PostGate 是一款用于检查和改写 HTTP/HTTPS 流量的本地桌面代理�
 - macOS：打开 `.dmg`，将 PostGate 移到 Applications。
 - Windows：原生版本正在准备中，下载页会显示“敬请期待”。
 
-PostGate 默认只监听本机，代理地址是 `127.0.0.1:8899`。
+PostGate 默认只监听本机，代理地址是 `127.0.0.1:8899`。也可以[连接手机或其他电脑](/docs/installation#连接手机或其他电脑)。
 
 ## 捕获第一个请求
 

@@ -13,11 +13,12 @@ Response actions run after the upstream server responds and before PostGate send
 
 ```text
 api.example.com/maintenance statusCode://503
+api.example.com/orders replaceStatus://500
 example.com/old redirect://https://example.com/new
 example.com/temporary 307://https://example.com/new
 ```
 
-PostGate supports status replacement and `301`, `302`, `307`, and `308` redirects.
+`statusCode` answers right away without contacting the upstream server. `replaceStatus` sends the request and only changes the status of its response. Redirects can use `301`, `302`, `307`, or `308`.
 
 ## Headers, cookies, CORS, and cache
 
@@ -30,7 +31,7 @@ downloads.example.com/file attachment://report.pdf
 assets.example.com cache://max-age=60
 ```
 
-`resHeaders` accepts query-style modifications or a JSON map. Dedicated actions manage response cookies, CORS, content type, charset, attachment filenames, and caching.
+`resHeaders` accepts query-style modifications or a JSON map. `resCors://*` allows any origin without credentials; `resCors://enable` echoes the requesting origin and allows cookies. Dedicated actions manage response cookies, CORS, content type, charset, attachment filenames, and caching.
 
 ## Bodies
 

@@ -20,6 +20,8 @@ PostGate 的兼容基线是 Whistle v2.10.6，对应提交 `5e9ac58c979d3713a59f
 
 ## 部分支持或 PostGate 特有
 
+- 域名中的 `*` 可以匹配任意层级的子域名；Whistle 的单个 `*` 只匹配一级。
+- 反引号模板支持 `${url}`、`${path}`、`${method}`、`${query.name}`、`${reqHeaders.name}` 等请求变量；响应操作还支持 `${statusCode}` 和 `${resHeaders.name}`。
 - `xhost` 当前与 `host` 行为相同，尚未实现 Whistle 在连接失败后的回退语义。
 - `delete` 可以删除请求头或响应头，但尚未覆盖 Whistle 的所有正文属性、Cookie 和尾部字段删除形式。
 - `headerReplace` 只会修改响应头，尚未实现 Whistle 完整的正则替换模型。

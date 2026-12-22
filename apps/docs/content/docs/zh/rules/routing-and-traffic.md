@@ -16,7 +16,7 @@ api.example.com host://127.0.0.1:3000
 api.example.com host://local-api.internal:8443
 ```
 
-也可以用完整的 HTTP/HTTPS 地址同时替换上游目标和路径前缀：
+也可以用完整的 HTTP/HTTPS 地址同时替换上游目标、路径前缀和 `Host` 请求头。如果本地开发服务器拒绝未知域名，请使用这种写法：
 
 ```text
 https://example.com/api/ http://127.0.0.1:3000/local-api/
@@ -36,13 +36,13 @@ example.com socks5://127.0.0.1:1080
 
 ## 延迟与带宽
 
-延迟以毫秒为单位，限速值以字节每秒为单位：
+延迟以毫秒为单位，限速值以千比特每秒（kb/s）为单位，与 Whistle 一致：
 
 ```text
 api.example.com reqDelay://200
 api.example.com resDelay://800
-uploads.example.com reqSpeed://65536
-downloads.example.com resSpeed://131072
+uploads.example.com reqSpeed://512
+downloads.example.com resSpeed://1024
 ```
 
 请求与响应可以分别控制，以模拟慢上传、服务器延迟和受限下载。
@@ -54,4 +54,4 @@ api.example.com timeout://3000
 api.example.com enable://abort
 ```
 
-超时值以毫秒为单位。PostGate 还支持部分 `enable`/`disable` 传输选项，用于控制捕获记录的显示与隐藏、中止请求、强制写入正文，以及放宽合并大小限制。其他 Whistle 选项可能会被保留，但不会影响实际传输，详见[兼容性](/docs/rules/compatibility)。
+超时值以毫秒为单位，超时的请求会返回 504。PostGate 还支持部分 `enable`/`disable` 传输选项，用于控制捕获记录的显示与隐藏、中止请求、强制写入正文，以及放宽合并大小限制。其他 Whistle 选项可能会被保留，但不会影响实际传输，详见[兼容性](/docs/rules/compatibility)。

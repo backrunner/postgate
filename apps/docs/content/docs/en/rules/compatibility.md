@@ -20,6 +20,8 @@ PostGate's compatibility baseline is Whistle v2.10.6 at commit `5e9ac58c979d3713
 
 ## Partial or PostGate-specific
 
+- `*` in a host pattern matches any number of subdomain levels; Whistle limits a single `*` to one level.
+- Backtick templates support request variables such as `${url}`, `${path}`, `${method}`, `${query.name}`, and `${reqHeaders.name}`; response actions also support `${statusCode}` and `${resHeaders.name}`.
 - `xhost` currently behaves like `host`; Whistle's fallback behavior after a failed connection is not implemented.
 - `delete` removes request or response headers, but not every Whistle body-property, cookie, or trailer form.
 - `headerReplace` is response-header modification rather than Whistle's complete regex replacement model.

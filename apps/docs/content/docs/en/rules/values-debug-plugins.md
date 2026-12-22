@@ -13,6 +13,8 @@ Open **Values** to create named text, JSON, HTML, JavaScript, CSS, or rule fragm
 
 Values are useful for bodies and header maps that are too large for a single rule line. PostGate can also resolve fenced inline values, local files, external rule includes, and bodies loaded from remote HTTP(S) resources.
 
+Reference a value as `{name}`, for example `resBody://{user.json}`. To insert request data such as `${url}` or `${method}`, wrap the action value in backticks: ``reqHeaders://`x-path=${path}` ``.
+
 When a value is renamed, update every rule that references the old name.
 
 ## Debug rules

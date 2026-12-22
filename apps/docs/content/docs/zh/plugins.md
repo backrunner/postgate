@@ -11,7 +11,7 @@ PostGate 插件是加载到嵌入式 V8 运行时中的 JavaScript 包。插件�
 
 ## 运行时边界
 
-插件不在 Node.js 中运行，也无法直接访问文件系统、进程或网络等全局 API。所有运行时依赖都必须打包进 JavaScript 入口文件。每个处理函数最多运行五秒，避免异常插件长时间阻塞代理流量。
+插件不在 Node.js 中运行，也无法直接访问文件系统、进程或网络等全局 API。所有运行时依赖都必须打包进 JavaScript 入口文件。每个处理函数最多运行五秒，避免异常插件长时间阻塞代理流量。不同请求的处理函数会并发执行，因此请把单个请求的状态放在局部变量中，或以 `request.id` 作为键保存。
 
 ## 包约定
 
@@ -60,7 +60,7 @@ TypeScript 项目可以使用 `@postgate/plugin-sdk` 提供的类型和响应辅
 
 ## 调用插件
 
-在 **Plugins** 页面从 npm 安装，或选择本地包目录。启用后通过规则关联流量：
+在 **Plugins** 页面从 npm 安装，或选择本地包目录。复制本地目录时会跳过 `node_modules` 和 `.git`，请先把依赖打包进入口文件。启用后通过规则关联流量：
 
 ```text
 api.example.com plugin://example?mode=fixture&tenant=local
@@ -82,6 +82,8 @@ api.example.com plugin://example?mode=fixture&tenant=local
 处理任意二进制数据时，应把 `body_base64` 设为 `true`。SDK 中的 `createResponse`、`jsonResponse` 和 `htmlResponse` 会生成编码正确的响应。
 
 ## 上下文 API
+
+以下 API 在所有钩子中都可用，包括 `handleRequest` 和 `handleResponse`。
 
 - `context.storage`：隔离的 `get`、`set`、`delete`、`has`、`keys`、`clear`。
 - `context.logger`：`debug`、`info`、`warn`、`error`。

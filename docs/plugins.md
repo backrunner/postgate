@@ -9,7 +9,7 @@ The npm package name must use one of these forms:
 - `postgate-plugin-example`
 - `@postgate/plugin-example`
 
-The package must declare a JavaScript entry through `main` or `module`. The entry path must remain inside the package directory. CommonJS and a default ESM export are supported; bundled CommonJS is the most predictable format.
+The package must declare a JavaScript entry through `main` or `module`. The entry path must remain inside the package directory. CommonJS and a default ESM export (including the `export { plugin as default }` form bundlers emit) are supported; bundled CommonJS is the most predictable format.
 
 ```json
 {
@@ -46,6 +46,8 @@ Query parameters are URL-decoded and exposed as `context.ruleConfig`. `context.m
 
 `handleRequest` may return a response to skip the upstream request, or `null` to continue. `handleResponse` may change the status, headers, and body returned by the upstream server. A plugin call is limited to five seconds so a stalled plugin cannot block proxy traffic indefinitely.
 
+Matching requests are handled concurrently: while one hook awaits, hooks for other requests run in the same runtime. Do not keep per-request state in module variables; keep it in local variables or key it by `request.id`.
+
 ## Bodies
 
 Request and response bodies use this shape:
@@ -61,6 +63,8 @@ Set `body_base64` to `true` for arbitrary bytes. The SDK helpers `createResponse
 
 ## Context APIs
 
+These APIs are available in every hook, including `handleRequest` and `handleResponse`.
+
 - `context.storage`: isolated persistent JSON storage with `get`, `set`, `delete`, `has`, `keys`, and `clear`.
 - `context.logger`: `debug`, `info`, `warn`, and `error` logging methods.
 - `context.ui.registerPanel(panel)`: registers an HTML or URL panel on the Plugins page. PostGate assigns the owning plugin ID and renders the panel in a sandboxed iframe.
@@ -72,7 +76,9 @@ Enabled state and configuration persist across app restarts. `onUnload` runs whe
 
 ## Installation
 
-Use the Plugins page to install a published package from npm or select a local package directory. Installation is staged inside PostGate's plugin directory before replacing an existing version. Package names, entry paths, and symlinks are validated to keep an install inside that directory.
+Use the Plugins page to install a published package from npm or select a local package directory. Installation is staged inside PostGate's plugin directory before replacing an existing version. Package names, entry paths, and symlinks are validated to keep an install inside that directory. A local directory is copied without `node_modules` and `.git`, so dependencies must be bundled into the entry file.
+
+Installing from npm needs an `npm` executable. PostGate looks on its own `PATH`, then on the `PATH` of your login shell, then in common install locations such as Homebrew, Volta, asdf, mise, fnm, and nvm.
 
 For local testing, install [the mock API example](../examples/postgate-plugin-mock-api) and use:
 

@@ -9,9 +9,9 @@ order: 32
 
 ## Proxy configuration
 
-In **Settings**, you can configure the localhost proxy port, HTTP/2, experimental QUIC/HTTP/3, and the DevTools service port. If the installed build does not include QUIC support, the QUIC toggle is disabled and shows the reason.
+In **Settings**, you can configure the proxy port, [access from other devices](/docs/installation#connect-a-phone-or-another-computer), HTTP/2, experimental QUIC/HTTP/3, and the DevTools service port. If the installed build does not include QUIC support, the QUIC toggle is disabled and shows the reason.
 
-Changing a listener port requires the affected service to restart. Avoid ports already used by a development server or another proxy.
+Changing a listener port or access from other devices requires the affected service to restart. Avoid ports already used by a development server or another proxy.
 
 ## Software updates
 

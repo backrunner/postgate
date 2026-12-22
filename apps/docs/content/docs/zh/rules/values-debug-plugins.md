@@ -13,6 +13,8 @@ order: 16
 
 Values 适合存放无法在单行规则中清晰表达的正文和请求头映射。PostGate 还支持代码围栏形式的内联值、本地文件、外部规则引用，以及从远端 HTTP(S) 资源加载的正文。
 
+使用 `{name}` 引用 Value，例如 `resBody://{user.json}`。如需插入 `${url}`、`${method}` 等请求数据，请用反引号包裹操作的值：``reqHeaders://`x-path=${path}` ``。
+
 重命名 Value 后，需要同步更新所有引用旧名称的规则。
 
 ## Debug 规则

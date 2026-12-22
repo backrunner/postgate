@@ -32,16 +32,16 @@ api.example.com/v1/orders mock:///absolute/path/orders.json
 
 ```text
 api.example.com/health json://{"ok":true,"source":"postgate"}
-example.com/banner htmlBody://<aside>Local environment</aside>
+example.com/banner htmlBody://(<aside>Local environment</aside>)
 ```
 
-对于可复用内容或多行内容，建议先保存到 **Values**，避免在一行规则中堆叠大量转义字符。
+规则中的操作以空格分隔，因此包含空格的值需要用括号包裹。对于可复用内容或多行内容，建议先保存到 **Values**，再通过 `htmlBody://{name}` 引用。
 
 ## 注入页面
 
 ```text
-example.com htmlAppend://<div id="local-badge">LOCAL</div>
-example.com jsAppend://console.info('PostGate active')
+example.com htmlAppend://(<div id="local-badge">LOCAL</div>)
+example.com jsAppend://(console.info('PostGate active'))
 example.com cssAppend://#local-badge{position:fixed;top:8px;right:8px}
 ```
 

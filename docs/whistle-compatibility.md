@@ -25,11 +25,20 @@ classified as supported.
   `resWriteRaw`.
 - Traffic controls: `reqDelay`, `resDelay`, `reqSpeed`, `resSpeed`, and
   request timeout.
+- Precedence: as in Whistle, the first matching rule wins for exclusive actions
+  (routing, files, redirects, status, bodies), while headers, parameters, and
+  injected content from all matching rules are combined.
 - Values: fenced inline values, global values, local files, external rule
   includes, and remote HTTP(S) body resources.
 
 ## Partial Or PostGate-Specific
 
+- A single `*` in a host pattern matches any number of subdomain levels
+  (`*.example.com` matches `a.b.example.com`); Whistle limits it to one level.
+- Backtick templates support `url`, `host`, `hostname`, `port`, `path`,
+  `pathname`, `search`, `method`, `query.*`, `reqHeaders.*`, `reqCookies.*`,
+  `clientIp`, `now`, and `randomUUID`; response actions also support
+  `statusCode` and `resHeaders.*`. Other Whistle variables expand to nothing.
 - `xhost` currently behaves as `host`; Whistle's failure fallback distinction
   is not implemented.
 - `delete` removes request/response headers. Whistle's body-property, cookie,

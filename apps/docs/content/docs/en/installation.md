@@ -28,7 +28,18 @@ Start the proxy from **Capture**. The toolbar shows the active address and port;
 
 Set both the HTTP and HTTPS proxy fields in your browser or operating system's network settings to that address. Leave the SOCKS field empty unless another tool requires it.
 
-PostGate binds to `127.0.0.1`, so the proxy is not reachable from other devices on the network. Captured traffic and rule processing stay on the computer running PostGate.
+By default PostGate binds to `127.0.0.1`, so the proxy is not reachable from other devices on the network. Captured traffic and rule processing stay on the computer running PostGate.
+
+## Connect a phone or another computer
+
+1. Stop the proxy, turn on **Settings → Proxy Configuration → Allow Other Devices**, and start the proxy again. If the operating system's firewall asks, allow incoming connections.
+2. Connect the device to the same network as the computer.
+3. Click the address in the **Capture** toolbar to see where the proxy can be reached, for example `192.168.1.20:8899`.
+4. Open that address in the device's browser, for example `http://192.168.1.20:8899`. The page explains how to set the proxy and offers the certificate needed for HTTPS.
+
+While this setting is on, anyone on the network can use the proxy and reach servers that are only available on your computer, such as `localhost:3000`. Use it only on networks you trust, and turn it off when you are done. PostGate's own debug and MCP servers stay limited to your computer, as does the experimental HTTP/3 listener.
+
+From the command line, use `postgate-cli proxy start --allow-lan`.
 
 ## Verify the connection
 

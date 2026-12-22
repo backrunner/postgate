@@ -26,7 +26,14 @@ https://api.example.com/v1/ host://localhost:3000
 
 # 端口
 :8080 reqDelay://100
+
+# 仅匹配这一个 URL，不含子路径
+$https://api.example.com/v1/user file:///Users/me/fixtures/user.json
 ```
+
+- 域名规则同时匹配其子域名。`*.example.com` 匹配任意层级的子域名，但不匹配 `example.com` 本身。
+- 路径按前缀匹配，并以路径段为边界：`/v1` 匹配 `/v1` 和 `/v1/users`，不匹配 `/v10`。
+- 匹配条件中的查询参数也必须命中：`api.example.com/list?type=1` 匹配 `/list?type=1&page=2`，不匹配 `/list`。
 
 PostGate 支持域名、完整 URL、路径前缀、精确匹配、通配符、正则表达式、不含协议的地址和端口匹配。对于支持取反的规则，可以在匹配条件前加上 `!`，排除对应流量。
 
@@ -44,6 +51,25 @@ api.example.com filter:///\/v2\//i reqHeaders://x-api-version=2
 
 可以按请求方法、协议、端口、内容类型、请求头、主机名、客户端 IP、包含或排除条件，以及响应状态码过滤。
 
+`filter://` 会保留符合条件的流量。在值前加 `!` 表示保留其余流量，也可以使用 `excludeFilter://`：
+
+```text
+api.example.com filter://!m:OPTIONS reqHeaders://x-debug=1
+api.example.com excludeFilter://*/health resDelay://200
+```
+
+不同类型的过滤条件必须全部满足；同一条规则包含多个 URL 过滤条件时，命中任意一个即可。
+
 ## 规则顺序
 
-多条已启用规则同时命中时，PostGate 会按规则顺序收集适用操作。过于宽泛的规则可能意外覆盖更精确的模拟或路由规则。建议将全局请求头和流量控制放在独立规则组中，方便分别启用或停用。
+规则从上到下生效：先按规则组顺序，再按组内顺序。多条命中的规则设置同一项内容时，以第一条为准，因此应把精确的规则放在宽泛的规则之前：
+
+```text
+api.example.com/v1/user file:///Users/me/fixtures/user.json
+api.example.com http://127.0.0.1:3000
+```
+
+- 响应来源只由一条规则决定。URL 映射、`file`、`mock`、重定向和 `statusCode` 之间互斥。
+- 请求头、查询参数、追加内容等可以合并的操作，会应用所有命中的规则；如果两条规则设置了同一个请求头，以第一条为准。
+
+建议将全局请求头和流量控制放在独立规则组中，方便分别启用或停用。

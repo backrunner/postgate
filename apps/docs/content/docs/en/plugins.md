@@ -11,7 +11,7 @@ PostGate plugins are JavaScript packages loaded into an embedded V8 runtime. The
 
 ## Runtime boundary
 
-Plugins do not run in Node.js and do not receive filesystem, process, or network globals. Bundle runtime dependencies into the JavaScript entry file. A handler has a five-second limit so a stalled plugin cannot block proxy traffic indefinitely.
+Plugins do not run in Node.js and do not receive filesystem, process, or network globals. Bundle runtime dependencies into the JavaScript entry file. A handler has a five-second limit so a stalled plugin cannot block proxy traffic indefinitely. Hooks for different requests run concurrently, so keep per-request state in local variables or key it by `request.id`.
 
 ## Package contract
 
@@ -60,7 +60,7 @@ Use `@postgate/plugin-sdk` for TypeScript types and response helpers. Compile or
 
 ## Invoke a plugin
 
-Install the package from npm or choose a local package directory on the **Plugins** page. Enable it, then attach it to matching traffic:
+Install the package from npm or choose a local package directory on the **Plugins** page. A local directory is copied without `node_modules` and `.git`, so bundle dependencies first. Enable the plugin, then attach it to matching traffic:
 
 ```text
 api.example.com plugin://example?mode=fixture&tenant=local
@@ -82,6 +82,8 @@ Request and response bodies use:
 Set `body_base64` for arbitrary bytes. The SDK helpers `createResponse`, `jsonResponse`, and `htmlResponse` produce correctly encoded responses.
 
 ## Context APIs
+
+These APIs are available in every hook, including `handleRequest` and `handleResponse`.
 
 - `context.storage`: isolated `get`, `set`, `delete`, `has`, `keys`, and `clear` operations.
 - `context.logger`: `debug`, `info`, `warn`, and `error`.

@@ -15,6 +15,13 @@ order: 40
 - Confirm another process is not using the configured port.
 - Start with an HTTP page to separate proxy routing from certificate trust.
 
+## Another device cannot connect
+
+- Turn on **Settings → Proxy Configuration → Allow Other Devices**, then restart the proxy.
+- Allow incoming connections for PostGate in the computer's firewall.
+- Use an address listed in the Capture toolbar, not `127.0.0.1`.
+- Connect both devices to the same network. Guest networks often block connections between devices.
+
 ## HTTPS shows a certificate warning
 
 - Install the root CA from **Settings → HTTPS & Security**.
@@ -29,7 +36,14 @@ order: 40
 - Check the editor's parse status for errors or unsupported-protocol warnings.
 - Narrow the pattern and inspect the requested URL in Capture.
 - Check method, protocol, header, status, and include/exclude filters.
-- Look for an earlier broad route, file, or mock action that changes the same request.
+- Look for an earlier route, file, mock, redirect, or status rule that matches the same request; the first one wins.
+
+## A request fails with 502 or 504
+
+- Open the request in Capture; the error shown there names the cause, such as a refused connection or an untrusted certificate.
+- PostGate trusts the certificates in the operating system's trust store. Self-signed certificates are accepted only from servers on the local computer.
+- If a local development server rejects the host name, map to `http://127.0.0.1:3000` instead of `host://127.0.0.1:3000`.
+- `504` means the request exceeded a `timeout://` rule.
 
 ## A file or injection is missing
 

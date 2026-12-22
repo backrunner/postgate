@@ -32,16 +32,16 @@ Use a body action when the value is short enough to remain readable:
 
 ```text
 api.example.com/health json://{"ok":true,"source":"postgate"}
-example.com/banner htmlBody://<aside>Local environment</aside>
+example.com/banner htmlBody://(<aside>Local environment</aside>)
 ```
 
-For reusable or multi-line payloads, save the content in **Values** and reference it rather than escaping it on one line.
+Actions are separated by spaces, so wrap a value that contains spaces in parentheses. For reusable or multi-line payloads, save the content in **Values** and reference it as `htmlBody://{name}`.
 
 ## Inject into a document
 
 ```text
-example.com htmlAppend://<div id="local-badge">LOCAL</div>
-example.com jsAppend://console.info('PostGate active')
+example.com htmlAppend://(<div id="local-badge">LOCAL</div>)
+example.com jsAppend://(console.info('PostGate active'))
 example.com cssAppend://#local-badge{position:fixed;top:8px;right:8px}
 ```
 

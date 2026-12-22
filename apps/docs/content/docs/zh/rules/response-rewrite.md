@@ -13,11 +13,12 @@ order: 13
 
 ```text
 api.example.com/maintenance statusCode://503
+api.example.com/orders replaceStatus://500
 example.com/old redirect://https://example.com/new
 example.com/temporary 307://https://example.com/new
 ```
 
-PostGate 支持替换状态码和 `301`、`302`、`307`、`308` 重定向。
+`statusCode` 会直接返回，不会请求上游服务器；`replaceStatus` 会正常发出请求，只替换响应的状态码。重定向支持 `301`、`302`、`307` 和 `308`。
 
 ## 响应头、Cookie、CORS 与缓存
 
@@ -30,7 +31,7 @@ downloads.example.com/file attachment://report.pdf
 assets.example.com cache://max-age=60
 ```
 
-`resHeaders` 接受查询字符串风格的键值对或 JSON 对象。其他专用操作可以管理响应 Cookie、CORS、内容类型、字符集、附件文件名和缓存策略。
+`resHeaders` 接受查询字符串风格的键值对或 JSON 对象。`resCors://*` 允许任意来源但不携带凭证；`resCors://enable` 会返回请求方的来源并允许携带 Cookie。其他专用操作可以管理响应 Cookie、CORS、内容类型、字符集、附件文件名和缓存策略。
 
 ## 响应正文
 

@@ -16,7 +16,7 @@ Download PostGate for macOS from the [PostGate home page](/). Choose the Apple s
 - macOS: open the `.dmg` and move PostGate to Applications.
 - Windows: the native build is in preparation and marked **Coming soon** on the download page.
 
-PostGate listens only on localhost by default. The default proxy address is `127.0.0.1:8899`.
+PostGate listens only on localhost by default. The default proxy address is `127.0.0.1:8899`. You can also [connect a phone or another computer](/docs/installation#connect-a-phone-or-another-computer).
 
 ## Capture your first request
 

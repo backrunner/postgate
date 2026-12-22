@@ -40,4 +40,4 @@ Each session includes a `webSocketDebuggerUrl` under `/devtools/page/<session-id
 
 ## Keep the boundary local
 
-The debug server binds to `127.0.0.1`. Do not expose it through a tunnel or reverse proxy: a CDP connection can observe and control the connected page.
+The debug server binds to `127.0.0.1`, so pages opened on other devices do not appear as targets, even if those devices use the proxy. Do not expose it through a tunnel or reverse proxy: a CDP connection can observe and control the connected page.

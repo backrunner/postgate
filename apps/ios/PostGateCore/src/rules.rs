@@ -8,7 +8,7 @@ pub struct RuleEngine {
 
 enum CompiledPattern {
     Exact(String),
-    Wildcard(Regex),
+    Wildcard(Vec<char>),
     Regex(Regex),
     PathPrefix(String),
     Domain(String),
@@ -22,17 +22,7 @@ impl RuleEngine {
         for (idx, rule) in rules.iter().enumerate() {
             let pattern = match rule.pattern_type {
                 PatternType::Exact => CompiledPattern::Exact(rule.pattern.clone()),
-                PatternType::Wildcard => {
-                    let regex_pattern = regex::escape(&rule.pattern)
-                        .replace(r"\*", ".*")
-                        .replace(r"\?", ".");
-
-                    if let Ok(re) = Regex::new(&format!("^{}$", regex_pattern)) {
-                        CompiledPattern::Wildcard(re)
-                    } else {
-                        continue;
-                    }
-                }
+                PatternType::Wildcard => CompiledPattern::Wildcard(rule.pattern.chars().collect()),
                 PatternType::Regex => {
                     if let Ok(re) = Regex::new(&rule.pattern) {
                         CompiledPattern::Regex(re)
@@ -125,7 +115,8 @@ impl RuleEngine {
     fn pattern_matches(&self, pattern: &CompiledPattern, url: &str) -> bool {
         match pattern {
             CompiledPattern::Exact(p) => url == p,
-            CompiledPattern::Wildcard(re) | CompiledPattern::Regex(re) => re.is_match(url),
+            CompiledPattern::Wildcard(p) => wildcard_matches(p, url),
+            CompiledPattern::Regex(re) => re.is_match(url),
             CompiledPattern::PathPrefix(p) => url::Url::parse(url)
                 .map(|parsed| parsed.path().starts_with(p))
                 .unwrap_or_else(|_| url.starts_with(p)),
@@ -149,6 +140,53 @@ impl RuleEngine {
             }
         }
     }
+}
+
+/// Matches the whole URL, where `*` is any text and `?` is one character. The scheme and host
+/// ignore ASCII case, and a URL without a path also matches as if it ended its host with `/`.
+fn wildcard_matches(pattern: &[char], url: &str) -> bool {
+    let host_start = url.find("://").map_or(0, |i| i + 3);
+    let host_end = url[host_start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| host_start + i);
+    let (origin, rest) = url.split_at(host_end);
+    let origin_len = origin.chars().count();
+    if glob_matches(pattern, &url.chars().collect::<Vec<_>>(), origin_len) {
+        return true;
+    }
+    !rest.starts_with('/')
+        && glob_matches(
+            pattern,
+            &format!("{origin}/{rest}").chars().collect::<Vec<_>>(),
+            origin_len,
+        )
+}
+
+fn glob_matches(pattern: &[char], text: &[char], ignore_case_until: usize) -> bool {
+    let (mut p, mut t) = (0, 0);
+    // The latest `*` and the text position its match currently ends at.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        let same = pattern.get(p).is_some_and(|c| match c {
+            '*' => false,
+            '?' => true,
+            c => *c == text[t] || (t < ignore_case_until && c.eq_ignore_ascii_case(&text[t])),
+        });
+        if same {
+            p += 1;
+            t += 1;
+        } else if pattern.get(p) == Some(&'*') {
+            star = Some((p, t));
+            p += 1;
+        } else if let Some((star_p, star_t)) = star {
+            star = Some((star_p, star_t + 1));
+            p = star_p + 1;
+            t = star_t + 1;
+        } else {
+            return false;
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
 }
 
 fn normalize_domain_pattern(pattern: &str) -> String {
@@ -349,6 +387,40 @@ mod tests {
             serde_json::to_value(hit.action).unwrap(),
             serde_json::json!({"type":"statusCode","value":404})
         );
+    }
+
+    #[test]
+    fn wildcard_bare_host_and_host_case() {
+        let matches = |pattern: &str, url: &str| {
+            let rule = create_test_rule(pattern, PatternType::Wildcard, RuleAction::Cors);
+            match_rule_impl(&[rule], url, "GET").is_some()
+        };
+        assert!(matches("https://example.com/*", "https://example.com"));
+        assert!(matches("https://example.com/", "https://example.com"));
+        assert!(matches("https://example.com/*", "https://example.com?q=1"));
+        assert!(matches("https://example.com", "https://example.com"));
+        assert!(!matches("https://example.com", "https://example.com/"));
+        assert!(!matches(
+            "https://example.com/*",
+            "https://example.com.evil.test"
+        ));
+
+        assert!(matches("https://example.com/*", "https://Example.COM/a"));
+        assert!(matches("*.Example.com/*", "https://api.example.com/a"));
+        assert!(!matches(
+            "https://example.com/API/*",
+            "https://example.com/api/a"
+        ));
+
+        assert!(matches("*", "https://example.com/a/b?c=d"));
+        assert!(matches("*/v?/*/end*", "https://a.test/v1/x/end/v2/y/end"));
+        assert!(!matches("*/v?/end", "https://a.test/v10/end"));
+        assert!(matches(
+            "https://a.test/a(b)[c]*",
+            "https://a.test/a(b)[c]d"
+        ));
+        assert!(matches("https://a.test/*?q=*", "https://a.test/日本?q=é"));
+        assert!(!matches("", "https://a.test/"));
     }
 
     #[test]

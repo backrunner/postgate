@@ -1,5 +1,6 @@
 import Foundation
 import PostGateShared
+import SwiftUI
 import XCTest
 
 @testable import PostGate
@@ -45,8 +46,8 @@ final class InterfaceLogicTests: XCTestCase {
         XCTAssertEqual(auth.headers, "Authorization: Basic dXNlcjpwYXNz")
         XCTAssertEqual(auth.url, "https://example.test")
 
-        XCTAssertNil(CURL.draft(from: "wget https://example.test"))
-        XCTAssertNil(CURL.draft(from: "curl -s"))
+        XCTAssertNil(try CURL.draft(from: "wget https://example.test"))
+        XCTAssertNil(try CURL.draft(from: "curl -s"))
         XCTAssertFalse(CURL.looksLikeCommand("https://example.test/curl"))
     }
 
@@ -58,7 +59,7 @@ final class InterfaceLogicTests: XCTestCase {
         draft.body = "{\"ok\": true}"
         let command = CURL.command(for: draft)
         XCTAssertTrue(command.hasPrefix("curl \\\n  -X 'PATCH'"))
-        XCTAssertEqual(CURL.draft(from: command), draft)
+        XCTAssertEqual(try CURL.draft(from: command), draft)
 
         var capture = CapturedRequest(method: "GET", url: "https://example.test/")
         capture.requestHeaders = [
@@ -111,7 +112,7 @@ final class InterfaceLogicTests: XCTestCase {
 
         // Unknown flags with non-scheme values do not steal a scheme-bearing URL
         let unknownFlag = try XCTUnwrap(
-            CURL.draft(from: "curl --aws-sigv4 aws:amz:us-east-1:s3 --future-opt tokenValue https://api.example.test/v1")
+            CURL.draft(from: "curl --cacert ca.pem --future-opt tokenValue https://api.example.test/v1")
         )
         XCTAssertEqual(unknownFlag.url, "https://api.example.test/v1")
 
@@ -122,7 +123,83 @@ final class InterfaceLogicTests: XCTestCase {
         XCTAssertLessThan(shortCurl.count, longExistingURL.count)
         let pasted = try XCTUnwrap(CURL.importedDraft(replacing: longExistingURL, with: shortCurl))
         XCTAssertEqual(pasted.url, "https://example.test/ping")
-        XCTAssertNil(CURL.importedDraft(replacing: shortCurl, with: "curl https://example.test/pong"))
+        XCTAssertNil(try CURL.importedDraft(replacing: shortCurl, with: "curl https://example.test/pong"))
+    }
+
+    func testCURLImportShortOptionsKeepTheRequest() throws {
+        func imported(_ command: String) throws -> ReplayDraft { try XCTUnwrap(CURL.draft(from: command)) }
+
+        let delete = try imported("curl -sX DELETE https://example.test/items/1")
+        XCTAssertEqual(delete.method, "DELETE")
+        XCTAssertEqual(delete.url, "https://example.test/items/1")
+        XCTAssertEqual(try imported("curl -sSLX PUT example.test -d x=1").method, "PUT")
+        XCTAssertEqual(try imported("curl -sXPATCH example.test").method, "PATCH")
+
+        let attached = try imported(#"curl -d'{"a":1}' -HX-Id:7 -uuser:pass https://example.test"#)
+        XCTAssertEqual(attached.method, "POST")
+        XCTAssertEqual(attached.body, #"{"a":1}"#)
+        XCTAssertEqual(attached.headers, "X-Id: 7\nAuthorization: Basic dXNlcjpwYXNz")
+
+        // The value of a skipped option is never mistaken for the URL or another option.
+        XCTAssertEqual(try imported("curl -so out.json example.test/a").url, "http://example.test/a")
+        XCTAssertEqual(try imported("curl -d '' https://example.test").method, "POST")
+        XCTAssertEqual(try imported("curl https://example.test | grep -F x -r 5").headers, "")
+
+        // An explicit header replaces the one an option implies.
+        let json = try imported(#"curl --json '{}' -H 'Accept: text/plain' https://example.test"#)
+        XCTAssertEqual(json.headers, "Accept: text/plain\nContent-Type: application/json")
+        XCTAssertEqual(
+            try imported("curl -r 0-99 --oauth2-bearer t -b a=1 -b b=2 https://example.test").headers,
+            "Cookie: a=1; b=2\nRange: bytes=0-99\nAuthorization: Bearer t")
+
+        // Browsers escape brackets for cURL’s globbing.
+        XCTAssertEqual(
+            try imported(#"curl 'https://example.test/?f\[a\]=1'"#).url, "https://example.test/?f[a]=1")
+        XCTAssertEqual(
+            try imported("curl -H 'Host: example.test' https://example.test/a").headers, "")
+    }
+
+    func testCURLImportRejectsWhatItCannotRepresent() {
+        for command in [
+            "curl -F a=b https://example.test", "curl -sF a=b https://example.test",
+            "curl -T file https://example.test", "curl -d @body.json https://example.test",
+            "curl -d@body.json https://example.test", "curl --data-binary @- https://example.test",
+            "curl --json @body.json https://example.test", "curl --data-urlencode name@file https://example.test",
+            "curl -H @headers.txt https://example.test", "curl -b cookies.txt https://example.test",
+            "curl -X PROPFIND https://example.test", "curl -K config https://example.test",
+            "curl --aws-sigv4 aws:amz https://example.test", "curl --digest -u a:b https://example.test",
+            "curl -H 'Host: other.test' https://example.test", "curl https://a.test --next https://b.test",
+            #"curl ^"https://example.test^""#,
+        ] {
+            XCTAssertThrowsError(try CURL.draft(from: command), command) { error in
+                XCTAssertTrue(error is InputError, command)
+            }
+        }
+        // Text that only looks like a file reference is still sent literally.
+        XCTAssertEqual(try CURL.draft(from: "curl --data-raw @x https://example.test")?.body, "@x")
+        XCTAssertEqual(
+            try CURL.draft(from: "curl --data-urlencode a@b=c https://example.test")?.body, "a@b=c")
+    }
+
+    func testCURLExportEncodingsAndBinaryBodies() throws {
+        var capture = CapturedRequest(method: "POST", url: "https://example.test/?f[a]=1", requestSize: 3)
+        capture.requestHeaders = ["accept-encoding": "gzip, br", "content-type": "image/png"]
+        capture.requestBody = Data([0, 255, 1])
+        XCTAssertEqual(
+            CURL.command(for: capture),
+            """
+            echo 'AP8B' | base64 --decode | \\
+            curl \\
+              -X 'POST' \\
+              --globoff \\
+              'https://example.test/?f[a]=1' \\
+              --compressed \\
+              -H 'content-type: image/png' \\
+              --data-binary @-
+            """)
+        // Bytes that aren’t UTF-8 are binary even without a NUL.
+        capture.requestBody = Data([0xE9])
+        XCTAssertTrue(CURL.command(for: capture).contains("--data-binary @-"))
     }
 
     func testHeaderRowsRoundTrip() {
@@ -188,6 +265,56 @@ final class InterfaceLogicTests: XCTestCase {
             XCTAssertTrue(renderedJSON.truncated)
         } else {
             XCTFail("Expected JSON kind")
+        }
+    }
+
+    func testBodyRenderingUsesDeclaredCharset() throws {
+        func text(_ data: Data, _ type: String) -> String? {
+            switch RenderedBody.make(data, contentType: type).kind {
+            case .text(let text), .json(_, let text): text
+            default: nil
+            }
+        }
+        XCTAssertEqual(text(Data([0x63, 0x61, 0x66, 0xE9]), "text/plain; charset=ISO-8859-1"), "café")
+        XCTAssertEqual(text(Data([0xC4, 0xE3, 0xBA, 0xC3]), "text/html; charset=\"gbk\""), "你好")
+        XCTAssertEqual(text(Data([0x93, 0xFA, 0x96, 0x7B]), "text/html;charset=Shift_JIS"), "日本")
+        let utf16 = try XCTUnwrap(#"{"a":"é"}"#.data(using: .utf16))
+        XCTAssertEqual(text(utf16, "application/json; charset=utf-16"), #"{"a":"é"}"#)
+        // UTF-8 with the wrong declaration still reads correctly.
+        XCTAssertEqual(text(Data("café".utf8), "text/plain; charset=iso-8859-1"), "café")
+        let undeclared = Data([0xE9, 0x74, 0x61, 0x67, 0x65])
+        XCTAssertNil(text(undeclared, "text/plain"))
+        XCTAssertNil(text(undeclared, "text/plain; charset=unknown"))
+    }
+
+    func testRequestInputsKeepStraightQuotes() async throws {
+        struct Editor: View {
+            @State var draft: ReplayDraft
+            @FocusState var focus: EditorFocus?
+            var body: some View { Form { RequestEditorSections(draft: $draft, focus: $focus) } }
+        }
+        var draft = ReplayDraft()
+        draft.method = "POST"
+        draft.headers = "X-Id: 1"
+        draft.body = "{}"
+        let state = AppState(storage: StorageService(databaseURL: FileManager.default.temporaryDirectory))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: Editor(draft: draft).environment(state))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        try await Task.sleep(for: .milliseconds(500))
+        func inputs(_ view: UIView) -> [UIView & UITextInputTraits] {
+            ((view as? UITextField).map { [$0] } ?? (view as? UITextView).map { [$0] } ?? [])
+                + view.subviews.flatMap(inputs)
+        }
+        let found = inputs(window)
+        XCTAssertGreaterThanOrEqual(found.count, 4)
+        for input in found {
+            XCTAssertTrue(input.becomeFirstResponder())
+            XCTAssertEqual(input.smartQuotesType, .no)
+            XCTAssertEqual(input.smartDashesType, .no)
+            XCTAssertEqual(input.autocorrectionType, .no)
         }
     }
 

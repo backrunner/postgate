@@ -87,6 +87,14 @@ final class AppState {
         notify("Copied \(label)", symbol: "doc.on.doc.fill")
     }
 
+    func copyCURL(_ capture: CapturedRequest) {
+        copy(CURL.command(for: capture), label: "cURL Command")
+        if capture.requestBody == nil, capture.requestSize > 0 {
+            notify(
+                "Copied cURL Command without its body, which wasn’t recorded", symbol: "exclamationmark.triangle.fill")
+        }
+    }
+
     // MARK: Rules
 
     func updateGroups(_ changes: (inout [RuleGroup]) throws -> Void) async throws {
@@ -120,8 +128,14 @@ final class AppState {
                 let incoming = try await HARImport.read(file, source: example ? "Example" : "HAR")
                 try await storage.saveCapturedRequests(incoming)
                 try await reload()
-                if !example {
-                    notify(incoming.count == 1 ? "Imported 1 request" : "Imported \(incoming.count) requests")
+                let hidden = Set(incoming.map(\.id)).subtracting(captures.map(\.id)).count
+                let message = incoming.count == 1 ? "Imported 1 request" : "Imported \(incoming.count) requests"
+                if hidden > 0 {
+                    notify(
+                        "\(message). \(hidden) not shown: Capture lists only the latest 1,000 by date.",
+                        symbol: "exclamationmark.triangle.fill")
+                } else if !example {
+                    notify(message)
                 }
             } else {
                 try await storage.clearCaptures()
@@ -207,13 +221,13 @@ final class AppState {
         running = Task {
             defer { running = nil }
             do {
-                let request = try draft.request()
+                _ = try draft.request()
+                // Match the URL as entered, like Try It, rather than its percent-encoded form.
+                let url = draft.url.trimmingCharacters(in: .whitespacesAndNewlines)
                 let action =
                     reviewed
                     ? nil
-                    : try RustCore.matchRule(
-                        groups: groups, url: request.url?.absoluteString ?? draft.url, method: draft.method
-                    )
+                    : try RustCore.matchRule(groups: groups, url: url, method: draft.method)
                 if case .host(let target) = action {
                     review = try draft.changingHost(to: target)
                     return

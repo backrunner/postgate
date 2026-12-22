@@ -18,7 +18,7 @@ struct RenderedBody: Sendable {
     private static let formatLimit = 2 * 1024 * 1024
 
     static func make(_ data: Data?, contentType: String) -> RenderedBody {
-        guard let data, !data.isEmpty else { return RenderedBody(kind: .empty, truncated: false) }
+        guard var data, !data.isEmpty else { return RenderedBody(kind: .empty, truncated: false) }
         let mime = contentType.lowercased()
         if mime.hasPrefix("image/"), !mime.contains("svg"), let image = UIImage(data: data) {
             let scale = image.scale
@@ -26,6 +26,7 @@ struct RenderedBody: Sendable {
                 kind: .image(width: Int(image.size.width * scale), height: Int(image.size.height * scale)),
                 truncated: false)
         }
+        data = utf8(data, contentType: contentType)
         let head = data.prefix(previewLimit)
         guard !head.contains(0), let text = decode(head) else {
             return RenderedBody(kind: .binary(hex: hexDump(data.prefix(256))), truncated: data.count > 256)
@@ -40,6 +41,29 @@ struct RenderedBody: Sendable {
                 truncated: cut || data.count > previewLimit)
         }
         return RenderedBody(kind: .text(text), truncated: data.count > previewLimit)
+    }
+
+    /// Converts text in the charset its Content-Type declares to UTF-8. Other bodies, and text
+    /// that is already UTF-8 whatever its declaration, are returned unchanged.
+    static func utf8(_ data: Data, contentType: String) -> Data {
+        guard let encoding = charset(contentType), data.contains(0) || String(data: data, encoding: .utf8) == nil
+        else { return data }
+        return String(data: data, encoding: encoding).map { Data($0.utf8) } ?? data
+    }
+
+    private static func charset(_ contentType: String) -> String.Encoding? {
+        for parameter in contentType.split(separator: ";").dropFirst() {
+            let pair = parameter.split(separator: "=", maxSplits: 1).map {
+                $0.trimmingCharacters(in: CharacterSet(charactersIn: " \t\"'")).lowercased()
+            }
+            guard pair.count == 2, pair[0] == "charset" else { continue }
+            // Like browsers, read the older Chinese charsets as their superset.
+            let name = ["gb2312", "gbk", "x-gbk"].contains(pair[1]) ? "gb18030" : pair[1]
+            let encoding = CFStringConvertIANACharSetNameToEncoding(name as CFString)
+            guard encoding != kCFStringEncodingInvalidId else { return nil }
+            return String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(encoding))
+        }
+        return nil
     }
 
     /// Decodes a bounded prefix that may end in the middle of a UTF-8 scalar.
@@ -231,8 +255,9 @@ struct BodySection: View {
     }
 
     private var copyableText: String? {
-        guard let data, !data.isEmpty, !data.contains(0) else { return nil }
-        return String(data: data, encoding: .utf8)
+        guard let data, !data.isEmpty else { return nil }
+        let text = RenderedBody.utf8(data, contentType: contentType)
+        return text.contains(0) ? nil : String(data: text, encoding: .utf8)
     }
 
     @ViewBuilder private var content: some View {

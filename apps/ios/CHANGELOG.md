@@ -1,3 +1,35 @@
+## 2026-12-22 - Request Fidelity Fixes
+
+### Summary
+
+Requests, rules and archives now keep what you entered or imported, and PostGate says so when it can't.
+
+### Changes
+
+1. **Replay**
+   - URLs with characters such as [ ] and | are percent-encoded instead of rejected, including imported ones
+   - Details and exports show the HTTP version the server negotiated
+   - Plain HTTP to a public host explains why iOS blocks it
+   - Slow Throttle Response rules no longer run into the connection timeout
+   - The keyboard no longer turns quotes and dashes into typographic ones
+
+2. **cURL**
+   - Import reads combined and attached short options such as -sX DELETE and -d'{}'
+   - Forms, file references, unsupported methods and similar options show an error instead of importing a different request
+   - Export uses --compressed in place of Accept-Encoding, pipes binary bodies and says when a body wasn't recorded
+
+3. **Rules**
+   - Wildcards ignore case in the host, and https://example.com/* also matches https://example.com
+   - Rename works from an open group
+
+4. **Capture**
+   - Import says how many requests fall outside the latest 1,000
+   - Repeated headers are joined instead of keeping the last one
+   - Text in the charset its Content-Type declares is readable instead of shown as binary
+
+5. **Settings**
+   - The storage note describes the file protection the database uses
+
 ## 2026-12-15 - Desktop Color Theme
 
 ### Summary

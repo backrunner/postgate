@@ -331,7 +331,7 @@ struct CaptureView: View {
         Button("Copy URL", systemImage: "link") { state.copy(item.url, label: "URL") }
         Button("Copy as cURL", systemImage: "terminal") {
             Task {
-                do { state.copy(CURL.command(for: try await state.record(item.id)), label: "cURL Command") } catch {
+                do { state.copyCURL(try await state.record(item.id)) } catch {
                     state.fail("Couldn’t Copy Request", error)
                 }
             }

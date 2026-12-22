@@ -190,6 +190,84 @@ final class PostGateTests: XCTestCase {
         XCTAssertThrowsError(try draft.request())
     }
 
+    func testURLsWithEncodableCharacters() async throws {
+        for (url, sent) in [
+            ("https://example.test/?filter[name]=foo", "https://example.test/?filter%5Bname%5D=foo"),
+            ("https://example.test/a%2Fb?q=a%20b|c", "https://example.test/a%2Fb?q=a%20b%7Cc"),
+            ("https://example.test/?q=100%&r=%zz", "https://example.test/?q=100%25&r=%25zz"),
+            ("https://münchen.test/ü%20[1]", "https://xn--mnchen-3ya.test/%C3%BC%20%5B1%5D"),
+            ("https://[::1]:8080/?a[b]=1", "https://[::1]:8080/?a%5Bb%5D=1"),
+            ("https://example.test/?q=日本", "https://example.test/?q=%E6%97%A5%E6%9C%AC"),
+        ] {
+            XCTAssertEqual(try HTTPFields.url(url).absoluteString, sent)
+            var capture = CapturedRequest(method: "GET", url: url, statusCode: 200)
+            capture.responseBody = Data("OK".utf8)
+            let draft = try ReplayDraft(capture: capture)
+            XCTAssertEqual(draft.url, url)
+            XCTAssertEqual(try draft.request().url?.absoluteString, sent)
+            XCTAssertEqual(try HARImport.decode(HARExport(request: capture).data).first?.url, url)
+        }
+        // Rules match the URL as entered, as Try It does.
+        let state = AppState(storage: StorageService(databaseURL: database()))
+        await state.initialize()
+        let url = "https://example.test/?filter[name]=foo"
+        let rule = Rule(pattern: url, patternType: .exact, action: .statusCode(204))
+        let checked = try RuleForm(rule).validated()
+        try await state.updateGroups { $0 = [RuleGroup(name: "Mock", rules: [checked])] }
+        var draft = ReplayDraft()
+        draft.url = url
+        state.send(draft)
+        await state.running?.value
+        XCTAssertEqual(state.result?.statusCode, 204)
+    }
+
+    func testWildcardMatchesBareHost() throws {
+        let groups = [RuleGroup(name: "Mock", rules: [Rule(pattern: "https://example.test/*", action: .cors)])]
+        for url in ["https://example.test", "https://Example.TEST/a", "https://example.test?q=1"] {
+            XCTAssertEqual(try RustCore.matchRule(groups: groups, url: url, method: "GET"), .cors, url)
+        }
+        XCTAssertNil(try RustCore.matchRule(groups: groups, url: "https://example.test.other", method: "GET"))
+    }
+
+    func testPlainHTTPToPublicHostIsExplained() async throws {
+        var draft = ReplayDraft()
+        draft.url = "http://example.test/"
+        do {
+            _ = try await ProxyService.execute(draft, action: nil)
+            XCTFail("App Transport Security should block this request")
+        } catch let error as InputError {
+            XCTAssertTrue(error.message.hasPrefix("iOS blocks plain HTTP"))
+        }
+    }
+
+    func testImportSaysWhenRequestsAreNotListed() async throws {
+        let state = AppState(storage: StorageService(databaseURL: database()))
+        await state.initialize()
+        try await state.storage.saveCapturedRequests(
+            (0..<1000).map { CapturedRequest(id: String($0), method: "GET", url: "https://example.test/\($0)") })
+        try await state.reload()
+        let file = database().appendingPathExtension("har")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let old = CapturedRequest(
+            timestamp: Date(timeIntervalSince1970: 0), method: "GET", url: "https://example.test/old", statusCode: 200)
+        try HARExport(request: old).data.write(to: file)
+        await state.changeCaptures(file: file)
+        XCTAssertNil(state.error)
+        XCTAssertEqual(
+            state.toast?.message, "Imported 1 request. 1 not shown: Capture lists only the latest 1,000 by date.")
+        await state.changeCaptures(file: nil)
+        await state.changeCaptures(file: file)
+        XCTAssertEqual(state.toast?.message, "Imported 1 request")
+    }
+
+    func testCopyCURLSaysWhenTheBodyIsMissing() {
+        let state = AppState(storage: StorageService(databaseURL: database()))
+        state.copyCURL(CapturedRequest(method: "POST", url: "https://example.test", requestSize: 4))
+        XCTAssertEqual(state.toast?.message, "Copied cURL Command without its body, which wasn’t recorded")
+        state.copyCURL(CapturedRequest(method: "GET", url: "https://example.test"))
+        XCTAssertEqual(state.toast?.message, "Copied cURL Command")
+    }
+
     func testMockAndInterceptFlow() async throws {
         let state = AppState(storage: StorageService(databaseURL: database()))
         await state.initialize()
@@ -418,6 +496,19 @@ final class PostGateTests: XCTestCase {
         XCTAssertNil(brokenState.startupError)
     }
 
+    func testHARImportJoinsRepeatedHeaders() throws {
+        let archive = #"""
+            {"log":{"entries":[{"startedDateTime":"2026-12-14T01:00:00Z",
+            "request":{"method":"GET","url":"https://example.test/","headers":[]},
+            "response":{"status":200,"headers":[{"name":"Vary","value":"Origin"},{"name":"vary","value":"Accept"},
+            {"name":"Set-Cookie","value":"a"},{"name":"Set-Cookie","value":"b"},
+            {"name":"Content-Type","value":"text/html"},{"name":"Content-Type","value":"text/plain"}]}}]}}
+            """#
+        let headers = try HARImport.decode(Data(archive.utf8)).first?.responseHeaders
+        XCTAssertEqual(
+            headers, ["vary": "Origin, Accept", "set-cookie": "[redacted]", "content-type": "text/plain"])
+    }
+
     func testHAREdgeCasesAndFFIPacketRoundTrip() async throws {
         // Fragment stripping, line-wrapped base64, no fabricated response content-type, valid HTTP version
         let harWithFragmentAndWrappedBase64 = #"""
@@ -526,6 +617,15 @@ final class PostGateTests: XCTestCase {
         draft.body = ""
         let redirect = try await ProxyService.execute(draft, action: nil, reviewed: true)
         XCTAssertEqual(redirect.statusCode, 302)
+        // The negotiated version is known as soon as the body ends.
+        for _ in 0..<10 {
+            let delegate = ReplayDelegate()
+            let (bytes, _) = try await URLSession.shared.bytes(for: draft.request(), delegate: delegate)
+            for try await _ in bytes {}
+            XCTAssertEqual(delegate.protocolVersion, "HTTP/1.1")
+        }
+        XCTAssertEqual(ReplayDelegate.version("h2"), "HTTP/2")
+        XCTAssertEqual(ReplayDelegate.version("h3"), "HTTP/3")
         XCTAssertTrue(redirect.isIntercepted)
         draft.url = "http://127.0.0.1:\(port)/speed"
         let paced = try await ProxyService.execute(draft, action: .speed(4))

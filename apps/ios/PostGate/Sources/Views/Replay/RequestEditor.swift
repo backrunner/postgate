@@ -44,6 +44,7 @@ struct RequestLine: View {
     @Environment(AppState.self) private var state
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @State private var importProblem: Problem?
 
     var body: some View {
         // At the largest text sizes on iPhone, the URL takes the full width below the method
@@ -70,17 +71,25 @@ struct RequestLine: View {
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .padding(.vertical, 2)
+        .problemAlert($importProblem)
     }
 
     /// Pasting a cURL command imports it; Return ends editing instead of adding a line.
     private func handleURL(old: String, new: String) {
-        if CURL.looksLikeCommand(new) && !CURL.looksLikeCommand(old),
-            let imported = CURL.importedDraft(replacing: old, with: new)
-        {
-            draft = imported
-            focus.wrappedValue = nil
-            state.notify("Imported cURL command", symbol: "terminal.fill")
-        } else if new.contains(where: \.isNewline) {
+        do {
+            if let imported = try CURL.importedDraft(replacing: old, with: new) {
+                draft = imported
+                focus.wrappedValue = nil
+                state.notify("Imported cURL command", symbol: "terminal.fill")
+                return
+            }
+        } catch {
+            // Keep the request as it was rather than import something different.
+            draft.url = old
+            importProblem = Problem("Can’t Import cURL Command", error)
+            return
+        }
+        if new.contains(where: \.isNewline) {
             draft.url = new.filter { !$0.isNewline }
             if new.last?.isNewline == true { focus.wrappedValue = nil }
         }

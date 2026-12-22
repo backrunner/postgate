@@ -73,7 +73,7 @@ struct SettingsView: View {
                     Text("Data")
                 } footer: {
                     Text(
-                        "PostGate stores everything on this device with complete file protection. Nothing is synced or backed up."
+                        "PostGate stores everything on this device. iOS keeps it encrypted after a restart until you first unlock the device. Nothing is synced or backed up."
                     )
                 }
 

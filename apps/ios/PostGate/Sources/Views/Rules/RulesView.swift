@@ -74,14 +74,15 @@ struct RulesView: View {
             .navigationDestination(for: String.self) { id in
                 RuleGroupView(id: id) { group in rename(group) }
             }
-            .alert(naming?.title ?? "", isPresented: .isPresent($naming), presenting: naming) { naming in
-                TextField("Name", text: $name)
-                    .accessibilityIdentifier("groupName")
-                Button("Cancel", role: .cancel) {}
-                Button(naming.isNew ? "Create" : "Rename") { commit(naming) }
-            } message: { naming in
-                if naming.isNew { Text("Turn related rules on and off together.") }
-            }
+        }
+        // On the stack rather than the list, so a pushed group can present it too.
+        .alert(naming?.title ?? "", isPresented: .isPresent($naming), presenting: naming) { naming in
+            TextField("Name", text: $name)
+                .accessibilityIdentifier("groupName")
+            Button("Cancel", role: .cancel) {}
+            Button(naming.isNew ? "Create" : "Rename") { commit(naming) }
+        } message: { naming in
+            if naming.isNew { Text("Turn related rules on and off together.") }
         }
     }
 

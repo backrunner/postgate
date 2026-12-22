@@ -61,12 +61,27 @@ struct ContentView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                     .allowsHitTesting(false)
                     .task(id: toast.id) {
-                        try? await Task.sleep(for: .seconds(1.8))
+                        // Longer messages stay up long enough to read.
+                        try? await Task.sleep(for: .seconds(max(1.8, Double(toast.message.count) * 0.06)))
                         withAnimation(.snappy) { state.dismissToast(toast.id) }
                     }
             }
         }
         .animation(.snappy, value: state.toast)
+        // Quotes and dashes in requests are syntax. SwiftUI has no modifier to keep the keyboard
+        // from replacing them, and turning off autocorrection doesn’t.
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) {
+            guard let field = $0.object as? UITextField, field.smartQuotesType != .no else { return }
+            field.smartQuotesType = .no
+            field.smartDashesType = .no
+            field.reloadInputViews()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextView.textDidBeginEditingNotification)) {
+            guard let view = $0.object as? UITextView, view.smartQuotesType != .no else { return }
+            view.smartQuotesType = .no
+            view.smartDashesType = .no
+            view.reloadInputViews()
+        }
         .sensoryFeedback(.success, trigger: state.toast?.id) { _, id in id != nil }
         .sensoryFeedback(.error, trigger: state.error) { _, error in error != nil }
         .alert(

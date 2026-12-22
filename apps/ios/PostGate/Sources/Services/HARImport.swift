@@ -113,10 +113,17 @@ enum HARImport {
     }
 
     private static func headers(_ input: [Header], fallbackMime: String?) -> [String: String] {
+        // Repeating these is an error, so joining their values would only corrupt them.
+        let single: Set = ["content-type", "content-length", "location"]
         var fields = [String: String]()
         for item in input {
             guard !item.name.contains(where: \.isNewline), !item.value.contains(where: \.isNewline) else { continue }
-            fields[item.name.lowercased()] = item.value
+            let name = item.name.lowercased()
+            if let earlier = fields[name], !single.contains(name) {
+                fields[name] = earlier + ", " + item.value
+            } else {
+                fields[name] = item.value
+            }
         }
         if fields["content-type"] == nil,
             let trimmedMime = fallbackMime?.trimmingCharacters(in: .whitespacesAndNewlines),

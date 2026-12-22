@@ -188,9 +188,7 @@ struct RequestDetailView: View {
 
     @ViewBuilder private var shareActions: some View {
         Button("Copy URL", systemImage: "link") { state.copy(request.url, label: "URL") }
-        Button("Copy as cURL", systemImage: "terminal") {
-            state.copy(CURL.command(for: request), label: "cURL Command")
-        }
+        Button("Copy as cURL", systemImage: "terminal") { state.copyCURL(request) }
         Button("Export as HAR…", systemImage: "square.and.arrow.up") { confirmingExport = true }
     }
 

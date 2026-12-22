@@ -45,7 +45,7 @@ struct HARExport: FileDocument {
         let httpVersion = rawVersion.uppercased().hasPrefix("HTTP/") ? rawVersion : "HTTP/1.1"
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         var outgoing: [String: Any] = [
-            "method": request.method, "url": url.absoluteString, "httpVersion": httpVersion,
+            "method": request.method, "url": request.url, "httpVersion": httpVersion,
             "headers": headers(sent), "cookies": [], "headersSize": -1, "bodySize": request.requestSize,
             "queryString": query.map { ["name": $0.name, "value": $0.value ?? ""] },
         ]

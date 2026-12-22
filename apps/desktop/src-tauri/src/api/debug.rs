@@ -30,7 +30,16 @@ impl PostGateApi {
     }
 
     pub fn clear_console_logs(&self, session_id: Option<&str>) {
-        self.state.clear_console_logs(session_id);
+        match session_id {
+            Some(_) => self.state.clear_console_logs(session_id),
+            // Without a session, clear the logs of all sessions but keep the
+            // sessions, errors and network data (`clear_all_debug_data` drops those).
+            None => {
+                for session in self.state.get_debug_sessions() {
+                    self.state.clear_console_logs(Some(&session.id));
+                }
+            }
+        }
         self.state.emit_ui(DEBUG_CHANGED_EVENT, ());
     }
 

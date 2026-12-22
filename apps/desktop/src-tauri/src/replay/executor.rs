@@ -19,6 +19,21 @@ struct BuiltRequestBody {
     content_type: Option<String>,
 }
 
+/// Decide the Content-Type to set for `body`, if the user's headers don't
+/// already settle it. A multipart body is unreadable without its freshly
+/// generated boundary, so there any existing header has to be replaced.
+fn content_type_to_set<'a>(
+    body: &RequestBody,
+    built: &'a BuiltRequestBody,
+    headers: &HeaderMap,
+) -> Option<&'a str> {
+    let replace = matches!(body, RequestBody::FormData { .. });
+    built
+        .content_type
+        .as_deref()
+        .filter(|_| replace || !headers.contains_key(CONTENT_TYPE))
+}
+
 /// Execute a saved request and return the response
 pub async fn execute_request(request: &SavedRequest) -> Result<ReplayResponse> {
     let client = replay_client()?;
@@ -113,15 +128,13 @@ async fn execute_request_with_client(
     }
 
     // Add Content-Type header for body if needed
-    if let Some(content_type) = body.content_type.as_deref() {
-        if !headers.contains_key(CONTENT_TYPE) {
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_str(content_type).map_err(|error| {
-                    PostGateError::Proxy(format!("Invalid body content type: {error}"))
-                })?,
-            );
-        }
+    if let Some(content_type) = content_type_to_set(&request.body, &body, &headers) {
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_str(content_type).map_err(|error| {
+                PostGateError::Proxy(format!("Invalid body content type: {error}"))
+            })?,
+        );
     }
 
     let response = client
@@ -209,15 +222,15 @@ fn build_request_url(request: &SavedRequest) -> Result<url::Url> {
         )));
     }
     url.set_fragment(None);
+    // Merely calling `query_pairs_mut` adds a `?`, so leave the URL alone unless
+    // there is something to append.
+    for parameter in request
+        .query_params
+        .iter()
+        .filter(|parameter| parameter.enabled)
     {
-        let mut query = url.query_pairs_mut();
-        for parameter in request
-            .query_params
-            .iter()
-            .filter(|parameter| parameter.enabled)
-        {
-            query.append_pair(&parameter.key, &parameter.value);
-        }
+        url.query_pairs_mut()
+            .append_pair(&parameter.key, &parameter.value);
     }
     Ok(url)
 }
@@ -513,6 +526,46 @@ mod tests {
                 ("a b".into(), "x/y".into())
             ]
         );
+    }
+
+    #[test]
+    fn request_url_is_untouched_without_enabled_params() {
+        for raw in [
+            "https://example.com/path",
+            "https://example.com/a.css?inline",
+            "https://example.com/s?sig=a%20b,c+d&empty=",
+        ] {
+            let mut request = saved_request(raw.into(), RequestBody::None);
+            request.query_params.push(KeyValuePair {
+                key: "off".into(),
+                value: "1".into(),
+                enabled: false,
+                description: None,
+            });
+            assert_eq!(build_request_url(&request).unwrap().as_str(), raw);
+        }
+    }
+
+    #[test]
+    fn form_data_replaces_stale_multipart_content_type() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=stale"),
+        );
+
+        let form = RequestBody::FormData { fields: vec![] };
+        let built = build_request_body(&form).unwrap();
+        assert_eq!(
+            content_type_to_set(&form, &built, &headers),
+            built.content_type.as_deref()
+        );
+
+        let json = RequestBody::Json {
+            content: "{}".into(),
+        };
+        let built = build_request_body(&json).unwrap();
+        assert_eq!(content_type_to_set(&json, &built, &headers), None);
     }
 
     #[tokio::test]

@@ -234,7 +234,8 @@ impl SessionManager {
         self.sessions.get(session_id).map(|r| r.clone())
     }
 
-    /// Get console logs for a session
+    /// Get console logs for a session in chronological order. `limit` keeps the
+    /// newest logs; `offset` skips that many of the newest to page further back.
     pub fn get_console_logs(
         &self,
         session_id: &str,
@@ -245,8 +246,9 @@ impl SessionManager {
             .get(session_id)
             .map(|logs| {
                 let offset = offset.unwrap_or(0);
-                let limit = limit.unwrap_or(logs.len());
-                logs.iter().skip(offset).take(limit).cloned().collect()
+                let end = logs.len().saturating_sub(offset);
+                let start = end.saturating_sub(limit.unwrap_or(end));
+                logs.iter().skip(start).take(end - start).cloned().collect()
             })
             .unwrap_or_default()
     }
@@ -406,5 +408,45 @@ impl Default for SessionManager {
             log_counter: AtomicUsize::new(0),
             max_logs_per_session: 10000,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::debug::{ConsoleArg, ConsoleLevel};
+
+    #[test]
+    fn console_logs_page_back_from_the_newest() {
+        let manager = SessionManager::new();
+        let session = manager.create_session("https://a.test".into(), None, None, false, 9229);
+        for i in 0..5 {
+            manager.add_console_log(
+                &session.id,
+                ConsoleLog {
+                    id: i.to_string(),
+                    session_id: session.id.clone(),
+                    level: ConsoleLevel::from("log"),
+                    args: vec![ConsoleArg::Number(i as f64)],
+                    timestamp: i,
+                    stack_trace: None,
+                    source_url: None,
+                    line_number: None,
+                    column_number: None,
+                },
+            );
+        }
+        let ids = |limit, offset| -> Vec<String> {
+            manager
+                .get_console_logs(&session.id, limit, offset)
+                .into_iter()
+                .map(|log| log.id)
+                .collect()
+        };
+        assert_eq!(ids(Some(2), None), ["3", "4"]);
+        assert_eq!(ids(Some(2), Some(2)), ["1", "2"]);
+        assert_eq!(ids(Some(9), Some(4)), ["0"]);
+        assert_eq!(ids(None, None).len(), 5);
+        assert!(ids(Some(2), Some(9)).is_empty());
     }
 }

@@ -96,6 +96,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::window::show_main_window,
             commands::window::get_runtime_capabilities,
+            commands::window::save_file,
+            commands::window::open_plugins_dir,
             commands::proxy::start_proxy,
             commands::proxy::stop_proxy,
             commands::proxy::get_proxy_status,

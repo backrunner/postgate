@@ -49,13 +49,11 @@ impl PostGateApi {
     }
 
     fn notify_profile_imported(&self, summary: &ProfileSummary) {
+        // Refresh even when the profile had no entries: a replacing import may
+        // just have cleared them.
         self.state.emit_ui(PROFILE_CHANGED_EVENT, ());
-        if summary.values > 0 {
-            self.state.emit_ui(super::values::VALUES_CHANGED_EVENT, ());
-        }
-        if summary.collections > 0 || summary.saved_requests > 0 {
-            self.state.emit_ui(super::replay::REPLAY_CHANGED_EVENT, ());
-        }
+        self.state.emit_ui(super::values::VALUES_CHANGED_EVENT, ());
+        self.state.emit_ui(super::replay::REPLAY_CHANGED_EVENT, ());
         if summary.includes_certificate {
             self.state.emit_ui(super::cert::CERT_CHANGED_EVENT, ());
         }

@@ -95,6 +95,23 @@ impl CaptureIndex {
         order.clear();
     }
 
+    /// Remove every entry older than `timestamp` and return the removed IDs.
+    pub fn remove_before(&self, timestamp: i64) -> Vec<String> {
+        let mut removed = Vec::new();
+        let mut order = self.order.write();
+        order.retain(|id| {
+            let older = self
+                .entries
+                .remove_if(id.as_ref(), |_, data| data.timestamp < timestamp)
+                .is_some();
+            if older {
+                removed.push(id.to_string());
+            }
+            !older
+        });
+        removed
+    }
+
     pub fn search(&self, mut query: CaptureIndexQuery) -> CaptureIndexPage {
         if query.limit == 0 {
             query.limit = 50;
@@ -240,6 +257,22 @@ pub(crate) fn capture_matches(data: &CapturedRequestData, query: &CaptureIndexQu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_before_drops_only_older_entries() {
+        let index = CaptureIndex::new(8);
+        for (id, timestamp) in [("old", 1), ("edge", 5), ("new", 9)] {
+            index.record(CapturedRequestData {
+                id: id.into(),
+                timestamp,
+                ..Default::default()
+            });
+        }
+        assert_eq!(index.remove_before(5), vec!["old".to_string()]);
+        assert!(index.get("old").is_none());
+        let page = index.search(CaptureIndexQuery::default());
+        assert_eq!(page.total, 2);
+    }
 
     #[test]
     fn record_coalesces_started_fields_on_completed_update() {

@@ -234,6 +234,8 @@ pub struct CaptureBodyResult {
     pub captured_bytes: usize,
     pub truncated: bool,
     pub encoding: String,
+    /// Whether `Content-Encoding` was removed, i.e. `content` is not the wire bytes.
+    pub decoded: bool,
     pub content: String,
     pub sha256: String,
     pub redacted: bool,

@@ -2,7 +2,7 @@ use crate::api::PostGateApi;
 use crate::error::{PostGateError, Result};
 use crate::mcp::auth::{
     audit_mcp, authenticate_bearer, generate_salt, generate_token, has_required_scopes, hash_token,
-    missing_scopes, required_scopes_for_resource, required_scopes_for_tool, token_matches,
+    missing_scopes, required_scopes_for_call, required_scopes_for_resource, token_matches,
     validate_scopes,
 };
 use crate::mcp::discovery::{
@@ -193,79 +193,18 @@ pub async fn start_server(
     status(&state, None).await
 }
 
-/// Ensure a local auto-discovery client exists in SQLite (with full scopes,
-/// auditable and revocable in Settings) and publish its bearer token into the
-/// owner-only (`0600`) `~/.postgate/session.json` file.
+/// Publish the local auto-discovery client's bearer token into the owner-only
+/// (`0600`) `~/.postgate/session.json` file.
 async fn ensure_local_discovery_session(state: &Arc<AppState>, port: u16) -> Result<()> {
-    let db = state.get_database().await?;
-    let records = db.get_mcp_client_auth_records().await?;
-    let existing_session = read_session_file();
-    let ca_cert_path = state
-        .data_dir
-        .join("ca.crt")
-        .to_string_lossy()
-        .to_string();
-
-    // Reuse existing auto-discovery token if the session file still matches an
-    // active (non-revoked) auto-discovery client record.
-    if let Some(ref desc) = existing_session {
-        if let Some(record) = records
-            .iter()
-            .find(|r| r.client.id == desc.client_id && r.client.name == AUTO_DISCOVERY_CLIENT_NAME)
-        {
-            if token_matches(record, &desc.token) {
-                // Keep all known scopes up to date on upgrades
-                let all_scopes = all_known_scopes();
-                if record.client.scopes.len() < all_scopes.len() {
-                    let _ = db
-                        .update_mcp_client_scopes(&record.client.id, &all_scopes)
-                        .await;
-                }
-                let refreshed = LocalSessionDescriptor {
-                    version: 1,
-                    pid: std::process::id(),
-                    endpoint: endpoint(port),
-                    port,
-                    client_id: record.client.id.clone(),
-                    client_name: record.client.name.clone(),
-                    token: desc.token.clone(),
-                    ca_cert_path: Some(ca_cert_path),
-                    updated_at: chrono::Utc::now().timestamp_millis(),
-                };
-                write_session_file(&refreshed).map_err(|e| {
-                    PostGateError::Storage(format!("Failed to write MCP session file: {e}"))
-                })?;
-                return Ok(());
-            }
-        }
-    }
-
-    // If an active auto-discovery client exists in DB (e.g. session file was
-    // deleted), rotate its token cleanly; otherwise create a fresh one.
-    let (client_id, token) = if let Some(existing) = records
-        .iter()
-        .find(|r| r.client.name == AUTO_DISCOVERY_CLIENT_NAME)
-    {
-        let token = generate_token();
-        let salt = generate_salt();
-        let hash = hash_token(&salt, &token);
-        let _ = db
-            .rotate_mcp_client_token(&existing.client.id, &salt, &hash)
-            .await?;
-        let _ = db
-            .update_mcp_client_scopes(&existing.client.id, &all_known_scopes())
-            .await;
-        (existing.client.id.clone(), token)
-    } else {
-        let created = create_client(
-            state,
-            CreateMcpClientInput {
-                name: AUTO_DISCOVERY_CLIENT_NAME.to_string(),
-                scopes: all_known_scopes(),
-            },
-        )
-        .await?;
-        (created.client.id, created.token)
+    let Some((client_id, token)) =
+        resolve_discovery_credentials(state, read_session_file().as_ref()).await?
+    else {
+        tracing::info!(
+            "The '{}' MCP client is revoked; not publishing a local session file",
+            AUTO_DISCOVERY_CLIENT_NAME
+        );
+        remove_session_file(false);
+        return Ok(());
     };
 
     let desc = LocalSessionDescriptor {
@@ -276,12 +215,74 @@ async fn ensure_local_discovery_session(state: &Arc<AppState>, port: u16) -> Res
         client_id,
         client_name: AUTO_DISCOVERY_CLIENT_NAME.to_string(),
         token,
-        ca_cert_path: Some(ca_cert_path),
+        ca_cert_path: Some(
+            state
+                .data_dir
+                .join("ca.crt")
+                .to_string_lossy()
+                .to_string(),
+        ),
         updated_at: chrono::Utc::now().timestamp_millis(),
     };
     write_session_file(&desc)
         .map_err(|e| PostGateError::Storage(format!("Failed to write MCP session file: {e}")))?;
     Ok(())
+}
+
+/// Return `(client_id, token)` of the auto-discovery client, creating it with
+/// full scopes the first time. The user's choices in Settings win afterwards:
+/// scopes are never changed here, and a revoked client is not replaced (`None`).
+/// Creating a client with the same name turns auto-discovery on again.
+async fn resolve_discovery_credentials(
+    state: &Arc<AppState>,
+    session: Option<&LocalSessionDescriptor>,
+) -> Result<Option<(String, String)>> {
+    let db = state.get_database().await?;
+    let records = db.get_mcp_client_auth_records().await?;
+
+    // Reuse the published token while it still belongs to the active client.
+    if let Some(desc) = session {
+        let reusable = records.iter().any(|record| {
+            record.client.id == desc.client_id
+                && record.client.name == AUTO_DISCOVERY_CLIENT_NAME
+                && token_matches(record, &desc.token)
+        });
+        if reusable {
+            return Ok(Some((desc.client_id.clone(), desc.token.clone())));
+        }
+    }
+
+    // The session file is removed on exit, so an existing client gets a new token.
+    if let Some(existing) = records
+        .iter()
+        .find(|r| r.client.name == AUTO_DISCOVERY_CLIENT_NAME)
+    {
+        let token = generate_token();
+        let salt = generate_salt();
+        let hash = hash_token(&salt, &token);
+        db.rotate_mcp_client_token(&existing.client.id, &salt, &hash)
+            .await?;
+        return Ok(Some((existing.client.id.clone(), token)));
+    }
+
+    let revoked = db
+        .get_mcp_clients()
+        .await?
+        .iter()
+        .any(|client| client.name == AUTO_DISCOVERY_CLIENT_NAME);
+    if revoked {
+        return Ok(None);
+    }
+
+    let created = create_client(
+        state,
+        CreateMcpClientInput {
+            name: AUTO_DISCOVERY_CLIENT_NAME.to_string(),
+            scopes: all_known_scopes(),
+        },
+    )
+    .await?;
+    Ok(Some((created.client.id, created.token)))
 }
 
 fn validate_port(port: u16) -> Result<()> {
@@ -620,7 +621,10 @@ fn inspect_single_rpc_object(value: &serde_json::Value) -> Option<ScopeDecision>
                 request_id,
                 operation: "tools/call".to_string(),
                 target: Some(name.to_string()),
-                required_scopes: required_scopes_for_tool(name),
+                required_scopes: required_scopes_for_call(
+                    name,
+                    value.get("params").and_then(|params| params.get("arguments")),
+                ),
             })
         }
         "resources/read" => {
@@ -665,6 +669,38 @@ fn loopback_origins(port: u16, configured: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::auth::required_scopes_for_tool;
+
+    #[tokio::test]
+    async fn auto_discovery_keeps_user_scopes_and_revocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new_headless(dir.path().to_path_buf()).unwrap());
+        let db = state.get_database().await.unwrap();
+
+        let (id, _) = resolve_discovery_credentials(&state, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let scopes = vec![crate::mcp::SCOPE_PROXY_READ.to_string()];
+        db.update_mcp_client_scopes(&id, &scopes).await.unwrap();
+
+        // Next launch without a session file: new token, same client and scopes.
+        let (same_id, token) = resolve_discovery_credentials(&state, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(same_id, id);
+        let bearer = format!("Bearer {token}");
+        let client = authenticate_bearer(&state, Some(&bearer)).await.unwrap();
+        assert_eq!(client.scopes, scopes);
+
+        db.revoke_mcp_client(&id).await.unwrap();
+        assert!(resolve_discovery_credentials(&state, None)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(db.get_mcp_clients().await.unwrap().len(), 1);
+    }
 
     #[test]
     fn mcp_listener_rejects_port_zero() {

@@ -29,10 +29,11 @@ async fn run() -> anyhow::Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let (opts, args) = extract_global_opts(&raw_args)?;
 
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty() || wants_help(&args) {
         print_usage();
         return Ok(());
     }
+    validate_args(&args)?;
 
     // Fast-path: `postgate-cli mcp stdio` bridges stdio directly without printing anything.
     if args.len() >= 2 && args[0] == "mcp" && args[1] == "stdio" {
@@ -189,7 +190,7 @@ async fn dispatch_mcp(client: &PostGateMcpClient, args: &[String]) -> anyhow::Re
         }
         "audit" => {
             let flags = parse_flags(rest);
-            let limit = flags.get("limit").and_then(|v| v.parse::<i32>().ok());
+            let limit = number_flag::<i32>(&flags, "limit")?;
             client
                 .call_tool_json("postgate.mcp.audit_events", json!({ "limit": limit }))
                 .await
@@ -206,10 +207,10 @@ async fn dispatch_proxy(client: &PostGateMcpClient, args: &[String]) -> anyhow::
         "start" => {
             let flags = parse_flags(rest);
             let mut body = Map::new();
-            if let Some(p) = flags.get("port").and_then(|v| v.parse::<u16>().ok()) {
+            if let Some(p) = number_flag::<u16>(&flags, "port")? {
                 body.insert("port".into(), json!(p));
             }
-            if let Some(dp) = flags.get("debug-port").and_then(|v| v.parse::<u16>().ok()) {
+            if let Some(dp) = number_flag::<u16>(&flags, "debug-port")? {
                 body.insert("debugPort".into(), json!(dp));
             }
             if flags.contains_key("no-http2") {
@@ -217,6 +218,9 @@ async fn dispatch_proxy(client: &PostGateMcpClient, args: &[String]) -> anyhow::
             }
             if flags.contains_key("quic") {
                 body.insert("enableQuic".into(), json!(true));
+            }
+            if flags.contains_key("allow-lan") {
+                body.insert("allowLan".into(), json!(true));
             }
             client
                 .call_tool_json("postgate.proxy.start", Value::Object(body))
@@ -233,23 +237,20 @@ async fn dispatch_proxy(client: &PostGateMcpClient, args: &[String]) -> anyhow::
                 .call_tool_json("postgate.proxy.clear_dns_cache", json!({}))
                 .await
         }
-        "persistence" => match rest.first().map(String::as_str) {
+        "persistence" => match rest.first() {
             None => {
                 client
                     .call_tool_json("postgate.proxy.get_persistence", json!({}))
                     .await
             }
-            Some("on" | "true" | "1") => {
+            Some(value) => {
                 client
-                    .call_tool_json("postgate.proxy.set_persistence", json!({ "enabled": true }))
+                    .call_tool_json(
+                        "postgate.proxy.set_persistence",
+                        json!({ "enabled": parse_on_off(value)? }),
+                    )
                     .await
             }
-            Some("off" | "false" | "0") => {
-                client
-                    .call_tool_json("postgate.proxy.set_persistence", json!({ "enabled": false }))
-                    .await
-            }
-            Some(other) => anyhow::bail!("Expected 'on' or 'off', got '{other}'"),
         },
         other => anyhow::bail!("Unknown `proxy` subcommand '{other}'"),
     }
@@ -316,7 +317,7 @@ async fn dispatch_rules(client: &PostGateMcpClient, args: &[String]) -> anyhow::
                 .get("name")
                 .ok_or_else(|| {
                     anyhow::anyhow!(
-                        "Usage: postgate-cli rules upsert --name <name> [--id <id>] [--file <path> | --content <text>] [--disabled]"
+                        "Usage: postgate-cli rules upsert --name <name> [--id <id>] [--file <path> | --content <text>] [--folder <path>] [--priority <n>] [--enabled | --disabled]"
                     )
                 })?;
             let raw_content = if let Some(file) = flags.get("file") {
@@ -337,8 +338,18 @@ async fn dispatch_rules(client: &PostGateMcpClient, args: &[String]) -> anyhow::
             if let Some(folder) = flags.get("folder") {
                 body.insert("folder".into(), json!(folder));
             }
-            if flags.contains_key("disabled") {
-                body.insert("enabled".into(), json!(false));
+            if let Some(priority) = number_flag::<i32>(&flags, "priority")? {
+                body.insert("priority".into(), json!(priority));
+            }
+            match (flags.contains_key("enabled"), flags.contains_key("disabled")) {
+                (true, true) => anyhow::bail!("Use either --enabled or --disabled, not both"),
+                (true, false) => {
+                    body.insert("enabled".into(), json!(true));
+                }
+                (false, true) => {
+                    body.insert("enabled".into(), json!(false));
+                }
+                (false, false) => {}
             }
             client
                 .call_tool_json("postgate.rules.upsert_group", Value::Object(body))
@@ -375,7 +386,7 @@ async fn dispatch_rules(client: &PostGateMcpClient, args: &[String]) -> anyhow::
             if pos.len() < 2 {
                 anyhow::bail!("Usage: postgate-cli rules toggle <group_id> <on|off>");
             }
-            let enabled = matches!(pos[1], "on" | "true" | "1");
+            let enabled = parse_on_off(pos[1])?;
             client
                 .call_tool_json(
                     "postgate.rules.toggle_group",
@@ -384,8 +395,9 @@ async fn dispatch_rules(client: &PostGateMcpClient, args: &[String]) -> anyhow::
                 .await
         }
         "delete" => {
-            let id = rest
+            let id = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli rules delete <group_id>"))?;
             client
                 .call_tool_json("postgate.rules.delete_group", json!({ "id": id }))
@@ -404,7 +416,7 @@ async fn dispatch_rules(client: &PostGateMcpClient, args: &[String]) -> anyhow::
             client
                 .call_tool_json(
                     "postgate.rules.import_whistle",
-                    json!({ "path": path, "groupName": flags.get("name") }),
+                    json!({ "path": absolute_path(path)?, "groupName": flags.get("name") }),
                 )
                 .await
         }
@@ -418,8 +430,9 @@ async fn dispatch_values(client: &PostGateMcpClient, args: &[String]) -> anyhow:
     match sub {
         "list" => client.call_tool_json("postgate.values.list", json!({})).await,
         "get" => {
-            let name = rest
+            let name = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli values get <name>"))?;
             client
                 .call_tool_json("postgate.values.get", json!({ "name": name }))
@@ -451,19 +464,21 @@ async fn dispatch_values(client: &PostGateMcpClient, args: &[String]) -> anyhow:
                 .await
         }
         "rename" => {
-            if rest.len() < 2 {
+            let pos = positional_args(rest);
+            if pos.len() < 2 {
                 anyhow::bail!("Usage: postgate-cli values rename <old_name> <new_name>");
             }
             client
                 .call_tool_json(
                     "postgate.values.rename",
-                    json!({ "oldName": rest[0], "newName": rest[1] }),
+                    json!({ "oldName": pos[0], "newName": pos[1] }),
                 )
                 .await
         }
         "delete" => {
-            let name = rest
+            let name = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli values delete <name>"))?;
             client
                 .call_tool_json("postgate.values.delete", json!({ "name": name }))
@@ -495,13 +510,13 @@ async fn dispatch_capture(client: &PostGateMcpClient, args: &[String]) -> anyhow
                 body.insert("hosts".into(), json!(split_csv(h)));
             }
             if let Some(s) = flags.get("status") {
-                let codes: Vec<u16> = split_csv(s)
+                let codes = split_csv(s)
                     .iter()
-                    .filter_map(|x| x.parse::<u16>().ok())
-                    .collect();
+                    .map(|x| parse_number::<u16>("status", x))
+                    .collect::<anyhow::Result<Vec<u16>>>()?;
                 body.insert("statusCodes".into(), json!(codes));
             }
-            if let Some(l) = flags.get("limit").and_then(|v| v.parse::<usize>().ok()) {
+            if let Some(l) = number_flag::<usize>(&flags, "limit")? {
                 body.insert("limit".into(), json!(l));
             }
             if flags.contains_key("unredacted") {
@@ -541,10 +556,10 @@ async fn dispatch_capture(client: &PostGateMcpClient, args: &[String]) -> anyhow
             if let Some(m) = flags.get("method") {
                 body.insert("methods".into(), json!(split_csv(m)));
             }
-            if let Some(t) = flags.get("timeout").and_then(|v| v.parse::<u64>().ok()) {
+            if let Some(t) = number_flag::<u64>(&flags, "timeout")? {
                 body.insert("timeoutMs".into(), json!(t));
             }
-            if let Some(since) = flags.get("since").and_then(|v| v.parse::<i64>().ok()) {
+            if let Some(since) = number_flag::<i64>(&flags, "since")? {
                 body.insert("since".into(), json!(since));
             }
             if flags.contains_key("unredacted") {
@@ -633,11 +648,15 @@ async fn dispatch_capture(client: &PostGateMcpClient, args: &[String]) -> anyhow
         }
         "clear" => {
             let flags = parse_flags(rest);
+            let before = number_flag::<i64>(&flags, "before")?;
             if flags.contains_key("memory-only") {
+                if before.is_some() {
+                    anyhow::bail!("Use either --memory-only or --before, not both");
+                }
                 client
                     .call_tool_json("postgate.capture.clear_memory", json!({}))
                     .await
-            } else if let Some(before) = flags.get("before").and_then(|v| v.parse::<i64>().ok()) {
+            } else if let Some(before) = before {
                 client
                     .call_tool_json(
                         "postgate.capture.clear_history_before",
@@ -652,7 +671,7 @@ async fn dispatch_capture(client: &PostGateMcpClient, args: &[String]) -> anyhow
         }
         "streams" => {
             let flags = parse_flags(rest);
-            let limit = flags.get("limit").and_then(|v| v.parse::<usize>().ok());
+            let limit = number_flag::<usize>(&flags, "limit")?;
             client
                 .call_tool_json("postgate.capture.list_streams", json!({ "limit": limit }))
                 .await
@@ -672,8 +691,8 @@ async fn dispatch_capture(client: &PostGateMcpClient, args: &[String]) -> anyhow
                     "postgate.capture.get_stream_messages",
                     json!({
                         "connectionId": cid,
-                        "offset": flags.get("offset").and_then(|v| v.parse::<usize>().ok()),
-                        "limit": flags.get("limit").and_then(|v| v.parse::<usize>().ok()),
+                        "offset": number_flag::<usize>(&flags, "offset")?,
+                        "limit": number_flag::<usize>(&flags, "limit")?,
                     }),
                 )
                 .await
@@ -686,7 +705,7 @@ async fn dispatch_capture(client: &PostGateMcpClient, args: &[String]) -> anyhow
                     json!({
                         "connectionId": flags.get("connection"),
                         "contains": flags.get("contains"),
-                        "timeoutMs": flags.get("timeout").and_then(|v| v.parse::<u64>().ok()),
+                        "timeoutMs": number_flag::<u64>(&flags, "timeout")?,
                     }),
                 )
                 .await
@@ -719,16 +738,18 @@ async fn dispatch_replay(client: &PostGateMcpClient, args: &[String]) -> anyhow:
                 .await
         }
         "get" => {
-            let id = rest
+            let id = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli replay get <id>"))?;
             client
                 .call_tool_json("postgate.replay.get_request", json!({ "id": id }))
                 .await
         }
         "delete" => {
-            let id = rest
+            let id = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli replay delete <id>"))?;
             client
                 .call_tool_json("postgate.replay.delete_request", json!({ "id": id }))
@@ -788,7 +809,7 @@ async fn dispatch_replay(client: &PostGateMcpClient, args: &[String]) -> anyhow:
             client
                 .call_tool_json(
                     "postgate.replay.history",
-                    json!({ "limit": flags.get("limit").and_then(|v| v.parse::<i32>().ok()) }),
+                    json!({ "limit": number_flag::<i32>(&flags, "limit")? }),
                 )
                 .await
         }
@@ -811,7 +832,7 @@ async fn dispatch_debug(client: &PostGateMcpClient, args: &[String]) -> anyhow::
             client
                 .call_tool_json(
                     "postgate.debug.start",
-                    json!({ "port": flags.get("port").and_then(|v| v.parse::<u16>().ok()) }),
+                    json!({ "port": number_flag::<u16>(&flags, "port")? }),
                 )
                 .await
         }
@@ -829,22 +850,24 @@ async fn dispatch_debug(client: &PostGateMcpClient, args: &[String]) -> anyhow::
                     "postgate.debug.console_logs",
                     json!({
                         "sessionId": pos.first().copied().or_else(|| flags.get("session").map(String::as_str)),
-                        "limit": flags.get("limit").and_then(|v| v.parse::<usize>().ok()),
+                        "limit": number_flag::<usize>(&flags, "limit")?,
                     }),
                 )
                 .await
         }
         "errors" => {
-            let sid = rest
+            let sid = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli debug errors <session_id>"))?;
             client
                 .call_tool_json("postgate.debug.page_errors", json!({ "sessionId": sid }))
                 .await
         }
         "network" => {
-            let sid = rest
+            let sid = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli debug network <session_id>"))?;
             client
                 .call_tool_json(
@@ -897,11 +920,12 @@ async fn dispatch_cert(client: &PostGateMcpClient, args: &[String]) -> anyhow::R
         "get" => client.call_tool_json("postgate.cert.get", json!({})).await,
         "install" => client.call_tool_json("postgate.cert.install", json!({})).await,
         "export" => {
-            let path = rest
+            let path = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli cert export <path>"))?;
             client
-                .call_tool_json("postgate.cert.export", json!({ "path": path }))
+                .call_tool_json("postgate.cert.export", json!({ "path": absolute_path(path)? }))
                 .await
         }
         "clear-cache" => {
@@ -924,46 +948,51 @@ async fn dispatch_plugins(client: &PostGateMcpClient, args: &[String]) -> anyhow
                 .await
         }
         "get" => {
-            let id = rest
+            let id = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli plugins get <plugin_id>"))?;
             client
                 .call_tool_json("postgate.plugins.get", json!({ "pluginId": id }))
                 .await
         }
         "load" => {
-            let id = rest
+            let id = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli plugins load <plugin_id>"))?;
             client
                 .call_tool_json("postgate.plugins.load", json!({ "pluginId": id }))
                 .await
         }
         "unload" => {
-            let id = rest
+            let id = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli plugins unload <plugin_id>"))?;
             client
                 .call_tool_json("postgate.plugins.unload", json!({ "pluginId": id }))
                 .await
         }
         "reload" => {
-            let id = rest
+            let id = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli plugins reload <plugin_id>"))?;
             client
                 .call_tool_json("postgate.plugins.reload", json!({ "pluginId": id }))
                 .await
         }
         "toggle" => {
-            if rest.len() < 2 {
+            let pos = positional_args(rest);
+            if pos.len() < 2 {
                 anyhow::bail!("Usage: postgate-cli plugins toggle <plugin_id> <on|off>");
             }
-            let enabled = matches!(rest[1].as_str(), "on" | "true" | "1");
+            let enabled = parse_on_off(pos[1])?;
             client
                 .call_tool_json(
                     "postgate.plugins.toggle",
-                    json!({ "pluginId": rest[0], "enabled": enabled }),
+                    json!({ "pluginId": pos[0], "enabled": enabled }),
                 )
                 .await
         }
@@ -978,8 +1007,9 @@ async fn dispatch_plugins(client: &PostGateMcpClient, args: &[String]) -> anyhow
                 .await
         }
         "install-npm" => {
-            let pkg = rest
+            let pkg = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli plugins install-npm <pkg>"))?;
             client
                 .call_tool_json(
@@ -989,19 +1019,21 @@ async fn dispatch_plugins(client: &PostGateMcpClient, args: &[String]) -> anyhow
                 .await
         }
         "install-path" => {
-            let path = rest
+            let path = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli plugins install-path <path>"))?;
             client
                 .call_tool_json(
                     "postgate.plugins.install_path",
-                    json!({ "sourcePath": path }),
+                    json!({ "sourcePath": absolute_path(path)? }),
                 )
                 .await
         }
         "uninstall" => {
-            let id = rest
+            let id = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli plugins uninstall <plugin_id>"))?;
             client
                 .call_tool_json("postgate.plugins.uninstall", json!({ "pluginId": id }))
@@ -1016,27 +1048,30 @@ async fn dispatch_profile(client: &PostGateMcpClient, args: &[String]) -> anyhow
     let rest = if args.is_empty() { &[][..] } else { &args[1..] };
     match sub {
         "inspect" => {
-            let path = rest
+            let path = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli profile inspect <path>"))?;
             client
-                .call_tool_json("postgate.profile.inspect", json!({ "path": path }))
+                .call_tool_json("postgate.profile.inspect", json!({ "path": absolute_path(path)? }))
                 .await
         }
         "export" => {
-            let path = rest
+            let path = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli profile export <path>"))?;
             client
-                .call_tool_json("postgate.profile.export", json!({ "path": path }))
+                .call_tool_json("postgate.profile.export", json!({ "path": absolute_path(path)? }))
                 .await
         }
         "import" => {
-            let path = rest
+            let path = positional_args(rest)
                 .first()
+                .copied()
                 .ok_or_else(|| anyhow::anyhow!("Usage: postgate-cli profile import <path>"))?;
             client
-                .call_tool_json("postgate.profile.import", json!({ "path": path }))
+                .call_tool_json("postgate.profile.import", json!({ "path": absolute_path(path)? }))
                 .await
         }
         other => anyhow::bail!("Unknown `profile` subcommand '{other}'"),
@@ -1080,6 +1115,10 @@ fn extract_global_opts(raw: &[String]) -> anyhow::Result<(GlobalOpts, Vec<String
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
+            "--" => {
+                rest.extend_from_slice(&raw[i..]);
+                break;
+            }
             "--endpoint" => {
                 let val = raw
                     .get(i + 1)
@@ -1107,56 +1146,223 @@ fn extract_global_opts(raw: &[String]) -> anyhow::Result<(GlobalOpts, Vec<String
     Ok((opts, rest))
 }
 
-fn parse_flags(args: &[String]) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
+/// Options that never take a value.
+const BOOLEAN_FLAGS: &[&str] = &[
+    "disabled",
+    "enabled",
+    "memory-only",
+    "no-bodies",
+    "no-http2",
+    "quic",
+    "allow-lan",
+    "through-proxy",
+    "unredacted",
+];
+
+/// Accepted options and the maximum number of positional arguments.
+/// `None` for unknown subcommands, which `dispatch` reports.
+fn command_spec(cmd: &str, sub: &str) -> Option<(&'static [&'static str], usize)> {
+    Some(match (cmd, sub) {
+        ("mcp", "stdio" | "session" | "status" | "tools" | "resources" | "prompts" | "config"
+        | "clients") => (&[], 0),
+        ("mcp", "audit") => (&["limit"], 0),
+        ("proxy", "status" | "stop" | "ips" | "clear-dns") => (&[], 0),
+        ("proxy", "start") => (&["port", "debug-port", "no-http2", "quic", "allow-lan"], 0),
+        ("proxy", "persistence") => (&[], 1),
+        ("rules", "list") => (&[], 0),
+        ("rules", "get") => (&["id", "name"], 1),
+        ("rules", "validate" | "delete") => (&[], 1),
+        ("rules", "explain") => (&["url", "method", "candidate"], 1),
+        ("rules", "upsert") => (
+            &[
+                "name", "id", "file", "content", "folder", "priority", "enabled", "disabled",
+            ],
+            0,
+        ),
+        ("rules", "append" | "remove") => (&[], usize::MAX),
+        ("rules", "toggle") => (&[], 2),
+        ("rules", "import-whistle") => (&["path", "name"], 1),
+        ("values", "list") => (&[], 0),
+        ("values", "get" | "delete") => (&[], 1),
+        ("values", "save") => (&["file"], 2),
+        ("values", "rename") => (&[], 2),
+        ("capture", "search") => (
+            &["search", "method", "host", "status", "limit", "unredacted"],
+            1,
+        ),
+        ("capture", "get" | "curl") => (&["unredacted"], 1),
+        ("capture", "wait") => (
+            &["search", "host", "method", "timeout", "since", "unredacted"],
+            1,
+        ),
+        ("capture", "body") => (&["side", "encoding", "source", "unredacted"], 2),
+        ("capture", "diff") => (&[], 2),
+        ("capture", "har") => (&["no-bodies", "unredacted"], usize::MAX),
+        ("capture", "count") => (&[], 0),
+        ("capture", "clear") => (&["memory-only", "before"], 0),
+        ("capture", "streams") => (&["limit"], 0),
+        ("capture", "stream-messages") => (&["offset", "limit"], 1),
+        ("capture", "wait-stream") => (&["connection", "contains", "timeout"], 0),
+        ("replay", "tree" | "collections" | "clear-history") => (&[], 0),
+        ("replay", "requests") => (&["collection"], 0),
+        ("replay", "get" | "delete") => (&[], 1),
+        ("replay", "exec") => (
+            &["id", "url", "method", "body", "content-type", "through-proxy"],
+            1,
+        ),
+        ("replay", "import") => (&["collection"], 1),
+        ("replay", "history") => (&["limit"], 0),
+        ("debug", "status" | "stop" | "sessions" | "clear") => (&[], 0),
+        ("debug", "start") => (&["port"], 0),
+        ("debug", "console") => (&["session", "limit"], 1),
+        ("debug", "errors" | "network") => (&[], 1),
+        ("debug", "eval") => (&[], 2),
+        ("debug", "cdp") => (&[], 3),
+        ("cert", "get" | "install" | "clear-cache") => (&[], 0),
+        ("cert", "export") => (&[], 1),
+        ("plugins", "list" | "discover" | "panels" | "dir") => (&[], 0),
+        (
+            "plugins",
+            "get" | "load" | "unload" | "reload" | "install-npm" | "install-path" | "uninstall",
+        ) => (&[], 1),
+        ("plugins", "toggle") => (&[], 2),
+        ("profile", "inspect" | "export" | "import") => (&[], 1),
+        ("sync", "status" | "push" | "pull") => (&[], 0),
+        ("system", "capabilities" | "show-window") => (&[], 0),
+        _ => return None,
+    })
+}
+
+fn wants_help(args: &[String]) -> bool {
+    matches!(args[0].as_str(), "-h" | "--help" | "help")
+        || args.get(1).is_some_and(|arg| arg == "-h")
+        || args.iter().take_while(|arg| *arg != "--").any(|arg| arg == "--help")
+}
+
+/// Reject misspelled options and stray arguments. Ignoring them is dangerous:
+/// `capture clear --befor 123` would delete the whole history.
+fn validate_args(args: &[String]) -> anyhow::Result<()> {
+    let Some(sub) = args.get(1) else {
+        return Ok(());
+    };
+    let cmd = &args[0];
+    let Some((allowed, max_positional)) = command_spec(cmd, sub) else {
+        return Ok(());
+    };
+    let rest = &args[2..];
     let mut i = 0;
-    while i < args.len() {
-        if let Some(stripped) = args[i].strip_prefix("--") {
-            if let Some((k, v)) = stripped.split_once('=') {
-                map.insert(k.to_string(), v.to_string());
-                i += 1;
-            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                map.insert(stripped.to_string(), args[i + 1].clone());
-                i += 2;
-            } else {
-                map.insert(stripped.to_string(), "true".to_string());
-                i += 1;
-            }
-        } else {
+    while i < rest.len() {
+        if rest[i] == "--" {
+            break;
+        }
+        let Some(flag) = rest[i].strip_prefix("--") else {
             i += 1;
+            continue;
+        };
+        let (name, inline) = match flag.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (flag, false),
+        };
+        if !allowed.contains(&name) {
+            anyhow::bail!(
+                "Unknown option '--{name}' for `{cmd} {sub}`. Put `--` before arguments that start with `--`."
+            );
+        }
+        if BOOLEAN_FLAGS.contains(&name) {
+            if inline {
+                anyhow::bail!("Option '--{name}' does not take a value");
+            }
+            i += 1;
+        } else if inline {
+            i += 1;
+        } else if rest.get(i + 1).is_some_and(|next| !next.starts_with("--")) {
+            i += 2;
+        } else {
+            anyhow::bail!(
+                "Option '--{name}' requires a value (use --{name}=<value> if it starts with `--`)"
+            );
         }
     }
-    map
+    if let Some(extra) = positional_args(rest).get(max_positional) {
+        anyhow::bail!("Unexpected argument '{extra}' for `{cmd} {sub}`");
+    }
+    Ok(())
+}
+
+fn parse_flags(args: &[String]) -> std::collections::HashMap<String, String> {
+    split_args(args).0
 }
 
 fn positional_args(args: &[String]) -> Vec<&str> {
-    let mut out = Vec::new();
+    split_args(args).1
+}
+
+fn split_args(args: &[String]) -> (std::collections::HashMap<String, String>, Vec<&str>) {
+    let mut flags = std::collections::HashMap::new();
+    let mut positional = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if let Some(stripped) = args[i].strip_prefix("--") {
-            if stripped.contains('=') {
-                i += 1;
-            } else if i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                i += 2;
-            } else {
-                i += 1;
-            }
-        } else {
-            out.push(args[i].as_str());
-            i += 1;
+        if args[i] == "--" {
+            positional.extend(args[i + 1..].iter().map(String::as_str));
+            break;
         }
+        let Some(flag) = args[i].strip_prefix("--") else {
+            positional.push(args[i].as_str());
+            i += 1;
+            continue;
+        };
+        if let Some((name, value)) = flag.split_once('=') {
+            flags.insert(name.to_string(), value.to_string());
+        } else if !BOOLEAN_FLAGS.contains(&flag)
+            && args.get(i + 1).is_some_and(|next| !next.starts_with("--"))
+        {
+            flags.insert(flag.to_string(), args[i + 1].clone());
+            i += 1;
+        } else {
+            flags.insert(flag.to_string(), "true".to_string());
+        }
+        i += 1;
     }
-    out
+    (flags, positional)
+}
+
+fn parse_number<T: std::str::FromStr>(name: &str, value: &str) -> anyhow::Result<T> {
+    value
+        .parse()
+        .map_err(|_| anyhow::anyhow!("Invalid number '{value}' for --{name}"))
+}
+
+fn number_flag<T: std::str::FromStr>(
+    flags: &std::collections::HashMap<String, String>,
+    name: &str,
+) -> anyhow::Result<Option<T>> {
+    flags
+        .get(name)
+        .map(|value| parse_number(name, value))
+        .transpose()
+}
+
+fn parse_on_off(value: &str) -> anyhow::Result<bool> {
+    match value {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        other => anyhow::bail!("Expected 'on' or 'off', got '{other}'"),
+    }
+}
+
+/// The PostGate app opens the file, and its working directory is not ours.
+fn absolute_path(path: &str) -> anyhow::Result<String> {
+    Ok(std::path::absolute(path)?.to_string_lossy().into_owned())
 }
 
 fn read_text_arg_or_stdin(args: &[String]) -> anyhow::Result<String> {
-    if let Some(first) = args.first() {
-        if first == "-" {
+    if let Some(first) = positional_args(args).first() {
+        if *first == "-" {
             let mut buf = String::new();
             std::io::stdin().read_to_string(&mut buf)?;
             return Ok(buf);
         }
-        return Ok(first.clone());
+        return Ok(first.to_string());
     }
     let mut buf = String::new();
     std::io::stdin().read_to_string(&mut buf)?;
@@ -1208,4 +1414,83 @@ fn print_usage() {
            sync status|push|pull\n  \
            system capabilities|show-window"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn boolean_flags_do_not_swallow_the_next_argument() {
+        let rest = args("--unredacted abc --encoding utf8 request");
+        let flags = parse_flags(&rest);
+        assert_eq!(flags["unredacted"], "true");
+        assert_eq!(flags["encoding"], "utf8");
+        assert_eq!(positional_args(&rest), ["abc", "request"]);
+    }
+
+    #[test]
+    fn double_dash_ends_options() {
+        let rest = args("sid -- --i");
+        assert_eq!(positional_args(&rest), ["sid", "--i"]);
+        assert!(validate_args(&args("debug eval sid -- --i")).is_ok());
+        assert!(!wants_help(&args("debug eval sid -- --help")));
+        let (_, rest) = extract_global_opts(&args("--compact debug eval sid -- --raw")).unwrap();
+        assert_eq!(rest, args("debug eval sid -- --raw"));
+    }
+
+    #[test]
+    fn rejects_unknown_options_missing_values_and_stray_arguments() {
+        for line in [
+            "capture clear --befor 123",
+            "capture clear 123",
+            "capture clear --before",
+            "capture search --limit --unredacted",
+            "capture get id --unredacted=false",
+            "values delete --name x",
+            "proxy start 8080",
+            "debug eval sid 1 + 1",
+        ] {
+            assert!(validate_args(&args(line)).is_err(), "{line}");
+        }
+        for line in [
+            "status",
+            "capture clear",
+            "capture clear --before 123",
+            "capture har a b c --no-bodies",
+            "rules upsert --name=--odd --priority -5 --enabled",
+            "call postgate.values.get {\"name\":\"--x\"}",
+            "replay exec --through-proxy https://example.com --method POST",
+        ] {
+            assert!(validate_args(&args(line)).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
+    fn help_is_recognized_after_a_subcommand() {
+        assert!(wants_help(&args("capture clear --help")));
+        assert!(wants_help(&args("capture -h")));
+        assert!(!wants_help(&args("capture clear")));
+    }
+
+    #[test]
+    fn invalid_numbers_and_toggles_are_errors() {
+        let flags = parse_flags(&args("--before yesterday --limit 5"));
+        assert!(number_flag::<i64>(&flags, "before").is_err());
+        assert_eq!(number_flag::<usize>(&flags, "limit").unwrap(), Some(5));
+        assert_eq!(number_flag::<usize>(&flags, "offset").unwrap(), None);
+        assert!(parse_on_off("enable").is_err());
+        assert!(!parse_on_off("off").unwrap());
+    }
+
+    #[test]
+    fn relative_paths_become_absolute() {
+        let path = absolute_path("backup/profile.json").unwrap();
+        assert!(std::path::Path::new(&path).is_absolute());
+        assert!(path.ends_with("profile.json"));
+    }
 }

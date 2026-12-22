@@ -316,7 +316,7 @@ impl ServerHandler for PostGateMcpServer {
                         "Prepare PostGate on port `{port}`:\n\
                          1. Call `postgate.cert.get` to inspect Root CA status and `certPath`.\n\
                          2. Call `postgate.proxy.status`; if stopped, call `postgate.proxy.start` with `port: {port}`.\n\
-                         3. Call `postgate.proxy.get_local_ips` to gather LAN IPv4 addresses.\n\
+                         3. Call `postgate.proxy.get_local_ips` to gather LAN IPv4 addresses. Other devices can only connect if the proxy was started with `allowLan: true`; ask the user before enabling it.\n\
                          4. Present exact `HTTP_PROXY`/`HTTPS_PROXY`/`NODE_EXTRA_CA_CERTS`/`SSL_CERT_FILE` exports and mobile proxy settings."
                     ),
                 )

@@ -812,7 +812,14 @@ impl DebugServer {
                 None
             }
 
-            ClientMessage::Ping => Some(ServerMessage::Pong),
+            ClientMessage::Ping => {
+                // Idle pages only send pings; without this they expire after
+                // the session timeout while still connected.
+                if let Some(sid) = session_id {
+                    self.session_manager.update_activity(sid);
+                }
+                Some(ServerMessage::Pong)
+            }
         }
     }
 
@@ -942,6 +949,22 @@ mod tests {
     async fn free_local_port() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         listener.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn ping_keeps_an_idle_session_alive() {
+        let manager = SessionManager::new();
+        let server = DebugServer::new(Arc::clone(&manager));
+        let created = manager.create_session("https://a.test".into(), None, None, false, 9229);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let (page_tx, _page_rx) = mpsc::unbounded_channel();
+        let reply = server
+            .handle_page_message(ClientMessage::Ping, &mut Some(created.id.clone()), &page_tx)
+            .await;
+        assert!(matches!(reply, Some(ServerMessage::Pong)));
+        let sessions = manager.get_sessions();
+        assert!(sessions[0].last_activity > created.last_activity);
     }
 
     #[test]

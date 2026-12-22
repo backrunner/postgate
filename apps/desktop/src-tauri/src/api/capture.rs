@@ -14,6 +14,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 const PERSISTED_SCAN_PAGE_SIZE: i32 = 500;
+/// Keep generated cURL commands small enough to paste.
+const MAX_CURL_BODY_BYTES: usize = 256 * 1024;
+/// Linux rejects a single argument over 128 KiB; larger bodies go through stdin.
+const MAX_CURL_ARGUMENT_BYTES: usize = 100 * 1024;
+/// Largest page `search_captures` returns.
+const MAX_HAR_ENTRIES: usize = 500;
+const HAR_TRUNCATED_COMMENT: &str = "Body truncated by PostGate";
 pub(crate) const CAPTURE_CLEARED_EVENT: &str = "capture:cleared";
 
 impl PostGateApi {
@@ -289,13 +296,13 @@ impl PostGateApi {
             hdrs.and_then(|h| find_header_ci(h, "content-encoding"))
         });
 
-        let body: Vec<u8> = crate::proxy::decompress_body_bounded(
+        let decompressed = crate::proxy::decompress_body_bounded(
             &bytes::Bytes::from(body.clone()),
             content_encoding.as_deref(),
             crate::proxy::MAX_DECOMPRESSED_BODY_SIZE,
-        )
-        .map(|decoded| decoded.to_vec())
-        .unwrap_or(body);
+        );
+        let decoded = decompressed.is_some();
+        let body: Vec<u8> = decompressed.map(|bytes| bytes.to_vec()).unwrap_or(body);
         let decoded_size = original_size.max(body.len());
 
         let limited_len = body.len().min(max_bytes);
@@ -319,6 +326,7 @@ impl PostGateApi {
             captured_bytes: limited_len,
             truncated: captured_truncated || max_truncated,
             encoding,
+            decoded,
             content,
             sha256,
             redacted: false,
@@ -351,6 +359,11 @@ impl PostGateApi {
     pub async fn clear_capture_history_before(&self, timestamp: i64) -> Result<u64> {
         let storage = self.state.get_captured_storage().await?;
         let deleted = storage.clear_before(timestamp).await?;
+        // Search merges the in-memory index with history, so drop them there too.
+        let removed = self.state.capture_index.remove_before(timestamp);
+        for id in &removed {
+            self.state.body_storage.remove(id).await;
+        }
         self.state.emit_ui(
             CAPTURE_CLEARED_EVENT,
             ClearCaptureEvent {
@@ -358,7 +371,7 @@ impl PostGateApi {
                 before_timestamp: Some(timestamp),
             },
         );
-        Ok(deleted)
+        Ok(deleted.max(removed.len() as u64))
     }
 
     pub async fn get_captured_history_count(&self) -> Result<i64> {
@@ -373,6 +386,25 @@ impl PostGateApi {
             .await?
             .ok_or_else(|| PostGateError::NotFound(format!("Captured request '{}' not found", id)))?;
 
+        let body = self
+            .get_capture_body(CaptureBodyInput {
+                id: id.to_string(),
+                side: CaptureBodySide::Request,
+                source: CaptureBodySource::Auto,
+                encoding: CaptureBodyEncoding::Auto,
+                max_bytes: Some(MAX_CURL_BODY_BYTES),
+                redact,
+            })
+            .await?
+            .filter(|body| !body.content.is_empty());
+        if body.as_ref().is_some_and(|body| body.truncated) {
+            return Err(PostGateError::InvalidState(format!(
+                "The request body is larger than {} KiB or was not captured completely, so a cURL command would send a cut-off body",
+                MAX_CURL_BODY_BYTES / 1024
+            )));
+        }
+        let decoded = body.as_ref().is_some_and(|body| body.decoded);
+
         let mut parts = vec![format!("curl -X {}", shell_escape(&req.method))];
         if let Some(headers) = &req.request_headers {
             let mut keys: Vec<&String> = headers.keys().collect();
@@ -382,30 +414,41 @@ impl PostGateApi {
                 if matches!(lower.as_str(), "host" | "content-length" | "connection") {
                     continue;
                 }
+                // The body below is already decompressed.
+                if decoded && lower == "content-encoding" {
+                    continue;
+                }
                 if let Some(val) = headers.get(key) {
                     parts.push(format!("-H {}", shell_escape(&format!("{key}: {val}"))));
                 }
             }
         }
 
-        if let Some(body) = self
-            .get_capture_body(CaptureBodyInput {
-                id: id.to_string(),
-                side: CaptureBodySide::Request,
-                source: CaptureBodySource::Auto,
-                encoding: CaptureBodyEncoding::Utf8,
-                max_bytes: Some(256 * 1024),
-                redact,
-            })
-            .await?
-        {
-            if !body.content.is_empty() {
+        let mut stdin = None;
+        if let Some(body) = body {
+            if body.encoding == "utf8"
+                && !body.content.contains('\0')
+                && body.content.len() <= MAX_CURL_ARGUMENT_BYTES
+            {
                 parts.push(format!("--data-raw {}", shell_escape(&body.content)));
+            } else {
+                // Binary or large bodies cannot be passed as a shell argument.
+                let encoded = if body.encoding == "base64" {
+                    body.content
+                } else {
+                    general_purpose::STANDARD.encode(body.content)
+                };
+                stdin = Some(format!("printf '%s' '{encoded}' | base64 --decode | "));
+                parts.push("--data-binary @-".to_string());
             }
         }
 
         parts.push(shell_escape(&req.url));
-        Ok(parts.join(" \\\n  "))
+        Ok(format!(
+            "{}{}",
+            stdin.unwrap_or_default(),
+            parts.join(" \\\n  ")
+        ))
     }
 
     /// Export matching or specified captures as a HAR 1.2 JSON value.
@@ -416,6 +459,7 @@ impl PostGateApi {
         include_bodies: bool,
         redact: bool,
     ) -> Result<serde_json::Value> {
+        let mut omitted = 0;
         let items: Vec<CapturedRequestData> = if let Some(ids) = ids {
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
@@ -427,7 +471,10 @@ impl PostGateApi {
         } else {
             let mut query = search.unwrap_or_default();
             query.redact = redact;
-            self.search_captures(query).await?.items
+            query.limit = query.limit.or(Some(MAX_HAR_ENTRIES));
+            let result = self.search_captures(query).await?;
+            omitted = result.total - result.items.len();
+            result.items
         };
 
         let mut entries = Vec::with_capacity(items.len());
@@ -486,12 +533,20 @@ impl PostGateApi {
                 .map(|dt| dt.to_rfc3339())
                 .unwrap_or_default();
 
+            let query_string: Vec<serde_json::Value> = url::Url::parse(&item.url)
+                .map(|url| {
+                    url.query_pairs()
+                        .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let mut request_obj = serde_json::json!({
                 "method": item.method,
                 "url": item.url,
                 "httpVersion": item.protocol,
                 "headers": req_headers,
-                "queryString": [],
+                "queryString": query_string,
                 "cookies": [],
                 "headersSize": -1,
                 "bodySize": item.request_size,
@@ -501,6 +556,14 @@ impl PostGateApi {
                     "mimeType": rb.content_type.unwrap_or_else(|| "application/octet-stream".into()),
                     "text": rb.content,
                 });
+                if rb.encoding == "base64" {
+                    // HAR 1.2 has no field for this on requests; `encoding` is
+                    // the same extension other tools use for binary postData.
+                    request_obj["postData"]["encoding"] = "base64".into();
+                }
+                if rb.truncated {
+                    request_obj["postData"]["comment"] = HAR_TRUNCATED_COMMENT.into();
+                }
             }
 
             let mut content_obj = serde_json::json!({
@@ -511,6 +574,9 @@ impl PostGateApi {
                 content_obj["text"] = serde_json::Value::String(rb.content);
                 if rb.encoding == "base64" {
                     content_obj["encoding"] = serde_json::Value::String("base64".into());
+                }
+                if rb.truncated {
+                    content_obj["comment"] = HAR_TRUNCATED_COMMENT.into();
                 }
             }
 
@@ -549,7 +615,7 @@ impl PostGateApi {
             }));
         }
 
-        Ok(serde_json::json!({
+        let mut har = serde_json::json!({
             "log": {
                 "version": "1.2",
                 "creator": {
@@ -558,7 +624,14 @@ impl PostGateApi {
                 },
                 "entries": entries,
             }
-        }))
+        });
+        if omitted > 0 {
+            har["log"]["comment"] = format!(
+                "{omitted} older matching captures are not included; use cursor/limit or ids to export them"
+            )
+            .into();
+        }
+        Ok(har)
     }
 
     /// Compare two captured requests (status, timing, headers, body SHA-256).
@@ -816,4 +889,115 @@ fn looks_textual(content_type: Option<&str>) -> bool {
         || content_type.contains("html")
         || content_type.contains("css")
         || content_type.contains("form")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::CapturedBody;
+    use crate::state::AppState;
+    use bytes::Bytes;
+    use std::sync::Arc;
+
+    fn api() -> (tempfile::TempDir, PostGateApi) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new_headless(dir.path().to_path_buf()).unwrap());
+        (dir, PostGateApi::new(state))
+    }
+
+    fn record(api: &PostGateApi, id: &str, timestamp: i64, headers: &[(&str, &str)], body: Bytes) {
+        api.state.capture_index.record(CapturedRequestData {
+            id: id.into(),
+            timestamp,
+            method: "POST".into(),
+            url: "https://example.com/x?a=1&b=two%20words".into(),
+            request_headers: Some(
+                headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+            request_size: body.len() as u64,
+            ..Default::default()
+        });
+        api.state
+            .body_storage
+            .store_request_body_sync(id, CapturedBody::new(body, false));
+    }
+
+    #[tokio::test]
+    async fn curl_drops_content_encoding_for_decoded_bodies() {
+        use std::io::Write;
+        let (_dir, api) = api();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(b"{\"a\":1}").unwrap();
+        record(
+            &api,
+            "gz",
+            1,
+            &[("Content-Encoding", "gzip"), ("Accept", "*/*")],
+            Bytes::from(gz.finish().unwrap()),
+        );
+        let curl = api.capture_to_curl("gz", false).await.unwrap();
+        assert!(curl.contains("--data-raw '{\"a\":1}'"), "{curl}");
+        assert!(!curl.to_lowercase().contains("content-encoding"), "{curl}");
+        assert!(curl.contains("Accept: */*"), "{curl}");
+    }
+
+    #[tokio::test]
+    async fn curl_pipes_binary_bodies_and_rejects_oversized_ones() {
+        let (_dir, api) = api();
+        record(&api, "bin", 1, &[], Bytes::from_static(&[0xff, 0x00, 0xfe]));
+        let curl = api.capture_to_curl("bin", false).await.unwrap();
+        assert!(
+            curl.starts_with("printf '%s' '/wD+' | base64 --decode | curl "),
+            "{curl}"
+        );
+        assert!(curl.contains("--data-binary @-"), "{curl}");
+
+        record(
+            &api,
+            "big",
+            1,
+            &[],
+            Bytes::from(vec![b'a'; MAX_CURL_BODY_BYTES + 1]),
+        );
+        assert!(api.capture_to_curl("big", false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn har_exports_more_than_a_default_page_and_reports_omissions() {
+        let (_dir, api) = api();
+        for i in 0..MAX_HAR_ENTRIES + 1 {
+            record(&api, &format!("r{i}"), i as i64, &[], Bytes::from_static(&[0xff]));
+        }
+        let har = api.export_har(None, None, true, true).await.unwrap();
+        let entries = har["log"]["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), MAX_HAR_ENTRIES);
+        assert!(har["log"]["comment"].as_str().unwrap().starts_with("1 older"));
+        let request = &entries[0]["request"];
+        assert_eq!(request["queryString"][1]["value"], "two words");
+        assert_eq!(request["postData"]["encoding"], "base64");
+
+        let one = api
+            .export_har(Some(vec!["r0".into()]), None, false, true)
+            .await
+            .unwrap();
+        assert!(one["log"].get("comment").is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_before_also_drops_live_captures() {
+        let (_dir, api) = api();
+        record(&api, "old", 1, &[], Bytes::from_static(b"x"));
+        record(&api, "new", 10, &[], Bytes::from_static(b"x"));
+        assert_eq!(api.clear_capture_history_before(5).await.unwrap(), 1);
+        let found = api
+            .search_captures(CaptureSearchInput::default())
+            .await
+            .unwrap();
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(found.items[0].id, "new");
+        assert!(api.state.body_storage.get_request_body("old").await.is_none());
+    }
 }

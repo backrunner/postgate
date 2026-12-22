@@ -1,6 +1,7 @@
 use super::{PostGateApi, RuntimeCapabilitiesView};
 use crate::error::{PostGateError, Result};
 use crate::mcp::auth::validate_scopes;
+use crate::mcp::discovery::{remove_session_file, AUTO_DISCOVERY_CLIENT_NAME};
 use crate::mcp::manager;
 use crate::mcp::{
     CreateMcpClientInput, CreatedMcpClient, McpAuditEvent, McpClient, McpClientConfig, McpStatus,
@@ -68,6 +69,14 @@ impl PostGateApi {
         let db = self.state.get_database().await?;
         let revoked = db.revoke_mcp_client(id).await?;
         if revoked {
+            let auto_discovery = db
+                .get_mcp_client(id)
+                .await?
+                .is_some_and(|client| client.name == AUTO_DISCOVERY_CLIENT_NAME);
+            // Its token no longer works, so stop advertising it to local agents.
+            if auto_discovery && self.state.mcp_runtime.read().await.is_some() {
+                remove_session_file(false);
+            }
             self.state.emit_ui(MCP_CHANGED_EVENT, ());
         }
         Ok(revoked)

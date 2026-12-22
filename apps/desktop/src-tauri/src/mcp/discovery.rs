@@ -143,7 +143,7 @@ pub fn resolve_mcp_connection(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "~/.postgate/session.json".to_string());
             format!(
-                "No PostGate MCP token found. Launch PostGate (with Agent Control enabled) so it publishes {path_hint}, or set POSTGATE_MCP_TOKEN."
+                "No PostGate MCP token found. Launch PostGate (with Agent Control enabled) so it publishes {path_hint}, or set POSTGATE_MCP_TOKEN. If the \"{AUTO_DISCOVERY_CLIENT_NAME}\" client was revoked in Settings, create a client with that name to turn auto-discovery on again."
             )
         })?;
 

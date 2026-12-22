@@ -1,7 +1,7 @@
 //! Replay Tauri commands
 
 use crate::api::PostGateApi;
-use crate::error::Result;
+use crate::error::{PostGateError, Result};
 use crate::replay::{
     Collection, CollectionTree, KeyValuePair, ReplayResponse, RequestBody, RequestHistory,
     SavedRequest,
@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::State;
 use uuid::Uuid;
+
+/// Largest body the proxy captures (`proxy::body::MAX_BODY_SIZE`).
+const MAX_CAPTURED_BODY_SIZE: usize = 10 * 1024 * 1024;
 
 /// Get all collections as a tree structure
 #[tauri::command]
@@ -186,6 +189,14 @@ pub async fn import_from_capture(
     captured_request: ImportCaptureInput,
     collection_id: Option<String>,
 ) -> Result<SavedRequest> {
+    import_from_capture_core(&state, captured_request, collection_id).await
+}
+
+pub(crate) async fn import_from_capture_core(
+    state: &Arc<AppState>,
+    captured_request: ImportCaptureInput,
+    collection_id: Option<String>,
+) -> Result<SavedRequest> {
     let now = chrono::Utc::now().timestamp_millis();
 
     let mut request_headers = captured_request.request_headers.unwrap_or_default();
@@ -199,7 +210,7 @@ pub async fn import_from_capture(
                         .iter_mut()
                         .find(|(k, _)| k.eq_ignore_ascii_case(&uk))
                     {
-                        if existing_val == "[redacted]" {
+                        if existing_val == REDACTED_HEADER_VALUE {
                             *existing_val = uv;
                         }
                     } else {
@@ -210,52 +221,21 @@ pub async fn import_from_capture(
         }
     }
     let content_type = header_value(&request_headers, "content-type").map(str::to_string);
-    let body_bytes = load_captured_request_body(&state, captured_request.id.as_deref()).await?;
+    let body_bytes = load_captured_request_body(state, captured_request.id.as_deref()).await?;
+    // The body is kept exactly as captured (possibly compressed), so it stays
+    // consistent with the captured `Content-Encoding` header.
     let body = request_body_from_capture(body_bytes.as_deref(), content_type.as_deref());
-
-    // Convert headers to KeyValuePairs
-    let headers = request_headers
-        .into_iter()
-        .map(|(key, value)| KeyValuePair {
-            key,
-            value,
-            enabled: true,
-            description: None,
-        })
-        .collect();
-
-    // Parse query params from URL
-    let url_obj = url::Url::parse(&captured_request.url).ok();
-    let query_params = url_obj
-        .as_ref()
-        .map(|u| {
-            u.query_pairs()
-                .map(|(k, v)| KeyValuePair {
-                    key: k.to_string(),
-                    value: v.to_string(),
-                    enabled: true,
-                    description: None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    // Get base URL without query string
-    let base_url = url_obj
-        .map(|mut u| {
-            u.set_query(None);
-            u.to_string()
-        })
-        .unwrap_or(captured_request.url.clone());
 
     let request = SavedRequest {
         id: Uuid::new_v4().to_string(),
         name: format!("{} {}", captured_request.method, captured_request.path),
         collection_id,
         method: captured_request.method,
-        url: base_url,
-        headers,
-        query_params,
+        // Keep the raw query in the URL: splitting it into params and encoding
+        // it again changes bytes (`?inline`, `%20`), which breaks signed URLs.
+        url: captured_request.url,
+        headers: headers_from_capture(request_headers),
+        query_params: Vec::new(),
         body,
         created_at: now,
         updated_at: now,
@@ -267,29 +247,73 @@ pub async fn import_from_capture(
     Ok(request)
 }
 
+/// Placeholder that replaces sensitive header values in persisted captures.
+const REDACTED_HEADER_VALUE: &str = "[redacted]";
+
+fn headers_from_capture(headers: HashMap<String, String>) -> Vec<KeyValuePair> {
+    headers
+        .into_iter()
+        .map(|(key, value)| {
+            // The real value is gone. Keep the header visible but disabled
+            // rather than sending the placeholder to the server.
+            let redacted = value == REDACTED_HEADER_VALUE;
+            KeyValuePair {
+                key,
+                value,
+                enabled: !redacted,
+                description: redacted.then(|| {
+                    "Not stored in capture history; enter the value and enable it".to_string()
+                }),
+            }
+        })
+        .collect()
+}
+
 async fn load_captured_request_body(
-    state: &State<'_, Arc<AppState>>,
+    state: &Arc<AppState>,
     capture_id: Option<&str>,
 ) -> Result<Option<Vec<u8>>> {
     let Some(capture_id) = capture_id else {
         return Ok(None);
     };
+    let truncated = || {
+        PostGateError::InvalidState(
+            "The request body exceeded the capture limit and was not stored completely, so it cannot be replayed"
+                .into(),
+        )
+    };
 
     if let Some(body) = state.body_storage.get_request_body(capture_id).await {
+        if body.truncated {
+            return Err(truncated());
+        }
         return Ok(Some(body.data.to_vec()));
     }
 
-    if let Some(meta) = state.capture_index.get(capture_id) {
+    let live = state.capture_index.get(capture_id);
+    if let Some(meta) = &live {
         if meta.request_size == 0 && (meta.response_status.is_some() || meta.error.is_some()) {
             return Ok(Some(Vec::new()));
         }
     }
 
     let storage = state.get_captured_storage().await?;
-    storage
-        .get_body(capture_id, true)
-        .await
-        .map(|body| body.map(|bytes| bytes.to_vec()))
+    let Some(body) = storage.get_body(capture_id, true).await? else {
+        return Ok(None);
+    };
+    if body.len() >= MAX_CAPTURED_BODY_SIZE {
+        let original_size = match live {
+            Some(meta) => Some(meta.request_size),
+            None => storage
+                .get_request(capture_id)
+                .await?
+                .map(|stored| stored.request_size),
+        };
+        if original_size.is_some_and(|size| size as usize > body.len()) {
+            return Err(truncated());
+        }
+    }
+    Ok(Some(body.to_vec()))
 }
 
 fn request_body_from_capture(body: Option<&[u8]>, content_type: Option<&str>) -> RequestBody {
@@ -369,6 +393,78 @@ mod tests {
             }
             other => panic!("expected binary body, got {other:?}"),
         }
+    }
+
+    fn capture(id: &str, url: &str, headers: &[(&str, &str)]) -> ImportCaptureInput {
+        ImportCaptureInput {
+            id: Some(id.into()),
+            method: "POST".into(),
+            url: url.into(),
+            path: "/x".into(),
+            request_headers: Some(
+                headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_keeps_raw_query_and_compressed_body_and_disables_redacted_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new_headless(dir.path().to_path_buf()).unwrap());
+        let gzip = [0x1f, 0x8b, 0x08, 0x00, 0xff];
+        state.body_storage.store_request_body_sync(
+            "gz",
+            crate::proxy::CapturedBody::new(bytes::Bytes::copy_from_slice(&gzip), false),
+        );
+
+        let url = "https://example.com/x?inline&sig=a%20b,c";
+        let request = import_from_capture_core(
+            &state,
+            capture(
+                "gz",
+                url,
+                &[
+                    ("content-type", "application/json"),
+                    ("content-encoding", "gzip"),
+                    ("authorization", "[redacted]"),
+                ],
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(request.url, url);
+        assert!(request.query_params.is_empty());
+        match request.body {
+            RequestBody::Binary { data, .. } => {
+                assert_eq!(data, Some(general_purpose::STANDARD.encode(gzip)));
+            }
+            other => panic!("expected raw compressed bytes, got {other:?}"),
+        }
+        for header in &request.headers {
+            assert_eq!(header.enabled, header.key != "authorization", "{}", header.key);
+        }
+    }
+
+    #[tokio::test]
+    async fn import_rejects_truncated_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::new_headless(dir.path().to_path_buf()).unwrap());
+        state.body_storage.store_request_body_sync(
+            "big",
+            crate::proxy::CapturedBody::new(bytes::Bytes::from_static(b"partial"), true),
+        );
+        assert!(import_from_capture_core(
+            &state,
+            capture("big", "https://example.com/x", &[]),
+            None
+        )
+        .await
+        .is_err());
     }
 
     #[test]

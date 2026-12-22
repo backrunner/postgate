@@ -1,11 +1,8 @@
-use super::{
-    CaptureBodyEncoding, CaptureBodyInput, CaptureBodySide, CaptureBodySource, PostGateApi,
-};
+use super::PostGateApi;
 use crate::error::{PostGateError, Result};
 use crate::proxy::ProxyStatus;
 use crate::replay::{
-    self, Collection, CollectionNode, CollectionTree, KeyValuePair, ReplayResponse, RequestBody,
-    RequestHistory, SavedRequest,
+    self, Collection, CollectionNode, CollectionTree, ReplayResponse, RequestHistory, SavedRequest,
 };
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -277,85 +274,18 @@ impl PostGateApi {
         let captured = self.get_capture(id, false).await?.ok_or_else(|| {
             PostGateError::NotFound(format!("Captured request '{}' not found", id))
         })?;
-        let now = chrono::Utc::now().timestamp_millis();
-        let req_headers_map = captured.request_headers.unwrap_or_default();
-        let req_content_type = req_headers_map
-            .iter()
-            .find_map(|(k, v)| k.eq_ignore_ascii_case("content-type").then(|| v.clone()));
-
-        let headers = req_headers_map
-            .into_iter()
-            .map(|(key, value)| KeyValuePair {
-                key,
-                value,
-                enabled: true,
-                description: None,
-            })
-            .collect();
-        let url_obj = url::Url::parse(&captured.url).ok();
-        let query_params = url_obj
-            .as_ref()
-            .map(|url| {
-                url.query_pairs()
-                    .map(|(key, value)| KeyValuePair {
-                        key: key.to_string(),
-                        value: value.to_string(),
-                        enabled: true,
-                        description: None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let base_url = url_obj
-            .map(|mut url| {
-                url.set_query(None);
-                url.to_string()
-            })
-            .unwrap_or_else(|| captured.url.clone());
-
-        let body = self
-            .get_capture_body(CaptureBodyInput {
-                id: id.to_string(),
-                side: CaptureBodySide::Request,
-                source: CaptureBodySource::Auto,
-                encoding: CaptureBodyEncoding::Auto,
-                max_bytes: Some(1024 * 1024),
-                redact: false,
-            })
-            .await?
-            .and_then(|body| {
-                if body.content.is_empty() {
-                    return None;
-                }
-                Some(match body.encoding.as_str() {
-                    "utf8" => RequestBody::Raw {
-                        content: body.content,
-                        content_type: req_content_type
-                            .or(body.content_type)
-                            .unwrap_or_else(|| "text/plain".to_string()),
-                    },
-                    _ => RequestBody::Binary {
-                        file_name: None,
-                        data: Some(body.content),
-                    },
-                })
-            })
-            .unwrap_or(RequestBody::None);
-
-        let request = SavedRequest {
-            id: Uuid::new_v4().to_string(),
-            name: format!("{} {}", captured.method, captured.path),
+        let request = crate::commands::replay::import_from_capture_core(
+            &self.state,
+            crate::commands::replay::ImportCaptureInput {
+                id: Some(captured.id),
+                method: captured.method,
+                url: captured.url,
+                path: captured.path,
+                request_headers: captured.request_headers,
+            },
             collection_id,
-            method: captured.method,
-            url: base_url,
-            headers,
-            query_params,
-            body,
-            created_at: now,
-            updated_at: now,
-        };
-        let db = self.state.get_database().await?;
-        db.save_request(&request).await?;
+        )
+        .await?;
         self.state.emit_ui(REPLAY_CHANGED_EVENT, ());
         Ok(request)
     }

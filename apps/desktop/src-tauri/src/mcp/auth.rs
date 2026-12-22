@@ -141,12 +141,11 @@ pub fn required_scopes_for_tool(name: &str) -> Vec<&'static str> {
         | "postgate.capture.get"
         | "postgate.capture.wait"
         | "postgate.capture.history_count"
-        | "postgate.capture.list_streams"
+        | "postgate.capture.list_streams" => vec![SCOPE_CAPTURE_READ],
+        "postgate.capture.get_body"
+        | "postgate.capture.diff"
         | "postgate.capture.get_stream_messages"
-        | "postgate.capture.wait_stream_message" => vec![SCOPE_CAPTURE_READ],
-        "postgate.capture.get_body" | "postgate.capture.diff" => {
-            vec![SCOPE_CAPTURE_READ, SCOPE_BODY_READ]
-        }
+        | "postgate.capture.wait_stream_message" => vec![SCOPE_CAPTURE_READ, SCOPE_BODY_READ],
         "postgate.capture.to_curl" | "postgate.capture.export_har" => {
             vec![SCOPE_CAPTURE_READ, SCOPE_BODY_READ, SCOPE_CAPTURE_EXPORT]
         }
@@ -225,6 +224,35 @@ pub fn required_scopes_for_tool(name: &str) -> Vec<&'static str> {
     }
 }
 
+/// Scopes for a concrete call: the tool's own scopes plus those its arguments
+/// imply. A profile export copies other domains into a file the caller can read.
+pub fn required_scopes_for_call(
+    name: &str,
+    arguments: Option<&serde_json::Value>,
+) -> Vec<&'static str> {
+    let mut scopes = required_scopes_for_tool(name);
+    if name == "postgate.profile.export" {
+        // The defaults match `ProfileExportToolInput`.
+        let included = |key: &str, default: bool| {
+            arguments
+                .and_then(|args| args.get(key))
+                .map_or(default, |value| value.as_bool().unwrap_or(true))
+        };
+        for (key, default, scope) in [
+            ("includeRules", true, SCOPE_RULES_READ),
+            ("includeValues", true, SCOPE_VALUES_READ),
+            ("includeReplay", true, SCOPE_REPLAY_READ),
+            // The export contains the CA private key, which `cert:read` never reveals.
+            ("includeCertificate", false, SCOPE_CERT_WRITE),
+        ] {
+            if included(key, default) {
+                scopes.push(scope);
+            }
+        }
+    }
+    scopes
+}
+
 pub fn required_scopes_for_resource(uri: &str) -> Vec<&'static str> {
     if uri == "postgate://proxy/status" {
         vec![SCOPE_PROXY_READ]
@@ -235,9 +263,10 @@ pub fn required_scopes_for_resource(uri: &str) -> Vec<&'static str> {
     } else if uri == "postgate://captures/recent"
         || uri.starts_with("postgate://captures/")
         || uri == "postgate://streams/recent"
-        || uri.starts_with("postgate://streams/")
     {
         vec![SCOPE_CAPTURE_READ]
+    } else if uri.starts_with("postgate://streams/") {
+        vec![SCOPE_CAPTURE_READ, SCOPE_BODY_READ]
     } else if uri == "postgate://replay/tree" || uri.starts_with("postgate://replay/") {
         vec![SCOPE_REPLAY_READ]
     } else if uri == "postgate://debug/sessions" || uri.starts_with("postgate://debug/sessions/") {
@@ -296,5 +325,63 @@ pub async fn audit_mcp(
             }
         }
         Err(e) => tracing::warn!("Failed to open DB for MCP audit event: {}", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn profile_export_requires_the_scopes_of_included_sections() {
+        let name = "postgate.profile.export";
+        assert_eq!(
+            required_scopes_for_call(name, Some(&json!({ "path": "/tmp/p.json" }))),
+            [
+                SCOPE_PROFILE_READ,
+                SCOPE_RULES_READ,
+                SCOPE_VALUES_READ,
+                SCOPE_REPLAY_READ
+            ]
+        );
+        assert_eq!(
+            required_scopes_for_call(
+                name,
+                Some(&json!({
+                    "includeRules": false,
+                    "includeValues": false,
+                    "includeReplay": false,
+                    "includeCertificate": true,
+                }))
+            ),
+            [SCOPE_PROFILE_READ, SCOPE_CERT_WRITE]
+        );
+        assert_eq!(
+            required_scopes_for_call("postgate.profile.inspect", None),
+            [SCOPE_PROFILE_READ]
+        );
+    }
+
+    #[test]
+    fn stream_contents_require_body_scope_but_listing_does_not() {
+        let both = [SCOPE_CAPTURE_READ, SCOPE_BODY_READ];
+        assert_eq!(
+            required_scopes_for_tool("postgate.capture.get_stream_messages"),
+            both
+        );
+        assert_eq!(
+            required_scopes_for_tool("postgate.capture.wait_stream_message"),
+            both
+        );
+        assert_eq!(required_scopes_for_resource("postgate://streams/abc"), both);
+        assert_eq!(
+            required_scopes_for_resource("postgate://streams/recent"),
+            [SCOPE_CAPTURE_READ]
+        );
+        assert_eq!(
+            required_scopes_for_tool("postgate.capture.list_streams"),
+            [SCOPE_CAPTURE_READ]
+        );
     }
 }

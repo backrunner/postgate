@@ -8,6 +8,7 @@
 //! eliminating the need for external Node.js installation.
 
 mod manager;
+pub(crate) mod npm;
 mod ops;
 mod runtime;
 mod storage;

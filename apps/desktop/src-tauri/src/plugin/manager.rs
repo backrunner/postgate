@@ -110,6 +110,11 @@ impl PluginManager {
             if !file_type.is_dir() || file_type.is_symlink() {
                 continue;
             }
+            // Installs keep the previous version in a hidden directory until
+            // they have succeeded.
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
 
             // Check for package.json
             let package_json_path = path.join("package.json");
@@ -196,7 +201,7 @@ impl PluginManager {
             name: package.name,
             version: package.version,
             description: package.description,
-            author: package.author,
+            author: package.author.and_then(PackageAuthor::into_name),
             path: plugin_path.to_string_lossy().to_string(),
             entry,
             enabled: false,
@@ -234,21 +239,31 @@ impl PluginManager {
             .clone()
             .ok_or_else(|| PostGateError::Plugin("Database pool not initialized".into()))?;
 
+        let saved_config = PluginStorage::get_plugin_state(&db_pool, id)
+            .await?
+            .map(|state| state.config)
+            .unwrap_or_default();
         let config = if config.is_empty() {
-            PluginStorage::get_plugin_state(&db_pool, id)
-                .await?
-                .map(|state| state.config)
-                .unwrap_or_default()
+            saved_config.clone()
         } else {
             config
         };
 
         let mut runtimes = self.runtimes.write().await;
-        if runtimes.contains_key(id) {
+        if runtimes.contains_key(id) && config == saved_config {
             drop(runtimes);
             self.update_plugin_flags(id, true, true);
             self.save_state(id, true, config).await?;
             return Ok(());
+        }
+        // `context.config` is fixed when a runtime starts, so new configuration
+        // only takes effect through a restart.
+        if let Some(mut running) = runtimes.remove(id) {
+            if let Err(error) = running.stop().await {
+                tracing::warn!("Plugin {} did not stop cleanly before reconfiguring: {}", id, error);
+            }
+            self.panels.retain(|_, panel| panel.plugin_id != id);
+            self.update_plugin_flags(id, false, info.enabled);
         }
 
         let plugin_path = PathBuf::from(&info.path).join(&info.entry);
@@ -484,13 +499,30 @@ fn is_safe_relative_path(path: &Path) -> bool {
             .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
 }
 
+/// npm allows `author` to be a string or a `{ name, email, url }` object.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PackageAuthor {
+    Name(String),
+    Person { name: Option<String> },
+}
+
+impl PackageAuthor {
+    fn into_name(self) -> Option<String> {
+        match self {
+            Self::Name(name) => Some(name),
+            Self::Person { name } => name,
+        }
+    }
+}
+
 /// package.json structure for plugins
 #[derive(Debug, Deserialize)]
 struct PackageJson {
     name: String,
     version: String,
     description: Option<String>,
-    author: Option<String>,
+    author: Option<PackageAuthor>,
     main: Option<String>,
     module: Option<String>,
 }
@@ -546,6 +578,26 @@ mod tests {
         assert_eq!(plugins[0].id, "test");
         assert_eq!(plugins[0].name, "postgate-plugin-test");
         assert_eq!(plugins[0].version, "1.0.0");
+    }
+
+    #[tokio::test]
+    async fn discovery_ignores_the_backup_of_a_running_install() {
+        let temp = tempdir().unwrap();
+        let plugins_dir = temp.path().to_path_buf();
+        write_plugin(&plugins_dir, "module.exports = {}");
+        let installed = plugins_dir.join("postgate-plugin-test");
+        let backup = plugins_dir.join(".postgate-plugin-test.backup-1");
+        std::fs::create_dir(&backup).unwrap();
+        for file in ["package.json", "index.js"] {
+            std::fs::copy(installed.join(file), backup.join(file)).unwrap();
+        }
+
+        let plugins = PluginManager::new(plugins_dir)
+            .discover_plugins()
+            .await
+            .unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(Path::new(&plugins[0].path), installed);
     }
 
     #[tokio::test]
@@ -748,5 +800,58 @@ mod tests {
         assert!(plugin_identity("unrelated-package").is_err());
         assert!(!is_safe_relative_path(Path::new("../outside.js")));
         assert!(is_safe_relative_path(Path::new("dist/index.js")));
+    }
+
+    #[tokio::test]
+    async fn loading_a_running_plugin_with_new_config_applies_it() {
+        let temp = tempdir().unwrap();
+        let plugins_dir = temp.path().to_path_buf();
+        write_plugin(
+            &plugins_dir,
+            r#"module.exports = {
+                async onLoad(ctx) { await ctx.storage.set('mode', ctx.config.mode || null); }
+            };"#,
+        );
+        let pool = create_test_pool(temp.path()).await;
+        let mut manager = PluginManager::new(plugins_dir);
+        manager.set_db_pool(pool.clone());
+        manager.init().await.unwrap();
+
+        let storage = PluginStorage::new(pool, "test".to_string());
+        for mode in ["first", "second"] {
+            manager
+                .load_plugin("test", HashMap::from([("mode".into(), mode.into())]))
+                .await
+                .unwrap();
+            assert_eq!(
+                storage.get("mode").await.unwrap(),
+                Some(serde_json::json!(mode))
+            );
+        }
+        assert!(manager.get_plugin("test").unwrap().loaded);
+        manager.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn package_author_accepts_string_and_object() {
+        let author = |json: &str| {
+            serde_json::from_str::<PackageJson>(json)
+                .unwrap()
+                .author
+                .and_then(PackageAuthor::into_name)
+        };
+        let base = r#""name":"postgate-plugin-test","version":"1.0.0""#;
+        assert_eq!(author(&format!("{{{base}}}")), None);
+        assert_eq!(
+            author(&format!(r#"{{{base},"author":"Ada <a@b.c>"}}"#)).as_deref(),
+            Some("Ada <a@b.c>")
+        );
+        assert_eq!(
+            author(&format!(
+                r#"{{{base},"author":{{"name":"Ada","email":"a@b.c"}}}}"#
+            ))
+            .as_deref(),
+            Some("Ada")
+        );
     }
 }

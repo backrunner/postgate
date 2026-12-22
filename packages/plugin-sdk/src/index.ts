@@ -56,10 +56,10 @@ export interface PluginContext {
   config: Record<string, string>;
 }
 
-export interface RequestContext {
+/** Context of `handleRequest` and `handleResponse`: the plugin context plus rule details */
+export interface RequestContext extends PluginContext {
   ruleConfig: Record<string, unknown>;
   matchedPattern: string;
-  logger: PluginLogger;
 }
 
 export interface PluginRequest {

@@ -105,7 +105,13 @@ pub(crate) async fn install_plugin_from_npm_core(
         .map_err(|e| PostGateError::Plugin(format!("Failed to create temp dir: {}", e)))?;
 
     // Run npm pack to download the package
-    let output = tokio::process::Command::new("npm")
+    let mut npm = crate::plugin::npm::npm_command().await.ok_or_else(|| {
+        PostGateError::Plugin(
+            "Could not find npm. Install Node.js, or make npm available on your login shell PATH."
+                .into(),
+        )
+    })?;
+    let output = npm
         .args([
             "pack",
             &package_name,
@@ -115,10 +121,7 @@ pub(crate) async fn install_plugin_from_npm_core(
         .output()
         .await
         .map_err(|e| {
-            PostGateError::Plugin(format!(
-                "Failed to run npm pack: {}. Make sure npm is installed.",
-                e
-            ))
+            PostGateError::Plugin(format!("Failed to run npm pack: {}", e))
         })?;
 
     if !output.status.success() {
@@ -488,12 +491,23 @@ fn extract_tgz_without_links(tgz_path: &Path, extract_dir: &Path) -> Result<()> 
     Ok(())
 }
 
+/// Directories a plugin project may contain that are never needed at runtime:
+/// PostGate executes a single bundled entry file and has no module resolution.
+/// `node_modules/.bin` in particular is full of symlinks.
+const SKIPPED_PLUGIN_DIRS: &[&str] = &["node_modules", ".git"];
+
 /// Copy a directory recursively
 async fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     tokio::fs::create_dir_all(dst).await?;
     let mut entries = tokio::fs::read_dir(src).await?;
 
     while let Some(entry) = entries.next_entry().await? {
+        if SKIPPED_PLUGIN_DIRS
+            .iter()
+            .any(|skipped| entry.file_name() == *skipped)
+        {
+            continue;
+        }
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
 
@@ -853,5 +867,31 @@ mod tests {
                 .unwrap(),
             "old"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn staged_install_skips_node_modules_with_bin_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("postgate-plugin-test");
+        let bin = source.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(source.join(".git")).unwrap();
+        std::fs::create_dir_all(source.join("dist")).unwrap();
+        std::fs::write(source.join("dist/index.js"), "ok").unwrap();
+        symlink("../tsup/cli.js", bin.join("tsup")).unwrap();
+
+        install_plugin_directory(&source, &target)
+            .await
+            .unwrap()
+            .commit()
+            .await;
+
+        assert!(target.join("dist/index.js").is_file());
+        assert!(!target.join("node_modules").exists());
+        assert!(!target.join(".git").exists());
     }
 }
